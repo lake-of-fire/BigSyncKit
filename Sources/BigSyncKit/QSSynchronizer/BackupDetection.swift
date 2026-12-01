@@ -374,6 +374,11 @@ enum BackupDetection {
                 sentinelURL: sentinelURL,
                 fileManager: fileManager
             ) {
+                try removeManualRestoreIntentLocked(
+                    receipt,
+                    sentinelURL: sentinelURL,
+                    fileManager: fileManager
+                )
                 return receipt
             }
             let receipt = try prepareManualRestoreIntentLocked(
@@ -431,6 +436,35 @@ enum BackupDetection {
                 fileManager: fileManager
             )
             return receipt
+        }
+    }
+
+    /// A completed receipt may outlive its intent if publication was interrupted
+    /// before the fence was retired. Recheck the exact receipt under the state
+    /// lock before changing the intent.
+    static func finishCompletedManualRestore(
+        namespace: String,
+        receipt: ManualRestoreReceipt,
+        sharedSentinelBaseURL: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws {
+        let sentinelURL = defaultSentinelURL(
+            namespace: namespace,
+            sharedBaseURL: sharedSentinelBaseURL
+        )
+        try withRestoreStateLock(sentinelURL: sentinelURL, fileManager: fileManager) {
+            guard case .completed(let currentReceipt) = try manualRestorePreflightLocked(
+                transactionIdentifier: receipt.transactionIdentifier,
+                sentinelURL: sentinelURL,
+                fileManager: fileManager
+            ), currentReceipt == receipt else {
+                throw Error.manualRestoreStateAmbiguous
+            }
+            try removeManualRestoreIntentLocked(
+                receipt,
+                sentinelURL: sentinelURL,
+                fileManager: fileManager
+            )
         }
     }
 
@@ -685,13 +719,16 @@ enum BackupDetection {
         fileManager: FileManager
     ) throws {
         let intentURL = manualRestoreIntentURL(sentinelURL: sentinelURL)
-        guard fileManager.fileExists(atPath: intentURL.path) else { return }
-        guard manualRestoreReceipt(at: intentURL) == receipt else {
-            throw Error.manualRestoreStateAmbiguous
+        if try manualRestoreArtifactExists(at: intentURL, fileManager: fileManager) {
+            guard manualRestoreReceipt(at: intentURL) == receipt else {
+                throw Error.manualRestoreStateAmbiguous
+            }
+            try fileManager.removeItem(at: intentURL)
         }
-        try fileManager.removeItem(at: intentURL)
+        // A prior attempt may have unlinked the intent before failing to
+        // synchronize the directory. Prove durable absence on that retry too.
         try synchronizeParentDirectory(of: intentURL)
-        guard !fileManager.fileExists(atPath: intentURL.path) else {
+        guard try !manualRestoreArtifactExists(at: intentURL, fileManager: fileManager) else {
             throw Error.manualRestoreStateAmbiguous
         }
     }

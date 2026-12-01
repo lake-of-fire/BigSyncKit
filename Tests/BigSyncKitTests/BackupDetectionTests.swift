@@ -41,6 +41,22 @@ final class BackupDetectionTests: XCTestCase {
         }
     }
 
+    private final class IntentRemovalErrorFileManager: FileManager, @unchecked Sendable {
+        let intentURL: URL
+
+        init(intentURL: URL) {
+            self.intentURL = intentURL
+            super.init()
+        }
+
+        override func removeItem(at url: URL) throws {
+            if url == intentURL {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try super.removeItem(at: url)
+        }
+    }
+
     private let store = Store()
 
     private final class CountingDurableStore: NSObject,
@@ -810,6 +826,109 @@ final class BackupDetectionTests: XCTestCase {
             identity.currentInstallationIdentifier(),
             resumed.newInstallationIdentifier
         )
+    }
+
+    func testCompletedManualRestoreRetiresIntentWithoutReplayingReplacement() throws {
+        let (identity, receipt, intentURL) = try completedManualRestoreWithLiveIntent()
+        let resumed = try identity.withManualBackupRestore(
+            transactionIdentifier: receipt.transactionIdentifier,
+            { XCTFail("A completed restore must not replay replacement") },
+            rollback: { XCTFail("A completed restore must not roll back") }
+        )
+
+        XCTAssertEqual(resumed, receipt)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: intentURL.path))
+        XCTAssertEqual(try identity.prepareInstallation(), receipt.newInstallationIdentifier)
+    }
+
+    func testPublishedRestoreResumeRetiresIntentAfterInstalledValidation() throws {
+        let (identity, receipt, intentURL) = try completedManualRestoreWithLiveIntent()
+        var validated = false
+        let resumed = try identity.resumePublishedManualBackupRestore(
+            transactionIdentifier: receipt.transactionIdentifier
+        ) { durableReceipt in
+            XCTAssertEqual(durableReceipt, receipt)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: intentURL.path))
+            validated = true
+        }
+
+        XCTAssertTrue(validated)
+        XCTAssertEqual(resumed, receipt)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: intentURL.path))
+        XCTAssertEqual(try identity.prepareInstallation(), receipt.newInstallationIdentifier)
+    }
+
+    func testPublishedRestoreResumePreservesAnIntentThatChangedDuringValidation() throws {
+        let (identity, receipt, intentURL) = try completedManualRestoreWithLiveIntent()
+        let intent = try String(contentsOf: intentURL, encoding: .utf8)
+        let conflictingIntent = Data(intent.replacingOccurrences(
+            of: receipt.restoreEventIdentifier.uuidString.lowercased(),
+            with: UUID().uuidString.lowercased()
+        ).utf8)
+        XCTAssertNotEqual(conflictingIntent, Data(intent.utf8))
+
+        XCTAssertThrowsError(try identity.resumePublishedManualBackupRestore(
+            transactionIdentifier: receipt.transactionIdentifier
+        ) { durableReceipt in
+            XCTAssertEqual(durableReceipt, receipt)
+            try conflictingIntent.write(to: intentURL, options: .atomic)
+        }) { error in
+            XCTAssertEqual(error as? BigSyncManualBackupRestoreError, .stateAmbiguous)
+        }
+        XCTAssertEqual(try Data(contentsOf: intentURL), conflictingIntent)
+        XCTAssertThrowsError(try identity.prepareInstallation()) { error in
+            XCTAssertEqual(error as? BigSyncManualBackupRestoreError, .stateAmbiguous)
+        }
+    }
+
+    private func completedManualRestoreWithLiveIntent() throws
+        -> (BigSyncClientIdentity, BigSyncManualBackupRestoreReceipt, URL) {
+        let base = temporaryRoot()
+        let identity = BigSyncClientIdentity(
+            synchronizerName: "completed-restore-before-intent-retirement",
+            containerName: "container",
+            recordZoneID: CKRecordZone.ID(zoneName: "zone", ownerName: CKCurrentUserDefaultName),
+            sharedStateBaseURL: base
+        )
+        let oldInstallation = try identity.prepareInstallation()
+        let transactionIdentifier = UUID()
+        let sentinel = BackupDetection.defaultSentinelURL(
+            namespace: identity.durableStateNamespace,
+            sharedBaseURL: base
+        )
+        let intentURL = BackupDetection.manualRestoreIntentURL(sentinelURL: sentinel)
+        let fileManager = IntentRemovalErrorFileManager(intentURL: intentURL)
+        XCTAssertThrowsError(try BackupDetection.beginManualRestore(
+            namespace: identity.durableStateNamespace,
+            transactionIdentifier: transactionIdentifier,
+            sharedSentinelBaseURL: base,
+            fileManager: fileManager
+        )) { error in
+            XCTAssertEqual((error as? CocoaError)?.code, .fileWriteNoPermission)
+        }
+
+        let completedURL = BackupDetection.completedManualRestoreReceiptURL(sentinelURL: sentinel)
+        let rawReceipt = try XCTUnwrap(BackupDetection.manualRestoreReceipt(at: completedURL))
+        XCTAssertEqual(rawReceipt.transactionIdentifier, transactionIdentifier)
+        XCTAssertEqual(rawReceipt.oldInstallationIdentifier, oldInstallation)
+        XCTAssertEqual(rawReceipt, BackupDetection.manualRestoreReceipt(at: intentURL))
+        let eventURL = BackupDetection.restoreEventURL(sentinelURL: sentinel)
+        XCTAssertEqual(rawReceipt, BackupDetection.manualRestoreReceipt(at: eventURL))
+        XCTAssertEqual(
+            BackupDetection.installationIdentifier(sentinelURL: sentinel),
+            rawReceipt.newInstallationIdentifier
+        )
+
+        let receipt = BigSyncManualBackupRestoreReceipt(
+            transactionIdentifier: rawReceipt.transactionIdentifier,
+            restoreEventIdentifier: rawReceipt.restoreEventIdentifier,
+            oldInstallationIdentifier: rawReceipt.oldInstallationIdentifier,
+            newInstallationIdentifier: rawReceipt.newInstallationIdentifier
+        )
+        XCTAssertThrowsError(try identity.prepareInstallation()) { error in
+            XCTAssertEqual(error as? BigSyncManualBackupRestoreError, .handoffPending(receipt))
+        }
+        return (identity, receipt, intentURL)
     }
 
     func testPublishedRestoreResumeRequiresDurableEventAndValidatesBeforeSentinel() throws {

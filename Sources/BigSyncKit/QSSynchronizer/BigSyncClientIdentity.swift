@@ -565,7 +565,7 @@ public struct BigSyncClientIdentity: Sendable {
 
             switch preflight {
             case .completed(let existingReceipt):
-                return makeManualRestoreReceipt(existingReceipt)
+                return try finishCompletedManualRestore(existingReceipt)
 
             case .resumeEvent(let existingReceipt):
                 let publicReceipt = makeManualRestoreReceipt(existingReceipt)
@@ -654,7 +654,7 @@ public struct BigSyncClientIdentity: Sendable {
                     }
                     switch stateAfterFailure {
                     case .completed(let receipt):
-                        return makeManualRestoreReceipt(receipt)
+                        return try finishCompletedManualRestore(receipt)
                     case .resumeEvent(let receipt):
                         let publicReceipt = makeManualRestoreReceipt(receipt)
                         let currentIdentifier = publishedInstallationIdentifier()
@@ -683,6 +683,25 @@ public struct BigSyncClientIdentity: Sendable {
                 }
             }
         }
+    }
+
+    private func finishCompletedManualRestore(
+        _ receipt: BackupDetection.ManualRestoreReceipt
+    ) throws -> BigSyncManualBackupRestoreReceipt {
+        let publicReceipt = makeManualRestoreReceipt(receipt)
+        do {
+            try BackupDetection.finishCompletedManualRestore(
+                namespace: durableStateNamespace,
+                receipt: receipt,
+                sharedSentinelBaseURL: sharedStateBaseURL
+            )
+        } catch BackupDetection.Error.manualRestoreStateAmbiguous,
+                BackupDetection.Error.manualRestoreTransactionMismatch {
+            throw BigSyncManualBackupRestoreError.stateAmbiguous
+        } catch {
+            throw BigSyncManualBackupRestoreError.handoffPending(publicReceipt)
+        }
+        return publicReceipt
     }
 
     private func makeManualRestoreReceipt(
