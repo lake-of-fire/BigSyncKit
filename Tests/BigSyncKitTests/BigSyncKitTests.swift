@@ -11347,6 +11347,9 @@ final class BigSyncKitTests: XCTestCase {
         try await firstFixture.adapter._test_enqueueCreatedAndModifiedAndProcess(
             in: firstFixture.targetRealm
         )
+        _ = try await firstFixture.adapter._test_forwardPendingMutations(
+            in: firstFixture.targetRealm
+        )
         let batch = try await firstFixture.adapter.prepareUploadBatch(limit: 1)
 
         do {
@@ -11394,6 +11397,9 @@ final class BigSyncKitTests: XCTestCase {
         try await fixture.adapter._test_enqueueCreatedAndModifiedAndProcess(
             in: fixture.targetRealm
         )
+        _ = try await fixture.adapter._test_forwardPendingMutations(
+            in: fixture.targetRealm
+        )
         let batch = try await fixture.adapter.prepareUploadBatch(limit: 1)
         let record = try XCTUnwrap(batch.records.first)
         try await fixture.adapter.acknowledgeUploadedRecords([record], from: batch)
@@ -11436,6 +11442,9 @@ final class BigSyncKitTests: XCTestCase {
             object.refreshChangeMetadata(explicitlyModified: true)
         }
         try await fixture.adapter._test_enqueueCreatedAndModifiedAndProcess(
+            in: fixture.targetRealm
+        )
+        _ = try await fixture.adapter._test_forwardPendingMutations(
             in: fixture.targetRealm
         )
         let uploadBatch = try await fixture.adapter.prepareUploadBatch(limit: 1)
