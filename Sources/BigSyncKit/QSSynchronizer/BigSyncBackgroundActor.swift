@@ -7,6 +7,18 @@ import Logging
 private typealias BigSyncSynchronizationDeadline =
     BigSyncDeadlineRace<CloudKitSynchronizer.SynchronizationResult?>
 private typealias BigSyncDeadlineOutcome = BigSyncSynchronizationDeadline.Outcome
+private typealias BigSyncSynchronizationErrorHandler = @BigSyncBackgroundActor @Sendable (any Error) -> Void
+
+/// A domain publication must be replayed by a fresh request with live
+/// authority. An automatic tail would retain the failed request's context.
+public struct BigSyncDomainPublicationRequiresNewRequest: Error, Sendable {
+    public init() {}
+}
+
+@BigSyncBackgroundActor
+private final class BigSyncSynchronizationErrorCapture {
+    var error: (any Error)?
+}
 
 /// Immutable failure evidence only; these identifiers grant no sync authority.
 @_spi(CloudKitE2E)
@@ -621,11 +633,14 @@ public actor BigSyncBackgroundActor {
 
     @BigSyncBackgroundActor
     private func synchronizeCloudKit(
-        failureHandler: BigSyncSynchronizationFailureHandler?
+        failureHandler: BigSyncSynchronizationFailureHandler?,
+        errorHandler: BigSyncSynchronizationErrorHandler? = nil,
+        requiredSynchronizer: CloudKitSynchronizer? = nil
     ) async -> CloudKitSynchronizer.SynchronizationResult? {
-        // A cancelled caller owns no admission and must not retire valid
-        // startup/retry work belonging to another request.
-        guard !Task.isCancelled else { return nil }
+        // A cancelled or superseded caller must not retire valid startup or
+        // retry work belonging to another request or worker.
+        guard !Task.isCancelled,
+              requiredSynchronizer == nil || realmSynchronizer === requiredSynchronizer else { return nil }
 
         // An explicit request supersedes the delayed startup request. Leaving
         // both alive performs a second full drain ten seconds after every
@@ -642,7 +657,8 @@ public actor BigSyncBackgroundActor {
 
         return await synchronizeCloudKit(
             expectedSynchronizer: realmSynchronizer,
-            failureHandler: failureHandler
+            failureHandler: failureHandler,
+            errorHandler: errorHandler
         )
     }
 
@@ -668,6 +684,31 @@ public actor BigSyncBackgroundActor {
             return nil
         case .cancelled:
             return nil
+        }
+    }
+
+    /// Await one lifecycle request against the captured worker. A failed drain's
+    /// error is delivered only after that drain has settled this waiter.
+    @BigSyncBackgroundActor
+    public func synchronizeCloudKit(
+        untilUptimeNanoseconds deadline: UInt64,
+        expectedSynchronizer: CloudKitSynchronizer
+    ) async throws -> CloudKitSynchronizer.SynchronizationResult? {
+        let failure = BigSyncSynchronizationErrorCapture()
+        let outcome = await synchronizationDeadlineOutcome(
+            BigSyncSynchronizationDeadline(untilUptimeNanoseconds: deadline),
+            errorHandler: { failure.error = $0 },
+            requiredSynchronizer: expectedSynchronizer
+        )
+        switch outcome {
+        case .completed(let result):
+            if let error = failure.error { throw error }
+            return result
+        case .timedOut:
+            logger?.warning("QSCloudKitSynchronizer >> Lifecycle synchronization deadline elapsed")
+            return nil
+        case .cancelled:
+            throw CancellationError()
         }
     }
 
@@ -720,7 +761,9 @@ public actor BigSyncBackgroundActor {
     @BigSyncBackgroundActor
     private func synchronizationDeadlineOutcome(
         _ race: BigSyncSynchronizationDeadline,
-        failureHandler: BigSyncSynchronizationFailureHandler? = nil
+        failureHandler: BigSyncSynchronizationFailureHandler? = nil,
+        errorHandler: BigSyncSynchronizationErrorHandler? = nil,
+        requiredSynchronizer: CloudKitSynchronizer? = nil
     ) async -> BigSyncDeadlineOutcome {
         // Constructing the immutable clock owner grants no admission. Do not
         // schedule any request for an already-cancelled lifecycle caller.
@@ -738,7 +781,11 @@ public actor BigSyncBackgroundActor {
                 await race.resolve(.timedOut)
                 return
             }
-            let result = await self?.synchronizeCloudKit(failureHandler: failureHandler)
+            let result = await self?.synchronizeCloudKit(
+                failureHandler: failureHandler,
+                errorHandler: errorHandler,
+                requiredSynchronizer: requiredSynchronizer
+            )
             await race.resolve(.completed(result))
         }
         let deadlineTask = Task.detached { [race] in
@@ -766,7 +813,8 @@ public actor BigSyncBackgroundActor {
     @BigSyncBackgroundActor
     private func synchronizeCloudKit(
         expectedSynchronizer: CloudKitSynchronizer,
-        failureHandler: BigSyncSynchronizationFailureHandler? = nil
+        failureHandler: BigSyncSynchronizationFailureHandler? = nil,
+        errorHandler: BigSyncSynchronizationErrorHandler? = nil
     ) async -> CloudKitSynchronizer.SynchronizationResult? {
         guard !Task.isCancelled,
               realmSynchronizer === expectedSynchronizer else {
@@ -844,9 +892,11 @@ public actor BigSyncBackgroundActor {
                 return nil
             }
             return result
-        } catch is CancellationError {
+        } catch let error as CancellationError {
+            errorHandler?(error)
             return nil
         } catch {
+            errorHandler?(error)
             logger?.error(
                 "QSCloudKitSynchronizer >> Synchronization failed: \(error)"
             )

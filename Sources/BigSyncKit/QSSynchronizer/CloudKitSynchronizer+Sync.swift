@@ -670,7 +670,8 @@ extension CloudKitSynchronizer {
         case let syncError as SyncError:
             allowsLocalWorkTail = syncError == .inboundBoundaryChanged
         case is ChangeFeedMigrationError, is BigSyncCloudAccountPortError,
-             is BigSyncHandledMutationRetryError, is BigSyncSemanticUploadConflictError:
+             is BigSyncHandledMutationRetryError, is BigSyncSemanticUploadConflictError,
+             is BigSyncDomainPublicationRequiresNewRequest:
             allowsLocalWorkTail = false
         default:
             allowsLocalWorkTail = constraints.isErrorGraphComplete && constraints.codes.isEmpty
