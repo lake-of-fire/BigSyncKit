@@ -100,12 +100,63 @@ enum BigSyncRecordLifecycle {
 struct BigSyncCompiledRecordContract: Sendable {
     let declaration: BigSyncRecordContract
     let signature: String
+    /// Pre-upgrade signature computed before `skipSyncingProperties()` was
+    /// excluded from the contract hash. Preserves compatibility with existing
+    /// on-disk baselines for models that already skipped properties prior to
+    /// the filter fix without blindly accepting arbitrary/corrupt signatures.
+    let legacyPreSkipFilterSignature: String?
+
+    func acceptsBaselineSignature(_ candidate: String) -> Bool {
+        candidate == signature
+            || (legacyPreSkipFilterSignature != nil && candidate == legacyPreSkipFilterSignature)
+    }
+
+    static func isValidHexSignature(_ candidate: String) -> Bool {
+        candidate.utf8.count == 64 && candidate.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+        }
+    }
+
+    private struct CacheKey: Hashable {
+        let typeIdentifier: ObjectIdentifier
+        let skippedProperties: [String]
+    }
+
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var entries = [CacheKey: BigSyncCompiledRecordContract]()
+    }
+    private static let cache = Cache()
+
+    static func compile(_ type: Object.Type) throws -> Self? {
+        guard let provider = type as? BigSyncRecordContractProviding.Type else {
+            return nil
+        }
+        return try compile(type.init())
+    }
 
     static func compile(_ object: Object) throws -> Self? {
-        guard let provider = type(of: object) as? BigSyncRecordContractProviding.Type else {
+        let objectType = type(of: object)
+        guard let provider = objectType as? BigSyncRecordContractProviding.Type else {
             return nil
         }
         let contract = provider.bigSyncRecordContract
+        let skipped = ((object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []).sorted()
+        let key = CacheKey(typeIdentifier: ObjectIdentifier(objectType), skippedProperties: skipped)
+        if let cached = cache.lock.withLock({ cache.entries[key] }),
+           cached.declaration == contract {
+            return cached
+        }
+        let compiled = try compileUncached(object, provider: provider, contract: contract)
+        cache.lock.withLock { cache.entries[key] = compiled }
+        return compiled
+    }
+
+    private static func compileUncached(
+        _ object: Object,
+        provider: BigSyncRecordContractProviding.Type,
+        contract: BigSyncRecordContract
+    ) throws -> Self {
         let name = object.objectSchema.className
         let fields = Set(BigSyncRecordFingerprint.properties(of: object).map(\.name))
         guard contract.policy != .disabled,
@@ -143,7 +194,7 @@ struct BigSyncCompiledRecordContract: Sendable {
                 throw BigSyncRecordContractError.invalidDeclaration(name)
             }
         }
-        var parts = ["bigsync-record-contract-v2", name, contract.deletion.rawValue]
+        var parts = ["bigsync-record-contract-v1", name, contract.deletion.rawValue]
         parts += contract.incomingRepresentation.signatureParts
         switch contract.policy {
         case .disabled: parts.append("disabled")
@@ -160,22 +211,35 @@ struct BigSyncCompiledRecordContract: Sendable {
         let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
         let stringIntegers = (type(of: object) as? BigSyncStringEncodedIntegerModel.Type)?
             .bigSyncStringEncodedIntegerPropertyNames ?? []
-        for property in object.objectSchema.properties.sorted(by: { $0.name < $1.name }) {
-            parts += [property.name, String(describing: property.type),
-                      String(property.isOptional), String(property.isArray),
-                      String(property.isSet), String(property.isMap),
-                      String(skipped.contains(property.name)),
-                      String(stringIntegers.contains(property.name))]
+        // Exclude local-only skipped properties from the contract signature so
+        // adding or evolving unsynced local fields does not invalidate existing
+        // CloudKit comparison baselines on upgrade.
+        func hashSignature(includeSkipped: Bool) -> String {
+            var allParts = parts
+            for property in object.objectSchema.properties
+                .filter({ includeSkipped || !skipped.contains($0.name) })
+                .sorted(by: { $0.name < $1.name }) {
+                allParts += [property.name, String(describing: property.type),
+                             String(property.isOptional), String(property.isArray),
+                             String(property.isSet), String(property.isMap),
+                             String(stringIntegers.contains(property.name))]
+            }
+            var hash = SHA256()
+            for part in allParts {
+                let bytes = Data(part.utf8)
+                var size = UInt64(bytes.count).bigEndian
+                withUnsafeBytes(of: &size) { hash.update(data: Data($0)) }
+                hash.update(data: bytes)
+            }
+            return hash.finalize().map { String(format: "%02x", $0) }.joined()
         }
-        var hash = SHA256()
-        for part in parts {
-            let bytes = Data(part.utf8)
-            var size = UInt64(bytes.count).bigEndian
-            withUnsafeBytes(of: &size) { hash.update(data: Data($0)) }
-            hash.update(data: bytes)
-        }
-        return Self(declaration: contract,
-                    signature: hash.finalize().map { String(format: "%02x", $0) }.joined())
+        let filteredSignature = hashSignature(includeSkipped: false)
+        let legacySignature = skipped.isEmpty ? nil : hashSignature(includeSkipped: true)
+        return Self(
+            declaration: contract,
+            signature: filteredSignature,
+            legacyPreSkipFilterSignature: legacySignature == filteredSignature ? nil : legacySignature
+        )
     }
 }
 

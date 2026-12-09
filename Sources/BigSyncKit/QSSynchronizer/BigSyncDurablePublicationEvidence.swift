@@ -157,14 +157,32 @@ extension CloudKitSynchronizer {
         )
     }
 
-    private func persistedDurablePublicationEvidence() throws
-        -> BigSyncDurablePublicationEvidence? {
+    private func persistedDurablePublicationEvidence(
+        ignoringMalformedPayload: Bool = false
+    ) throws -> BigSyncDurablePublicationEvidence? {
         guard let raw = try keyValueStore.bigSyncDurableObject(
             forKey: durablePublicationEvidenceKey
         ) else {
             return nil
         }
-        return try BigSyncDurablePublicationEvidence(persistedValue: raw)
+        do {
+            return try BigSyncDurablePublicationEvidence(persistedValue: raw)
+        } catch DurableKeyValueStoreError.mutationNotDurable where ignoringMalformedPayload {
+            // A malformed TerminalPublication.v1 payload cannot prove readiness,
+            // but must not deadlock synchronization startup. Store I/O errors
+            // and cancellation from bigSyncDurableObject above still propagate.
+            return nil
+        }
+    }
+
+    private func currentAccountIdentifierForRestoration() async throws -> String? {
+        do {
+            return try await accountIdentifierProvider()
+        } catch let error as CKError
+                    where error.code == .notAuthenticated
+                    || error.code == .accountTemporarilyUnavailable {
+            return nil
+        }
     }
 
     /// Restores terminal evidence only when the current CloudKit account,
@@ -188,19 +206,30 @@ extension CloudKitSynchronizer {
                     == expectedFenceGeneration
         }
         guard try inspectionOwnerIsCurrent() else { return nil }
-        guard let evidence = try persistedDurablePublicationEvidence(),
+        guard let evidence = try persistedDurablePublicationEvidence(
+            ignoringMalformedPayload: true
+        ),
               evidence.zoneOwnerName == recordZoneID.ownerName,
               evidence.zoneName == recordZoneID.zoneName else {
             return nil
         }
-        let accountIdentifier = try await accountIdentifierProvider()
+        guard let accountIdentifier = try await currentAccountIdentifierForRestoration() else {
+            return nil
+        }
         guard try inspectionOwnerIsCurrent() else { return nil }
         let accountScopeIdentifier = Self.accountScopeIdentifier(for: accountIdentifier)
+        let activeBinding: String?
+        do {
+            activeBinding = try activeReplicaBindingGenerationIdentifierForRun(
+                accountScopeIdentifier: accountScopeIdentifier
+            )
+        } catch BigSyncReplicaBindingError.accountMismatch {
+            // Account switch or pending port invalidates prior publication
+            // evidence; treat as absent rather than wedging startup.
+            return nil
+        }
         guard evidence.accountScopeIdentifier == accountScopeIdentifier,
-              evidence.replicaBindingGenerationIdentifier == (try
-                activeReplicaBindingGenerationIdentifierForRun(
-                    accountScopeIdentifier: accountScopeIdentifier
-                )) else { return nil }
+              evidence.replicaBindingGenerationIdentifier == activeBinding else { return nil }
 
         if let realmAdapter = modelAdapters.first as? RealmSwiftAdapter {
             // Cold production adapters intentionally have no operational
@@ -209,14 +238,21 @@ extension CloudKitSynchronizer {
             guard let inspection = try await realmAdapter
                 .preparePublicationRestorationInspection() else { return nil }
             guard try inspectionOwnerIsCurrent() else { return nil }
-            let confirmedAccount = try await accountIdentifierProvider()
+            guard let confirmedAccount = try await currentAccountIdentifierForRestoration() else {
+                return nil
+            }
             guard try inspectionOwnerIsCurrent() else { return nil }
+            let confirmedBinding: String?
+            do {
+                confirmedBinding = try activeReplicaBindingGenerationIdentifierForRun(
+                    accountScopeIdentifier: accountScopeIdentifier
+                )
+            } catch BigSyncReplicaBindingError.accountMismatch {
+                return nil
+            }
             guard confirmedAccount == accountIdentifier,
-                  evidence.replicaBindingGenerationIdentifier == (try
-                    activeReplicaBindingGenerationIdentifierForRun(
-                        accountScopeIdentifier: accountScopeIdentifier
-                    )),
-                  try persistedDurablePublicationEvidence() == evidence,
+                  evidence.replicaBindingGenerationIdentifier == confirmedBinding,
+                  try persistedDurablePublicationEvidence(ignoringMalformedPayload: true) == evidence,
                   try inspection.matches(
                     evidence,
                     containerIdentifier: containerIdentifier,
@@ -242,14 +278,21 @@ extension CloudKitSynchronizer {
             )
             guard try inspectionOwnerIsCurrent() else { return nil }
         }
-        let confirmedAccount = try await accountIdentifierProvider()
+        guard let confirmedAccount = try await currentAccountIdentifierForRestoration() else {
+            return nil
+        }
         guard try inspectionOwnerIsCurrent() else { return nil }
+        let confirmedBinding: String?
+        do {
+            confirmedBinding = try activeReplicaBindingGenerationIdentifierForRun(
+                accountScopeIdentifier: accountScopeIdentifier
+            )
+        } catch BigSyncReplicaBindingError.accountMismatch {
+            return nil
+        }
         guard confirmedAccount == accountIdentifier,
-              evidence.replicaBindingGenerationIdentifier == (try
-                activeReplicaBindingGenerationIdentifierForRun(
-                    accountScopeIdentifier: accountScopeIdentifier
-                )),
-              try persistedDurablePublicationEvidence() == evidence,
+              evidence.replicaBindingGenerationIdentifier == confirmedBinding,
+              try persistedDurablePublicationEvidence(ignoringMalformedPayload: true) == evidence,
               try !adaptersHavePendingChangesAtTerminalBoundary(),
               let adapter = modelAdapters.first,
               try adapter.consumedServerBoundaryIdentifier(

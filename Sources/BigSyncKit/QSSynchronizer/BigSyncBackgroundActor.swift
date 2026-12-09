@@ -7,6 +7,11 @@ import Logging
 import Darwin
 #endif
 
+public enum BigSyncDatasetConflictResolutionMode: Sendable {
+    case adoptRemote
+    case replaceRemoteWithLocal
+}
+
 private typealias BigSyncSynchronizationDeadline =
     BigSyncDeadlineRace<CloudKitSynchronizer.SynchronizationResult?>
 private typealias BigSyncDeadlineOutcome = BigSyncSynchronizationDeadline.Outcome
@@ -275,6 +280,7 @@ public struct BigSyncBackgroundWorkerConfiguration {
     let initialReplicaBindingAdmissionHandler:
         InitialReplicaBindingAdmissionHandler?
     let accountReplacementPolicy: BigSyncCloudAccountReplacementPolicy
+    let compatibilityVersion: Int
     var changeFeedOverride: (any CloudKitChangeFeed)?
     var recordStoreOverride: (any CloudKitRecordStore)?
 #if DEBUG
@@ -310,6 +316,7 @@ public struct BigSyncBackgroundWorkerConfiguration {
             InitialReplicaBindingAdmissionHandler? = nil,
         accountReplacementPolicy: BigSyncCloudAccountReplacementPolicy =
             .serverReconciliation,
+        compatibilityVersion: Int = 0,
         logger: Logging.Logger
     ) throws {
         let zoneID = recordZoneID ?? CloudKitSynchronizer.defaultCustomZoneID
@@ -435,6 +442,7 @@ public struct BigSyncBackgroundWorkerConfiguration {
         self.initialReplicaBindingAdmissionHandler =
             initialReplicaBindingAdmissionHandler
         self.accountReplacementPolicy = accountReplacementPolicy
+        self.compatibilityVersion = compatibilityVersion
         self.changeFeedOverride = nil
         self.recordStoreOverride = nil
 #if DEBUG
@@ -580,7 +588,7 @@ public actor BigSyncBackgroundActor {
             initialReplicaBindingAdmissionHandler:
                 configuration.initialReplicaBindingAdmissionHandler,
             accountReplacementPolicy: configuration.accountReplacementPolicy,
-            compatibilityVersion: Int(configuration.configurations.map { $0.schemaVersion } .reduce(0, +)),
+            compatibilityVersion: configuration.compatibilityVersion,
             logger: configuration.logger
         )
 
@@ -631,6 +639,7 @@ public actor BigSyncBackgroundActor {
         for synchronizer: CloudKitSynchronizer,
         deliveringTo restorationHandler: BigSyncBackgroundWorkerConfiguration.DurablePublicationEvidenceHandler?
     ) {
+        synchronizer.hasSupersededColdStartPublicationRestoration = false
         if let restorationHandler {
             publicationRestorationDidSucceed = false
             publicationRestorationOperation = { [weak self] in
@@ -785,6 +794,13 @@ public actor BigSyncBackgroundActor {
                 // A failure before the first foreground request must not
                 // consume that request just joining an already-failed task.
                 self.publicationRestorationTask = nil
+                if let synchronizer = self.realmSynchronizer {
+                    let constraints = CloudKitRetryConstraints(error)
+                    if constraints.requiresDeferredRetry
+                        || constraints.codes.contains(.accountTemporarilyUnavailable) {
+                        self.scheduleAccountAvailabilityRetry(expectedSynchronizer: synchronizer)
+                    }
+                }
                 if !(error is CancellationError) {
                     self.logger?.error("QSCloudKitSynchronizer >> Could not restore terminal publication evidence: \(error)")
                 }
@@ -993,27 +1009,40 @@ public actor BigSyncBackgroundActor {
               realmSynchronizer === expectedSynchronizer else {
             return nil
         }
-        startPublicationRestorationIfNeeded()
-        let restorationAttemptID = publicationRestorationAttemptID
-        await publicationRestorationTask?.value
-        guard !Task.isCancelled, ifCurrent(),
-              realmSynchronizer === expectedSynchronizer else {
-            return nil
-        }
-        if publicationRestorationAttemptID == restorationAttemptID {
-            publicationRestorationTask = nil
-        }
-        guard publicationRestorationDidSucceed else { return nil }
-        let containerIdentifier = expectedSynchronizer.containerIdentifier
-
-        // Explicit lifecycle requests share the same cheap durable gate used
-        // by ordinary journal wakeups. A real CKAccountChanged notification
-        // enters the synchronizer directly and can still refresh the pending
-        // destination account before stopping again.
+        // Check durable account-port gate before cold-start publication
+        // restoration so an account switch never deadlocks behind restoration.
         guard !expectedSynchronizer
             .reportPendingCloudAccountPortIfNeeded() else {
             return nil
         }
+        if expectedSynchronizer.hasSupersededColdStartPublicationRestoration {
+            publicationRestorationDidSucceed = true
+            publicationRestorationTask?.cancel()
+            publicationRestorationTask = nil
+        } else if expectedSynchronizer.syncing
+            || expectedSynchronizer.synchronizationDrainIsActive {
+            // Coalesce into the active synchronization pass without latching
+            // `publicationRestorationDidSucceed = true` unless that pass has
+            // actually cleared durable publication evidence.
+        } else {
+            startPublicationRestorationIfNeeded()
+            let restorationAttemptID = publicationRestorationAttemptID
+            if let restorationTask = publicationRestorationTask {
+                await awaitWaiterCancellable(restorationTask)
+            }
+            guard !Task.isCancelled, ifCurrent(),
+                  realmSynchronizer === expectedSynchronizer else {
+                return nil
+            }
+            if publicationRestorationAttemptID == restorationAttemptID {
+                publicationRestorationTask = nil
+            }
+            if expectedSynchronizer.hasSupersededColdStartPublicationRestoration {
+                publicationRestorationDidSucceed = true
+            }
+            guard publicationRestorationDidSucceed else { return nil }
+        }
+        let containerIdentifier = expectedSynchronizer.containerIdentifier
 
         if performsAccountAvailabilityPreflight {
             let availability = await accountAvailabilityGate.availability(
@@ -1027,8 +1056,10 @@ public actor BigSyncBackgroundActor {
             case .available:
                 accountAvailabilityRetryTask?.cancel()
                 accountAvailabilityRetryTask = nil
-                expectedSynchronizer.accountValidationRequired = false
-                expectedSynchronizer.cancelledDueToUnauthentication = false
+                accountAvailabilityRetryAttemptCount = 0
+                // Do NOT clear accountValidationRequired or
+                // cancelledDueToUnauthentication prematurely here: synchronize()
+                // must perform full account-identity validation first.
             case .unavailable(let status):
                 logger?.info(
                     "QSCloudKitSynchronizer >> Synchronization deferred because iCloud account status is \(status.rawValue)"
@@ -1059,8 +1090,7 @@ public actor BigSyncBackgroundActor {
             // successful CloudKit operation. Avoid repeating the callback-only
             // account-status preflight in that case; synchronize() still
             // fetches and fences the exact account identifier before any work.
-            expectedSynchronizer.cancelledDueToUnauthentication = false
-            expectedSynchronizer.accountValidationRequired = false
+            accountAvailabilityRetryAttemptCount = 0
         }
 
         guard !Task.isCancelled, ifCurrent(),
@@ -1083,6 +1113,9 @@ public actor BigSyncBackgroundActor {
     }
 
     @BigSyncBackgroundActor
+    private var accountAvailabilityRetryAttemptCount = 0
+
+    @BigSyncBackgroundActor
     private func scheduleAccountAvailabilityRetry(
         expectedSynchronizer: CloudKitSynchronizer,
         ifCurrent: @escaping @Sendable () -> Bool = { true },
@@ -1092,6 +1125,12 @@ public actor BigSyncBackgroundActor {
     ) {
         guard !Task.isCancelled, ifCurrent(),
               realmSynchronizer === expectedSynchronizer else { return }
+        let maxAttempts = 10
+        guard accountAvailabilityRetryAttemptCount < maxAttempts else {
+            logger?.info("QSCloudKitSynchronizer >> Account availability retry cap reached; waiting for next explicit sync or CKAccountChanged")
+            return
+        }
+        accountAvailabilityRetryAttemptCount += 1
         accountAvailabilityRetryTask?.cancel()
         accountAvailabilityRetryTask = Task(priority: .utility) {
             @BigSyncBackgroundActor [weak self, weak expectedSynchronizer] in
@@ -1125,6 +1164,10 @@ public actor BigSyncBackgroundActor {
         initialSynchronizationTask = nil
         accountAvailabilityRetryTask?.cancel()
         accountAvailabilityRetryTask = nil
+        accountAvailabilityRetryAttemptCount = 0
+        publicationRestorationAttemptID = UUID()
+        publicationRestorationTask?.cancel()
+        publicationRestorationTask = nil
         guard let realmSynchronizer else {
             logger?.warning("QSCloudKitSynchronizer >> Cancellation requested before background synchronizer configuration completed")
             return
@@ -1139,11 +1182,94 @@ public actor BigSyncBackgroundActor {
     /// Restores the current account's redacted, durable CloudKit health state.
     /// A synchronizer that has not yet been configured, or a snapshot belonging
     /// to another iCloud account, intentionally yields `nil`.
+    /// Awaits a shared background task while unblocking only this caller if the
+    /// caller's task is cancelled, without cancelling the shared task itself.
+    private func awaitWaiterCancellable(_ sharedTask: Task<Void, Never>) async {
+        guard !Task.isCancelled else { return }
+        let state = WaiterContinuationBox()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                if !state.install(continuation) {
+                    continuation.resume()
+                    return
+                }
+                Task {
+                    await sharedTask.value
+                    state.resumeIfNeeded()
+                }
+            }
+        } onCancel: {
+            state.resumeIfNeeded()
+        }
+    }
+
+    private final class WaiterContinuationBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var resumed = false
+
+        func install(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if resumed { return false }
+            self.continuation = continuation
+            return true
+        }
+
+        func resumeIfNeeded() {
+            lock.lock()
+            guard !resumed else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume()
+        }
+    }
+
     @BigSyncBackgroundActor
     public func cloudKitSyncHealthSnapshot()
         async -> CloudKitSyncHealthSnapshot? {
         guard let realmSynchronizer else { return nil }
-        return try? await realmSynchronizer.syncHealthSnapshot()
+        if let offline = realmSynchronizer.offlineSyncHealthSnapshotForCurrentLease() {
+            return offline
+        }
+        if realmSynchronizer.accountValidationRequired
+            || realmSynchronizer.cancelledDueToUnauthentication {
+            return nil
+        }
+        do {
+            return try await realmSynchronizer.syncHealthSnapshot()
+        } catch let error as CKError
+                    where error.code == .networkUnavailable
+                    || error.code == .networkFailure
+                    || error.code == .serviceUnavailable
+                    || error.code == .requestRateLimited
+                    || error.code == .notAuthenticated
+                    || error.code == .accountTemporarilyUnavailable {
+            return realmSynchronizer.offlineSyncHealthSnapshotForCurrentLease()
+        } catch {
+            return nil
+        }
+    }
+
+    /// Cancels in-flight synchronization, detaches/resets adapter tracking and
+    /// zone lifecycle state, and arms the appropriate change-feed migration mode
+    /// so a whole-dataset conflict resolution starts from a clean slate.
+    @BigSyncBackgroundActor
+    public func prepareForDatasetConflictResolution(
+        mode: BigSyncDatasetConflictResolutionMode
+    ) async throws {
+        await cancelSynchronization()
+        guard let realmSynchronizer else { return }
+        try await realmSynchronizer.prepareForDatasetConflictResolution(mode: mode)
     }
 
     /// Returns the durable account authority used by account-scoped domain

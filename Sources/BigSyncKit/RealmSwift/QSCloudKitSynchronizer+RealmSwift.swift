@@ -262,8 +262,8 @@ extension CloudKitSynchronizer {
             synchronizer._enableDisposableZoneDeletionForTesting()
         }
 #endif
-        provider.beforeInitialSetup = {
-            synchronizer.clearDeviceIdentifier()
+        provider.beforeInitialSetup = { [weak synchronizer] in
+            synchronizer?.clearDeviceIdentifier()
         }
         synchronizer.addModelAdapter(provider.adapter)
         

@@ -11,15 +11,9 @@ import AsyncAlgorithms
 import Combine
 
 fileprivate func isZoneNotFoundOrDeletedError(_ error: Error?) -> Bool {
-    if let error = error {
-        let nserror = error as NSError
-        return nserror.domain == CKErrorDomain
-            && (
-                nserror.code == CKError.zoneNotFound.rawValue
-                    || nserror.code == CKError.userDeletedZone.rawValue
-            )
-    } else {
-        return false
+    guard let error else { return false }
+    return cloudKitErrors(in: error).contains {
+        $0.code == .zoneNotFound || $0.code == .userDeletedZone
     }
 }
 
@@ -39,6 +33,7 @@ extension CloudKitSynchronizer {
             self.serverChangeToken = token
             self.uploadRetries = 0
             self.didNotifyUpload = Set<CKRecordZone.ID>()
+            self.preparedZoneIDsInCurrentRun.removeAll()
             await fetchChanges()
         } catch {
             await failSynchronization(error: error, for: attemptID)
@@ -724,6 +719,7 @@ extension CloudKitSynchronizer {
         } else if !constraints.codes.isEmpty {
             let codes = constraints.codes
             var recoveryRequestIsDurable = !constraints.requestsTokenRecovery
+            var tokenRecoveryAllowedThisAttempt = !constraints.requestsTokenRecovery
             if constraints.requestsTokenRecovery && constraints.isErrorGraphComplete {
                 logger.info("QSCloudKitSynchronizer >> Change token expired, requesting a fenced server-first tracking rebuild...")
                 guard canContinue() else { return }
@@ -741,7 +737,16 @@ extension CloudKitSynchronizer {
                             try checkRunContext(context)
                         }
                         recoveryRequestIsDurable = true
-                        shouldRetry = !constraints.blocksImmediateRetry
+                        if consecutiveTokenRecoveryRetries < 3 {
+                            consecutiveTokenRecoveryRetries += 1
+                            tokenRecoveryAllowedThisAttempt = true
+                            shouldRetry = !constraints.blocksImmediateRetry
+                            if consecutiveTokenRecoveryRetries > 1 {
+                                retryDelay = max(retryDelay, TimeInterval(consecutiveTokenRecoveryRetries * 2))
+                            }
+                        } else {
+                            shouldRetry = false
+                        }
                     } catch is CancellationError {
                         settleCancellationIfCurrentAttempt(attemptID)
                         return
@@ -781,8 +786,16 @@ extension CloudKitSynchronizer {
                 guard canContinue() else { return }
                 logger.warning("QSCloudKitSynchronizer >> CloudKit retry constrained to \(retryDelay.rounded()) seconds or later.")
                 guard canContinue() else { return }
-                reduceBatchSize()
-                shouldRetry = recoveryRequestIsDurable && constraints.isErrorGraphComplete
+                if codes.contains(.limitExceeded)
+                    || codes.contains(.networkFailure)
+                    || codes.contains(.serviceUnavailable) {
+                    reduceBatchSize()
+                }
+                let tokenRecoveryExhausted =
+                    constraints.requestsTokenRecovery && !tokenRecoveryAllowedThisAttempt
+                shouldRetry = recoveryRequestIsDurable
+                    && constraints.isErrorGraphComplete
+                    && !tokenRecoveryExhausted
             } else if !constraints.requestsTokenRecovery || constraints.blocksImmediateRetry {
                 logger.error("QSCloudKitSynchronizer >> Error: \(error)")
             }
@@ -814,7 +827,15 @@ extension CloudKitSynchronizer {
                         guard canContinue() else { return }
                         try checkSynchronizationAttempt(attemptID)
                     }
-                    shouldRetry = true
+                    if consecutiveTokenRecoveryRetries < 3 {
+                        consecutiveTokenRecoveryRetries += 1
+                        shouldRetry = true
+                        if consecutiveTokenRecoveryRetries > 1 {
+                            retryDelay = max(retryDelay, TimeInterval(consecutiveTokenRecoveryRetries * 2))
+                        }
+                    } else {
+                        shouldRetry = false
+                    }
                 } catch {
                     guard canContinue() else { return }
                     logger.error(
@@ -845,13 +866,9 @@ extension CloudKitSynchronizer {
             guard canContinue() else { return }
         }
 
-        // Keep the drain owned through the health notification. Its observer
-        // may cancel or replace this attempt, and must not coalesce a successor
-        // into a drain that has already dropped its running state.
-        if !stopsAccount {
-            syncing = shouldRetry && !cancelSync
-            synchronizationTask = nil
-        }
+        // Keep syncing = true through health persistence and drain settlement
+        // (cleared right after finishSynchronizationDrain or before retry) so
+        // concurrent callers cannot slip into an unowned gap.
 
         if let context = failureContext {
             do {
@@ -900,15 +917,14 @@ extension CloudKitSynchronizer {
                 !cancelSync &&
                 allowsLocalWorkTail &&
                 !cancelledDueToUnauthentication
+            syncing = false
+            synchronizationTask = nil
+            activeChangeFeedMigration = nil
+            preparedZoneIDsInCurrentRun.removeAll()
             finishSynchronizationDrain(with: .failure(error))
             // Failure observers may synchronously admit a successor. This
             // terminal tail owns only the attempt whose waiters it settled.
             guard canContinue() else { return }
-            // Preserve terminal ownership until the failed drain has released
-            // its waiters, for the same reason as the successful terminal
-            // paths above.
-            syncing = false
-            synchronizationTask = nil
             if shouldStartDeferredLocalWorkDrain {
                 beginSynchronization()
             }
@@ -923,6 +939,7 @@ extension CloudKitSynchronizer {
                 do {
                     try await BigSyncRetrySleep.sleep(for: retryDelay)
                 } catch {
+                    self?.settleCancellationIfCurrentAttempt(attemptID)
                     return
                 }
             }
@@ -990,10 +1007,20 @@ enum BigSyncRetrySleep {
             ) else {
                 throw BigSyncRetrySleepError.invalidDelay
             }
-            try await Task.sleep(nanoseconds: nanoseconds)
+            let nextRemaining: TimeInterval?
             if remaining.isFinite {
                 let consumed = Double(nanoseconds) / 1_000_000_000
-                remaining = max(0, remaining - consumed)
+                let candidate = max(0, remaining - consumed)
+                guard candidate < remaining else {
+                    throw BigSyncRetrySleepError.invalidDelay
+                }
+                nextRemaining = candidate
+            } else {
+                nextRemaining = nil
+            }
+            try await Task.sleep(nanoseconds: nanoseconds)
+            if let nextRemaining {
+                remaining = nextRemaining
             }
         }
     }
@@ -1325,11 +1352,14 @@ extension CloudKitSynchronizer {
             }
 
             serverChangeToken = token
+            consecutiveTokenRecoveryRetries = 0
             if activeSynchronizationMode == .sync {
-                let shouldUpload = !afterUpload || modelAdapters.contains(where: { $0.hasChanges })
+                let shouldUpload = !afterUpload
+                    || (lastUploadPerformedMutations && modelAdapters.contains(where: { $0.hasChanges }))
                 // The pending-state getter is a synchronous callback boundary.
                 try checkSynchronizationAttempt(attemptID)
                 if shouldUpload {
+                    lastUploadPerformedMutations = false
                     try await uploadChanges()
                     return
                 }
@@ -1416,23 +1446,35 @@ extension CloudKitSynchronizer {
         let deletionClassification = CloudKitLossClassifier.classify(
             deletions: pageDeletions
         )
+        let isRecreatedLocalRebootstrapZone =
+            activeChangeFeedMigration?.mode == .localDatasetRebootstrap
+                && changedZoneIDs.contains(configuredZoneID)
         if let disposition = deletionClassification
             .zoneDispositions[configuredZoneID],
            let context = activeRunContext {
-            let encryptedRecoveryWasActive =
-                isEncryptedDataResetRecoveryActive
-            if let lifecycleError = applyCloudKitLoss(
-                disposition,
-                zoneID: configuredZoneID,
-                context: context,
-                allowsEncryptedBootstrapAbsence:
-                    encryptedRecoveryWasActive
-            ) {
-                throw lifecycleError
-            }
-            if disposition == .encryptedDataReset,
-               encryptedRecoveryWasActive {
+            if isRecreatedLocalRebootstrapZone,
+               disposition != .encryptedDataReset {
+                // User-confirmed local-dataset-rebootstrap deleted and
+                // immediately recreated this zone. Ignore the prior deletion
+                // tombstone in nil-token database history so the recreated zone
+                // is not immediately classified as `.terminal(.deleted)`.
                 recoverableEncryptedZoneIDs.insert(configuredZoneID)
+            } else {
+                let encryptedRecoveryWasActive =
+                    isEncryptedDataResetRecoveryActive
+                if let lifecycleError = applyCloudKitLoss(
+                    disposition,
+                    zoneID: configuredZoneID,
+                    context: context,
+                    allowsEncryptedBootstrapAbsence:
+                        encryptedRecoveryWasActive
+                ) {
+                    throw lifecycleError
+                }
+                if disposition == .encryptedDataReset,
+                   encryptedRecoveryWasActive {
+                    recoverableEncryptedZoneIDs.insert(configuredZoneID)
+                }
             }
         }
 
@@ -1848,12 +1890,16 @@ extension CloudKitSynchronizer {
                    isZoneNotFoundOrDeletedError(error) {
                     for adapter in modelAdapters {
                         try await revalidateActiveRunContext(for: attemptID, preserving: error)
+                        preparedZoneIDsInCurrentRun.remove(adapter.recordZoneID)
                         activeZoneTokens[adapter.recordZoneID] = nil
                         try await adapter.saveToken(nil)
                         try await revalidateActiveRunContext(for: attemptID, preserving: error)
                     }
                 }
                 if shouldRetryUpload(for: error as NSError) {
+                    if isLimitExceededError(error as NSError) {
+                        reduceBatchSize()
+                    }
                     //                    print("# uploadChanges() failed, retrying via fetchChanges()")
                     uploadRetries += 1
                     logger.info("QSCloudKitSynchronizer >> Retrying upload due to error \((error as NSError).description.prefix(200)), beginning with fetching changes...")
@@ -1967,6 +2013,10 @@ extension CloudKitSynchronizer {
         completion: @Sendable @BigSyncBackgroundActor @escaping (Error?) async throws -> ()
     ) async throws {
         try checkSynchronizationAttempt(attemptID)
+        if preparedZoneIDsInCurrentRun.contains(adapter.recordZoneID) {
+            try await completion(nil)
+            return
+        }
         let shouldSetup = try await needsZoneSetup(adapter: adapter)
         try checkSynchronizationAttempt(attemptID)
         guard shouldSetup else {
@@ -1977,7 +2027,12 @@ extension CloudKitSynchronizer {
         try await setupRecordZoneID(
             adapter.recordZoneID,
             attemptID: attemptID,
-            completion: completion
+            completion: { [weak self] error in
+                if error == nil, self?.synchronizationAttemptID == attemptID {
+                    self?.preparedZoneIDsInCurrentRun.insert(adapter.recordZoneID)
+                }
+                try await completion(error)
+            }
         )
     }
     

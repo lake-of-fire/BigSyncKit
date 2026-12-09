@@ -340,8 +340,15 @@ extension KeyValueStore {
     /// `synchronize()`.  We intentionally retain an unreadable-file error:
     /// treating corrupt existing state as an empty dictionary could cause a
     /// synchronizer to create fresh cursors over an old namespace.
-    @objc public private(set) var lastPersistenceError: NSError?
-    private var hasUncommittedMutationFailure = false
+    @objc public var lastPersistenceError: NSError? {
+        lock.withLock { _lastPersistenceError }
+    }
+    private var _lastPersistenceError: NSError?
+    private var uncommittedFailedKeys = Set<String>()
+    private var hasGeneralUncommittedFailure = false
+    private var hasUncommittedMutationFailure: Bool {
+        !uncommittedFailedKeys.isEmpty || hasGeneralUncommittedFailure
+    }
 
     private let lockFileURL: URL
     private let beforeAtomicReplace: (() throws -> Void)?
@@ -353,6 +360,18 @@ extension KeyValueStore {
     private var lockFileDevice: dev_t?
     private var lockFileInode: ino_t?
     private var currentExecution: RealmWriteExecutionLease?
+
+    private struct FileStatFingerprint: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+    }
+    private var cachedStorageFingerprint: FileStatFingerprint?
+    private var cachedStorage: [String: Any]?
 
     private final class UnreadableValue: NSObject {
         static let shared = UnreadableValue()
@@ -430,10 +449,10 @@ extension KeyValueStore {
                 } else {
                     updatedStorage.removeValue(forKey: defaultName)
                 }
-                persist(updatedStorage)
+                persist(updatedStorage, mutatedKey: defaultName)
             }
-            if !acquiredLock {
-                hasUncommittedMutationFailure = true
+            if !acquiredLock, !(_lastPersistenceError is CancellationError) {
+                uncommittedFailedKeys.insert(defaultName)
             }
         }
     }
@@ -448,10 +467,10 @@ extension KeyValueStore {
                 guard var updatedStorage = reloadStorageLocked() else { return }
                 guard !hasUncommittedMutationFailure else { return }
                 updatedStorage.removeValue(forKey: defaultName)
-                persist(updatedStorage)
+                persist(updatedStorage, mutatedKey: defaultName)
             }
-            if !acquiredLock {
-                hasUncommittedMutationFailure = true
+            if !acquiredLock, !(_lastPersistenceError is CancellationError) {
+                uncommittedFailedKeys.insert(defaultName)
             }
         }
     }
@@ -459,7 +478,7 @@ extension KeyValueStore {
     @objc public func synchronize() -> Bool {
         lock.withLock {
             guard reloadStorage(lockMode: LOCK_SH) != nil else { return false }
-            return lastPersistenceError == nil
+            return _lastPersistenceError == nil
         }
     }
 
@@ -468,7 +487,7 @@ extension KeyValueStore {
             try withFileLockThrowing(mode: LOCK_EX) {
                 let storage = try reloadStorageLockedThrowing()
                 if hasUncommittedMutationFailure {
-                    throw lastPersistenceError
+                    throw _lastPersistenceError
                         ?? DurableKeyValueStoreError.mutationNotDurable
                 }
                 try persistThrowing(storage)
@@ -481,7 +500,7 @@ extension KeyValueStore {
             try withFileLockThrowing(mode: LOCK_SH) {
                 _ = try reloadStorageLockedThrowing()
                 if hasUncommittedMutationFailure {
-                    throw lastPersistenceError
+                    throw _lastPersistenceError
                         ?? DurableKeyValueStoreError.mutationNotDurable
                 }
             }
@@ -493,7 +512,7 @@ extension KeyValueStore {
             try withFileLockThrowing(mode: LOCK_SH) {
                 let storage = try reloadStorageLockedThrowing()
                 if hasUncommittedMutationFailure {
-                    throw lastPersistenceError
+                    throw _lastPersistenceError
                         ?? DurableKeyValueStoreError.mutationNotDurable
                 }
                 return storage[defaultName]
@@ -506,16 +525,12 @@ extension KeyValueStore {
             do {
                 try withFileLockThrowing(mode: LOCK_EX) {
                     var storage = try reloadStorageLockedThrowing()
-                    if hasUncommittedMutationFailure {
-                        throw lastPersistenceError
-                            ?? DurableKeyValueStoreError.mutationNotDurable
-                    }
                     if let value {
                         storage[defaultName] = value
                     } else {
                         storage.removeValue(forKey: defaultName)
                     }
-                    try persistThrowing(storage)
+                    try persistThrowing(storage, mutatedKey: defaultName)
                 }
             } catch {
                 // A throwing caller observes this failure immediately, while
@@ -523,7 +538,7 @@ extension KeyValueStore {
                 // sync boundary from silently succeeding after a plain read.
                 // persistThrowing latches publication failures. An admission
                 // failure happened before publication and remains retryable.
-                lastPersistenceError = error as NSError
+                _lastPersistenceError = error as NSError
                 throw error
             }
         }
@@ -550,7 +565,7 @@ extension KeyValueStore {
             try withFileLockThrowing(mode: mode, body)
             return true
         } catch {
-            lastPersistenceError = error as NSError
+            _lastPersistenceError = error as NSError
             return false
         }
     }
@@ -641,55 +656,130 @@ extension KeyValueStore {
         lockFileInode = nil
     }
 
+    private func currentStatFingerprint() -> FileStatFingerprint? {
+        var info = stat()
+        guard Darwin.lstat(fileURL.path, &info) == 0,
+              (info.st_mode & S_IFMT) != S_IFLNK else {
+            return nil
+        }
+        return FileStatFingerprint(
+            device: info.st_dev,
+            inode: info.st_ino,
+            size: info.st_size,
+            mtimeSec: info.st_mtimespec.tv_sec,
+            mtimeNsec: info.st_mtimespec.tv_nsec,
+            ctimeSec: info.st_ctimespec.tv_sec,
+            ctimeNsec: info.st_ctimespec.tv_nsec
+        )
+    }
+
     private func reloadStorageLocked() -> [String: Any]? {
+        if writesAtomically,
+           let cachedFingerprint = cachedStorageFingerprint,
+           let cachedStorage,
+           let currentFingerprint = currentStatFingerprint(),
+           currentFingerprint == cachedFingerprint {
+            if !hasUncommittedMutationFailure { _lastPersistenceError = nil }
+            return cachedStorage
+        }
+        let fingerprintBeforeRead = writesAtomically ? currentStatFingerprint() : nil
         switch Self.loadStorage(from: fileURL) {
             case .missing:
-                if !hasUncommittedMutationFailure { lastPersistenceError = nil }
+                cachedStorageFingerprint = nil
+                cachedStorage = nil
+                if !hasUncommittedMutationFailure { _lastPersistenceError = nil }
                 return [:]
             case let .value(storage):
-                if !hasUncommittedMutationFailure { lastPersistenceError = nil }
+                if writesAtomically,
+                   let fingerprintBeforeRead,
+                   let fingerprintAfterRead = currentStatFingerprint(),
+                   fingerprintBeforeRead == fingerprintAfterRead {
+                    cachedStorageFingerprint = fingerprintAfterRead
+                    cachedStorage = storage
+                } else {
+                    cachedStorageFingerprint = nil
+                    cachedStorage = nil
+                }
+                if !hasUncommittedMutationFailure { _lastPersistenceError = nil }
                 return storage
             case let .unreadable(error):
-                lastPersistenceError = error
+                cachedStorageFingerprint = nil
+                cachedStorage = nil
+                _lastPersistenceError = error
                 return nil
         }
     }
 
     private func reloadStorageLockedThrowing() throws -> [String: Any] {
+        if writesAtomically,
+           let cachedFingerprint = cachedStorageFingerprint,
+           let cachedStorage,
+           let currentFingerprint = currentStatFingerprint(),
+           currentFingerprint == cachedFingerprint {
+            if !hasUncommittedMutationFailure { _lastPersistenceError = nil }
+            return cachedStorage
+        }
+        let fingerprintBeforeRead = writesAtomically ? currentStatFingerprint() : nil
         switch Self.loadStorage(from: fileURL) {
         case .missing:
-            if !hasUncommittedMutationFailure { lastPersistenceError = nil }
+            cachedStorageFingerprint = nil
+            cachedStorage = nil
+            if !hasUncommittedMutationFailure { _lastPersistenceError = nil }
             return [:]
         case let .value(storage):
-            if !hasUncommittedMutationFailure { lastPersistenceError = nil }
+            if writesAtomically,
+               let fingerprintBeforeRead,
+               let fingerprintAfterRead = currentStatFingerprint(),
+               fingerprintBeforeRead == fingerprintAfterRead {
+                cachedStorageFingerprint = fingerprintAfterRead
+                cachedStorage = storage
+            } else {
+                cachedStorageFingerprint = nil
+                cachedStorage = nil
+            }
+            if !hasUncommittedMutationFailure { _lastPersistenceError = nil }
             return storage
         case let .unreadable(error):
-            lastPersistenceError = error
+            cachedStorageFingerprint = nil
+            cachedStorage = nil
+            _lastPersistenceError = error
             throw error
         }
     }
 
-    private func persist(_ updatedStorage: [String: Any]) {
+    private func persist(_ updatedStorage: [String: Any], mutatedKey: String? = nil) {
         do {
-            try persistThrowing(updatedStorage)
+            try persistThrowing(updatedStorage, mutatedKey: mutatedKey)
         } catch {
-            hasUncommittedMutationFailure = true
-            lastPersistenceError = error as NSError
+            if !(error is CancellationError) {
+                if let mutatedKey {
+                    uncommittedFailedKeys.insert(mutatedKey)
+                } else {
+                    hasGeneralUncommittedFailure = true
+                }
+            }
+            _lastPersistenceError = error as NSError
         }
     }
 
-    private func persistThrowing(_ updatedStorage: [String: Any]) throws {
+    private func persistThrowing(_ updatedStorage: [String: Any], mutatedKey: String? = nil) throws {
         try currentExecution?.checkpoint()
         guard PropertyListSerialization.propertyList(updatedStorage, isValidFor: .binary) else {
-            hasUncommittedMutationFailure = true
+            if let mutatedKey {
+                uncommittedFailedKeys.insert(mutatedKey)
+            } else {
+                hasGeneralUncommittedFailure = true
+            }
             let error = NSError(
                 domain: "FileKeyValueStore",
                 code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "FileKeyValueStore accepts property-list values only"]
             )
-            lastPersistenceError = error
+            _lastPersistenceError = error
             throw error
         }
+        cachedStorageFingerprint = nil
+        cachedStorage = nil
         var publicationStarted = false
         do {
             let data = try PropertyListSerialization.data(
@@ -738,6 +828,7 @@ extension KeyValueStore {
                 try handle.close()
             }
             try synchronizeDirectory()
+            let fingerprintBeforeVerify = writesAtomically ? currentStatFingerprint() : nil
             guard case let .value(persisted) = Self.loadStorage(from: fileURL),
                   NSDictionary(dictionary: persisted).isEqual(to: updatedStorage) else {
                 throw NSError(
@@ -746,13 +837,30 @@ extension KeyValueStore {
                     userInfo: [NSLocalizedDescriptionKey: "FileKeyValueStore could not verify its persisted plist"]
                 )
             }
-            hasUncommittedMutationFailure = false
-            lastPersistenceError = nil
+            if let mutatedKey {
+                uncommittedFailedKeys.remove(mutatedKey)
+            } else {
+                hasGeneralUncommittedFailure = false
+            }
+            if !hasUncommittedMutationFailure {
+                _lastPersistenceError = nil
+            }
+            if writesAtomically,
+               let fingerprintBeforeVerify,
+               let fingerprintAfterVerify = currentStatFingerprint(),
+               fingerprintBeforeVerify == fingerprintAfterVerify {
+                cachedStorageFingerprint = fingerprintAfterVerify
+                cachedStorage = persisted
+            }
         } catch {
             if publicationStarted || !(error is CancellationError) {
-                hasUncommittedMutationFailure = true
+                if let mutatedKey {
+                    uncommittedFailedKeys.insert(mutatedKey)
+                } else {
+                    hasGeneralUncommittedFailure = true
+                }
             }
-            lastPersistenceError = error as NSError
+            _lastPersistenceError = error as NSError
             throw error
         }
     }

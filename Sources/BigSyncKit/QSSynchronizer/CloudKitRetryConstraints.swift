@@ -41,11 +41,18 @@ struct CloudKitRetryConstraints {
         containsAccountChange = inspection.containsAccountChange
         codes = Set(errors.map(\.code))
         hasRetryDirective = errors.contains { $0.userInfo[CKErrorRetryAfterKey] != nil }
+        // Reject extreme finite values that would overflow Date arithmetic or
+        // stall sleep subtraction; hasRetryDirective still blocks immediate repair.
+        let maximumValidRetryAfter: TimeInterval = 10 * 365 * 24 * 60 * 60
         serverMinimum = errors.compactMap {
             ($0.userInfo[CKErrorRetryAfterKey] as? NSNumber)?.doubleValue
-        }.filter { $0.isFinite && $0 >= 0 }.max()
+        }.filter { $0.isFinite && $0 >= 0 && $0 <= maximumValidRetryAfter }.max()
         containsOnlySizeLimitFailures = isErrorGraphComplete && codes.contains(.limitExceeded)
-            && Self.isFailureTree(error, allowing: [.limitExceeded, .batchRequestFailed])
+            && Self.isFailureTree(
+                error,
+                allowing: [.limitExceeded, .batchRequestFailed],
+                allowingDirectMissingItemDetail: true
+            )
     }
 
     private enum FailureTreeVisit {
@@ -115,12 +122,31 @@ struct CloudKitRetryConstraints {
             }
             var maximumChildHeight = 0
             for child in children {
-                // This exception belongs to the direct public unknownItem edge,
-                // never to a memoized node: a shared detail reached through a
-                // nested path must still fail the ordinary pure-tree proof.
+                // This exception belongs to direct public CloudKit provider
+                // diagnostic leaves, never to a memoized node: a shared detail
+                // reached through a nested path must still fail the ordinary
+                // pure-tree proof.
                 if allowingDirectMissingItemDetail, depth == 0,
                    cloudError.code == .unknownItem,
-                   isObservedMissingItemDetail(child as NSError) {
+                   isObservedProviderDetail(child as NSError, expectedCode: 2003) {
+                    maximumChildHeight = max(maximumChildHeight, 1)
+                    continue
+                }
+                if allowingDirectMissingItemDetail,
+                   cloudError.code == .serverRecordChanged,
+                   isObservedProviderDetail(child as NSError, expectedCode: 2004) {
+                    maximumChildHeight = max(maximumChildHeight, 1)
+                    continue
+                }
+                if allowingDirectMissingItemDetail,
+                   cloudError.code == .limitExceeded,
+                   isObservedProviderDetail(child as NSError, expectedCode: 2023) {
+                    maximumChildHeight = max(maximumChildHeight, 1)
+                    continue
+                }
+                if allowingDirectMissingItemDetail, depth == 0,
+                   cloudError.code == .partialFailure,
+                   isObservedProviderDetail(child as NSError, expectedCode: 1011) {
                     maximumChildHeight = max(maximumChildHeight, 1)
                     continue
                 }
@@ -137,12 +163,13 @@ struct CloudKitRetryConstraints {
         return height(of: error as NSError, depth: 0) != nil
     }
 
-    private static func isObservedMissingItemDetail(_ error: NSError) -> Bool {
-        // Signed macOS record and subscription lookups returned public
-        // unknownItem with this immediate SDK-private diagnostic. Only the
-        // public result can prove absence. Reject additional causes, item
+    static func isObservedProviderDetail(_ error: NSError, expectedCode: Int) -> Bool {
+        // Signed macOS/iOS CloudKit operations return public CKErrors with an
+        // immediate SDK-private diagnostic leaf (2003 for unknownItem, 2004
+        // for serverRecordChanged, 1011 for partialFailure). Only the public
+        // result can prove the outcome. Reject additional causes, item
         // containers and retry metadata, including malformed payloads.
-        guard error.domain == "CKInternalErrorDomain", error.code == 2003 else { return false }
+        guard error.domain == "CKInternalErrorDomain", error.code == expectedCode else { return false }
         let info = error.userInfo
         return info[NSUnderlyingErrorKey] == nil
             && info[NSMultipleUnderlyingErrorsKey] == nil
@@ -162,7 +189,11 @@ public enum BigSyncCloudKitRetryPolicy {
             && !constraints.blocksAccountOperations
             && !constraints.requestsTokenRecovery
             && constraints.codes.contains(.serverRecordChanged)
-            && CloudKitRetryConstraints.isFailureTree(error, allowing: [.serverRecordChanged])
+            && CloudKitRetryConstraints.isFailureTree(
+                error,
+                allowing: [.serverRecordChanged],
+                allowingDirectMissingItemDetail: true
+            )
     }
 
     /// A single requested record may be treated as absent only when its own
@@ -193,7 +224,12 @@ public enum BigSyncCloudKitRetryPolicy {
             guard partial.isComplete, partial.entries.count == 1,
                   let item = partial.entries.first,
                   let itemID = item.key as? CKSubscription.ID, itemID == identifier,
-                  underlying.isComplete, underlying.errors.isEmpty,
+                  underlying.isComplete,
+                  underlying.errors.allSatisfy({
+                      CloudKitRetryConstraints.isObservedProviderDetail(
+                          $0 as NSError, expectedCode: 1011
+                      )
+                  }),
                   info[CKErrorRetryAfterKey] == nil else { return false }
             itemError = item.error
         } else {

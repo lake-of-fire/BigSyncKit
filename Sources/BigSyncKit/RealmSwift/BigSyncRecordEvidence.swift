@@ -91,12 +91,37 @@ enum BigSyncRecordEvidenceLimits {
     static let maximumConflictCount = 512
     static let maximumPreservationReceiptCount = 4096
 
-    static func admit(additionalBytes: Int, in realm: Realm) throws {
+    static func admit(
+        additionalBytes: Int,
+        namespace: String? = nil,
+        preservationNamespace: String? = nil,
+        in realm: Realm
+    ) throws {
+        // Purge stale prior-binding evidence for this same account/zone while
+        // preserving foreign-account/zone rows and note preservation receipts.
+        if let namespace, let preservationNamespace, !preservationNamespace.isEmpty {
+            let staleSubmissions = Array(realm.objects(BigSyncRecordSubmission.self).filter {
+                $0.namespace != namespace && $0.namespace.hasPrefix(preservationNamespace)
+            })
+            if !staleSubmissions.isEmpty {
+                realm.delete(staleSubmissions)
+            }
+            let staleConflicts = Array(realm.objects(BigSyncRecordConflict.self).filter {
+                !$0.isPreservationReceipt
+                    && $0.namespace != namespace
+                    && $0.namespace.hasPrefix(preservationNamespace)
+            })
+            if !staleConflicts.isEmpty {
+                realm.delete(staleConflicts)
+            }
+        }
         var bytes = 0
         for row in realm.objects(BigSyncRecordSubmission.self) {
+            if let namespace, row.namespace != namespace { continue }
             bytes += row.payload.count
         }
-        for row in realm.objects(BigSyncRecordConflict.self) {
+        for row in realm.objects(BigSyncRecordConflict.self) where !row.isResolved {
+            if let namespace, row.namespace != namespace { continue }
             bytes += row.localPayload.count + row.incomingPayload.count
         }
         guard additionalBytes <= maximumRealmBytes - bytes else {
@@ -300,7 +325,12 @@ struct BigSyncRecordEvidenceStore {
         try context.validate(in: realm)
         guard submission(recordName: record.recordID.recordName) == nil else { return }
         let payload = try BigSyncRecordPayload.encode(record)
-        try BigSyncRecordEvidenceLimits.admit(additionalBytes: payload.count, in: realm)
+        try BigSyncRecordEvidenceLimits.admit(
+            additionalBytes: payload.count,
+            namespace: context.namespace,
+            preservationNamespace: context.preservationNamespace,
+            in: realm
+        )
         let row = BigSyncRecordSubmission()
         row.id = BigSyncRecordPayload.identity([context.namespace, record.recordID.recordName])
         row.recordName = record.recordID.recordName
@@ -346,10 +376,17 @@ struct BigSyncRecordEvidenceStore {
         identity += incomingFields.keys.sorted().map { "incoming:" + $0 + ":" + incomingFields[$0]!.base64EncodedString() }
         let id = BigSyncRecordPayload.identity(identity)
         if realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: id) != nil { return id }
-        guard realm.objects(BigSyncRecordConflict.self).where({ !$0.isPreservationReceipt }).count < BigSyncRecordEvidenceLimits.maximumConflictCount else {
+        guard realm.objects(BigSyncRecordConflict.self).where({
+            $0.namespace == context.namespace && !$0.isPreservationReceipt && !$0.isResolved
+        }).count < BigSyncRecordEvidenceLimits.maximumConflictCount else {
             throw BigSyncRecordContractError.evidenceCapacityExceeded
         }
-        try BigSyncRecordEvidenceLimits.admit(additionalBytes: local.count + remote.count, in: realm)
+        try BigSyncRecordEvidenceLimits.admit(
+            additionalBytes: local.count + remote.count,
+            namespace: context.namespace,
+            preservationNamespace: context.preservationNamespace,
+            in: realm
+        )
         let row = BigSyncRecordConflict()
         row.id = id
         row.recordName = record.recordID.recordName
@@ -401,9 +438,15 @@ struct BigSyncRecordEvidenceStore {
             }
             return
         }
-        guard realm.objects(BigSyncRecordConflict.self).where({ $0.isPreservationReceipt }).count
-                < BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount else {
-            throw BigSyncRecordContractError.evidenceCapacityExceeded
+        let existingReceipts = realm.objects(BigSyncRecordConflict.self).where {
+            $0.isPreservationReceipt
+        }
+        if existingReceipts.count >= BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount {
+            let overflow = existingReceipts.count - BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount + 1
+            let staleReceipts = Array(
+                existingReceipts.sorted(byKeyPath: "createdAt", ascending: true).prefix(overflow)
+            )
+            realm.delete(staleReceipts)
         }
         let receipt = BigSyncRecordConflict()
         receipt.id = receiptID
