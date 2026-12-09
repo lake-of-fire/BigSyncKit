@@ -15,7 +15,7 @@ public struct LastSeenDevice: Identifiable {
         self.deviceName = deviceName
         self.lastSeenOnline = lastSeenOnline
         
-        let interval = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .nanosecond], from: lastSeenOnline, to: Date())
+        let interval = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: lastSeenOnline, to: Date())
         let intervalText: String
         if let year = interval.year, year > 0 {
             intervalText = "\(year) year\(year != 1 ? "s" : "")"
@@ -27,10 +27,10 @@ public struct LastSeenDevice: Identifiable {
             intervalText = "\(hour) hour\(hour != 1 ? "s" : "")"
         } else if let minute = interval.minute, minute > 0 {
             intervalText = "\(minute) minute\(minute != 1 ? "s" : "")"
-        } else if let nanosecond = interval.nanosecond, nanosecond > 0 {
-            intervalText = "\(nanosecond / 1000000000) second\(nanosecond != 1000000000 ? "s" : "")"
+        } else if let second = interval.second, second > 0 {
+            intervalText = "\(second) second\(second != 1 ? "s" : "")"
         } else {
-            intervalText = ""
+            intervalText = "0 seconds"
         }
         humanReadableLastSeenOnline = "\(intervalText) ago"
     }
@@ -58,6 +58,8 @@ public class SyncStatusViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var cloudKitHealthRefreshTask: Task<Void, Never>?
     private var cloudKitHealthRefreshGeneration = 0
+    private var cloudAccountPortRefreshTask: Task<Void, Never>?
+    private var cloudAccountPortRefreshGeneration = 0
 #if DEBUG
     var _testCloudKitSyncHealthSnapshotProvider:
         (@MainActor @Sendable () async -> CloudKitSyncHealthSnapshot?)?
@@ -73,6 +75,9 @@ public class SyncStatusViewModel: ObservableObject {
                 let userInfo = notification.userInfo
                 if let count = userInfo?["CloudKitSynchronizerChangesRemainingToUploadKey"] as? Int {
                     changesRemainingToUpload = count
+                    if count == 0 && syncStatus == "Partial Synchronization Completed" {
+                        syncStatus = "Synchronization Completed"
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -83,6 +88,7 @@ public class SyncStatusViewModel: ObservableObject {
                 // Treat notifications as wakeups. Their payload can belong to
                 // a synchronizer/account that has already been replaced.
                 self?.reloadCloudKitSyncHealth()
+                self?.refreshCloudAccountPortRequirement()
             }
             .store(in: &cancellables)
         
@@ -118,11 +124,8 @@ public class SyncStatusViewModel: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { @Sendable @MainActor [weak self] _ in
                 guard let self else { return }
-                if changesRemainingToUpload ?? 0 > 0 {
-                    syncStatus = "Partial Synchronization Completed"
-                } else {
-                    syncStatus = "Synchronization Completed"
-                }
+                changesRemainingToUpload = 0
+                syncStatus = "Synchronization Completed"
                 refreshCloudAccountPortRequirement()
                 syncFailed = false
                 syncIsOver()
@@ -146,11 +149,7 @@ public class SyncStatusViewModel: ObservableObject {
     /// current account scope before returning persisted state.
     public func restoreCloudKitSyncHealth() {
         reloadCloudKitSyncHealth()
-        Task { @MainActor [weak self] in
-            let portRequirement = try? await BigSyncBackgroundActor.shared
-                .pendingCloudAccountPortRequirement()
-            self?.cloudAccountPortRequirement = portRequirement
-        }
+        refreshCloudAccountPortRequirement()
     }
 
     private func reloadCloudKitSyncHealth() {
@@ -181,10 +180,20 @@ public class SyncStatusViewModel: ObservableObject {
     }
 
     private func refreshCloudAccountPortRequirement() {
-        Task { @MainActor [weak self] in
-            self?.cloudAccountPortRequirement = try? await
+        cloudAccountPortRefreshGeneration &+= 1
+        let generation = cloudAccountPortRefreshGeneration
+        cloudAccountPortRefreshTask?.cancel()
+        cloudAccountPortRefreshTask = Task { @MainActor [weak self] in
+            let portRequirement = try? await
                 BigSyncBackgroundActor.shared
                     .pendingCloudAccountPortRequirement()
+            guard !Task.isCancelled,
+                  let self,
+                  cloudAccountPortRefreshGeneration == generation else {
+                return
+            }
+            cloudAccountPortRequirement = portRequirement
+            cloudAccountPortRefreshTask = nil
         }
     }
 

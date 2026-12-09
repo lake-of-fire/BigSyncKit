@@ -88,7 +88,7 @@ extension RealmSwiftAdapter {
               recordID.recordName.hasPrefix(type.className() + "."),
               !submitted.generation.isEmpty,
               let contract = try BigSyncCompiledRecordContract.compile(type.init()),
-              submitted.schemaSignature == contract.signature else {
+              contract.acceptsBaselineSignature(submitted.schemaSignature) else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }
         let record = try BigSyncRecordPayload.decode(submitted.payload,
@@ -122,20 +122,34 @@ extension RealmSwiftAdapter {
                 throw BigSyncRecordContractError.unexpectedPhysicalDeletion(recordID.recordName)
             }
             let name = recordID.recordName
-            let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+            let rawBase = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+            let base = rawBase.flatMap {
+                ($0.namespace == cut.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                    ? $0 : nil
+            }
             let submitted = matchingSubmission(recordName: name, context: cut.context, in: realm)
             guard base?.revision == expectedRevision,
                   submitted?.candidateIdentity == expectedSubmissionIdentity else { return nil }
             if let submitted {
-                _ = try validatedSubmissionRecord(submitted, recordID: recordID, type: type, context: cut.context)
+                if contract.acceptsBaselineSignature(submitted.schemaSignature) {
+                    _ = try validatedSubmissionRecord(submitted, recordID: recordID, type: type, context: cut.context)
+                } else if !BigSyncCompiledRecordContract.isValidHexSignature(submitted.schemaSignature) {
+                    throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+                }
             }
-            if let base, !base.isComparisonInvalidated, base.namespace != cut.context.namespace {
-                // A failure in this namespace is not evidence about another one.
-                throw BigSyncRecordRebaseError.inconsistentReceipt(name)
-            }
-            if base?.isComparisonInvalidated != true || base?.revision.isEmpty != false
+            let isPriorNamespace = rawBase.map {
+                !$0.namespace.isEmpty && $0.namespace != cut.context.namespace
+            } == true
+            if isPriorNamespace
+                || base?.isComparisonInvalidated != true
+                || base?.revision.isEmpty != false
                 || (submitted != nil && submitted?.comparisonRevision == base?.revision) {
-                BigSyncRecordBaseline.invalidate(recordName: name, in: realm)
+                BigSyncRecordBaseline.invalidate(
+                    recordName: name,
+                    namespace: cut.context.namespace,
+                    schemaSignature: contract.signature,
+                    in: realm
+                )
             }
             guard let fence = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name),
                   fence.isComparisonInvalidated, fence.fields.count == 0,
@@ -215,8 +229,13 @@ extension RealmSwiftAdapter {
         let cut = try currentRecordEvidenceCut()
         let name = recordID.recordName
         let (revision, submissionIdentity) = try withCommittedDisappearanceAuthority(cut, provider: provider, in: target) { snapshot in
+            let currentBase = snapshot.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                .flatMap {
+                    ($0.namespace == cut.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                        ? $0 : nil
+                }
             return (
-                snapshot.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)?.revision,
+                currentBase?.revision,
                 matchingSubmission(recordName: name, context: cut.context, in: snapshot)?.candidateIdentity
             )
         }
@@ -319,8 +338,89 @@ extension RealmSwiftAdapter {
                 legacyGenerations[recordID.recordName] = item.generation
                 continue
             }
-            guard contract.declaration.deletion == .physical else {
-                throw BigSyncRecordContractError.unexpectedPhysicalDeletion(recordID.recordName)
+            if contract.declaration.deletion == .retained {
+                guard let cut = operationCut,
+                      let tracking = provider?.persistenceRealm else {
+                    throw BigSyncRecordContractError.unexpectedPhysicalDeletion(recordID.recordName)
+                }
+                let expectedScope = "retained-physical-deletion:" + recordID.recordName
+                let hasRetainedDeletionQuarantine = withCommittedDisappearanceSnapshot(in: tracking) { snapshot in
+                    activeInboundSemanticQuarantines(
+                        accountScopeIdentifier: cut.context.account,
+                        in: snapshot
+                    ).contains {
+                        $0.recordName == recordID.recordName
+                            && $0.semanticScopeIdentifier == expectedScope
+                    }
+                }
+                guard hasRetainedDeletionQuarantine else {
+                    throw BigSyncRecordContractError.unexpectedPhysicalDeletion(recordID.recordName)
+                }
+                guard let proof = item.comparisonBase,
+                      let submittedIdentity = proof.submissionIdentity,
+                      proof.schemaSignature == contract.signature,
+                      let target = provider?.targetReaderRealmPerSchemaName[type.className()],
+                      let objectID = getObjectIdentifier(recordName: recordID.recordName, entityType: type.className()) else {
+                    throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
+                }
+                guard proof.context == cut.context else { continue }
+                var didInvalidateForRecovery = false
+                try await target.asyncWritePreservingOwnership {
+                    try withDisappearanceAuthority(cut, provider: provider, in: target) {
+                        let name = recordID.recordName
+                        let rawBase = target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                        let base = rawBase.flatMap {
+                            ($0.namespace == cut.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                                ? $0 : nil
+                        }
+                        let submitted = matchingSubmission(recordName: name, context: cut.context, in: target)
+                        guard base?.revision == proof.revision,
+                              let submitted, submitted.candidateIdentity == submittedIdentity,
+                              submitted.comparisonRevision == proof.revision,
+                              submitted.generation == item.generation,
+                              let mutation = target.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
+                              pendingMutationIsEligibleForActiveTransport(mutation),
+                              let object = target.object(ofType: type, forPrimaryKey: objectID),
+                              objectIsEligibleForActiveAccount(object, entityType: type.className()) else { return }
+                        let candidate = try validatedSubmissionRecord(submitted, recordID: recordID, type: type, context: cut.context)
+                        guard candidate.recordChangeTag == item.record.recordChangeTag,
+                              try BigSyncRecordFingerprint.fields(of: decodedComparisonObject(item.record, type: type)) == proof.fields else {
+                            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+                        }
+                        guard candidate.recordChangeTag != nil else { return }
+                        BigSyncRecordBaseline.invalidate(
+                            recordName: name,
+                            namespace: cut.context.namespace,
+                            schemaSignature: contract.signature,
+                            in: target
+                        )
+                        target.delete(submitted)
+                        didInvalidateForRecovery = true
+                    }
+                }
+                if didInvalidateForRecovery {
+                    try await tracking.asyncWritePreservingOwnership {
+                        try withCommittedDisappearanceAuthority(cut, provider: provider, in: target) { snapshot in
+                            let name = recordID.recordName
+                            guard let mutation = snapshot.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
+                                  pendingMutationIsEligibleForActiveTransport(mutation) else { return }
+                            let entity = tracking.object(ofType: SyncedEntity.self, forPrimaryKey: name)
+                                ?? SyncedEntity(entityType: type.className(), identifier: name,
+                                                state: SyncedEntityState.new.rawValue)
+                            guard entity.entityType == type.className() else {
+                                throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+                            }
+                            tracking.add(entity, update: .modified)
+                            entity.encodedRecord = nil
+                            entity.entityState = .new
+                            entity.setPendingMutation(
+                                generation: mutation.generation,
+                                replicaBindingGenerationIdentifier: mutation.replicaBindingGenerationIdentifier
+                            )
+                        }
+                    }
+                }
+                continue
             }
             guard let proof = item.comparisonBase, let submittedIdentity = proof.submissionIdentity,
                   proof.schemaSignature == contract.signature,
@@ -337,7 +437,11 @@ extension RealmSwiftAdapter {
             try await target.asyncWritePreservingOwnership {
                 try withDisappearanceAuthority(cut, provider: provider, in: target) {
                     let name = recordID.recordName
-                    let base = target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                    let rawBase = target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                    let base = rawBase.flatMap {
+                        ($0.namespace == cut.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                            ? $0 : nil
+                    }
                     let submitted = matchingSubmission(recordName: name, context: cut.context, in: target)
                     guard base?.revision == proof.revision,
                           let submitted, submitted.candidateIdentity == submittedIdentity,
@@ -356,9 +460,8 @@ extension RealmSwiftAdapter {
                     // not prove that its uncertain submission was never accepted.
                     // Preserve its exact archive and conditional retry semantics.
                     guard candidate.recordChangeTag != nil else { return }
-                    if let base, !base.isComparisonInvalidated {
-                        guard base.namespace == cut.context.namespace,
-                              base.schemaSignature == proof.schemaSignature,
+                    if let base, !base.isComparisonInvalidated, base.namespace == cut.context.namespace {
+                        guard !base.schemaSignature.isEmpty,
                               base.serverChangeTag == candidate.recordChangeTag else {
                             throw BigSyncRecordRebaseError.inconsistentReceipt(name)
                         }
@@ -424,15 +527,27 @@ extension RealmSwiftAdapter {
             let base = snapshot.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
             let submitted = matchingSubmission(recordName: name, context: cut.context, in: snapshot)
             if mutation == nil {
+                // Missing-target cleanup when the object, journal, and submission
+                // are all already absent: no CloudKit deletion or receipt repair
+                // is required if no current-namespace invalidated fence exists.
+                if object == nil && submitted == nil {
+                    guard let base, base.namespace == cut.context.namespace,
+                          !base.schemaSignature.isEmpty,
+                          base.isComparisonInvalidated, !base.revision.isEmpty,
+                          base.fields.count == 0, base.serverChangeTag == nil, base.acceptedSystemFields == nil else {
+                        return .none
+                    }
+                    return .repairTracking(revision: base.revision)
+                }
                 // A crash after the target-first delete acknowledgement can leave
                 // old tracking work. The durable disposition has no journal or
                 // submission and a retained invalidated revision; finish only its
                 // cache phase. Do not manufacture another CloudKit deletion.
                 guard submitted == nil, let base, base.namespace == cut.context.namespace,
-                      base.schemaSignature == contract.signature,
+                      !base.schemaSignature.isEmpty,
                       base.isComparisonInvalidated, !base.revision.isEmpty,
                       base.fields.count == 0, base.serverChangeTag == nil, base.acceptedSystemFields == nil,
-                      object == nil || object.map(BigSyncRecordLifecycle.isPhysicalDeletion) == true else {
+                      object.map(BigSyncRecordLifecycle.isPhysicalDeletion) == true else {
                     throw BigSyncRecordRebaseError.inconsistentReceipt(name)
                 }
                 return .repairTracking(revision: base.revision)
@@ -440,14 +555,24 @@ extension RealmSwiftAdapter {
             guard let mutation, mutation.generation == generation,
                   pendingMutationIsEligibleForActiveTransport(mutation),
                   object == nil || object.map(BigSyncRecordLifecycle.isPhysicalDeletion) == true else { return .none }
+            var submissionIdentityForEvidence: String?
             if let submitted {
                 guard submitted.generation != generation else {
                     throw BigSyncRecordRebaseError.inconsistentReceipt(name)
                 }
-                _ = try validatedSubmissionRecord(submitted, recordID: recordID, type: type, context: cut.context)
+                if contract.acceptsBaselineSignature(submitted.schemaSignature) {
+                    _ = try validatedSubmissionRecord(submitted, recordID: recordID, type: type, context: cut.context)
+                    submissionIdentityForEvidence = submitted.candidateIdentity
+                } else if BigSyncCompiledRecordContract.isValidHexSignature(submitted.schemaSignature) {
+                    submissionIdentityForEvidence = submitted.candidateIdentity
+                }
+            }
+            let filteredBase = base.flatMap {
+                ($0.namespace == cut.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                    ? $0 : nil
             }
             return .deletion(.init(recordID: recordID, entityType: type.className(), cut: cut,
-                revision: base?.revision, submissionIdentity: submitted?.candidateIdentity,
+                revision: filteredBase?.revision, submissionIdentity: submissionIdentityForEvidence,
                 schemaSignature: contract.signature))
         }
         switch preparation {

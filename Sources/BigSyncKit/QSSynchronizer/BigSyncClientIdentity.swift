@@ -152,6 +152,12 @@ final class BigSyncClientProcessPresence {
             let peer: Owner
             do { peer = try readOwner(at: url) }
             catch where Self.isMissing(error) { continue }
+            catch is DecodingError {
+                // Corrupt/truncated presence file from an interrupted writer:
+                // unlink it rather than permanently wedging restore exclusion.
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
             if peer == owner { continue }
             guard !isAlive(peer) else {
                 throw BigSyncClientIdentityLeaseError.restoreInProgress
@@ -181,7 +187,21 @@ final class BigSyncClientProcessPresence {
 
     private func publishOwner(at url: URL) throws {
         let data = try JSONEncoder().encode(Record(version: 1, owner: owner))
-        try data.write(to: url, options: .atomic)
+        let parent = url.deletingLastPathComponent()
+        let temporaryURL = parent.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        try data.write(to: temporaryURL, options: .withoutOverwriting)
+        let handle = try FileHandle(forWritingTo: temporaryURL)
+        try handle.synchronize()
+        try handle.close()
+        var exclusions = URLResourceValues()
+        exclusions.isExcludedFromBackup = true
+        var mutableTemporaryURL = temporaryURL
+        try? mutableTemporaryURL.setResourceValues(exclusions)
+        guard Darwin.rename(temporaryURL.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        try? bigSyncSynchronizeDirectory(at: parent)
     }
 
     private func readOwner(at url: URL) throws -> Owner {
@@ -355,15 +375,22 @@ enum BigSyncClientIdentityLeaseRegistry {
         guard lease.mode == .registered else {
             throw BigSyncClientIdentityLeaseError.restoreInProgress
         }
-        if lease.retainsSharedLock, bigSyncFlock(lease.descriptor, LOCK_UN) != 0 {
-            throw BigSyncClientIdentityLeaseError.leaseUnavailable(Int32(errno))
-        }
+        // Attempt an atomic in-place upgrade to LOCK_EX | LOCK_NB without
+        // releasing LOCK_SH first; dropping LOCK_SH would open an unprotected
+        // window and a blocking LOCK_SH re-acquisition under NSRecursiveLock
+        // would deadlock if a peer grabbed LOCK_EX in the gap.
         guard bigSyncFlock(lease.descriptor, LOCK_EX | LOCK_NB) == 0 else {
             let lockError = Int32(errno)
-            // Desktop clients must reacquire their legacy fence before any
-            // caller can continue using an already-open Realm.
-            if lease.retainsSharedLock, bigSyncFlock(lease.descriptor, LOCK_SH) != 0 {
-                throw BigSyncClientIdentityLeaseError.leaseUnavailable(Int32(errno))
+            // On Darwin/BSD, a failed non-blocking LOCK_EX upgrade can drop the
+            // descriptor's existing LOCK_SH; restore LOCK_SH | LOCK_NB before throwing.
+            // If LOCK_SH cannot be re-acquired, evict the lease from `leases` so
+            // an unlocked descriptor is never retained; `Lease.deinit` closes the fd
+            // once the local `lease` reference goes out of scope (avoiding double-close).
+            if lease.retainsSharedLock {
+                if bigSyncFlock(lease.descriptor, LOCK_SH | LOCK_NB) != 0 {
+                    let normalized = url.standardizedFileURL.path
+                    leases.removeValue(forKey: normalized)
+                }
             }
             if lockError == EWOULDBLOCK || lockError == EAGAIN {
                 throw BigSyncClientIdentityLeaseError.restoreInProgress

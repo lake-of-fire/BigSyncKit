@@ -382,6 +382,7 @@ extension CloudKitSynchronizer {
             )
             try checkSynchronizationAttempt(attemptID)
             guard !prepared.isEmpty else { return }
+            lastUploadPerformedMutations = true
             try validatePreparedMutationRecordIDs(
                 prepared.map { $0.record.recordID }, in: adapter.recordZoneID
             )
@@ -389,7 +390,19 @@ extension CloudKitSynchronizer {
 
             let uncertain = prepared.filter(\.requiresAcceptanceCheck)
             if !uncertain.isEmpty, let lookup = recordStore as? any CloudKitRecordFetching {
-                let fetched = try await lookup.fetchRecords(with: uncertain.map { $0.record.recordID })
+                let fetched: [CKRecord.ID: Result<CKRecord, Error>]
+                do {
+                    fetched = try await lookup.fetchRecords(with: uncertain.map { $0.record.recordID })
+                } catch {
+                    try checkSynchronizationAttempt(attemptID)
+                    guard try retrySmallerMutationBatch(
+                        after: error, attemptedCount: uncertain.count,
+                        requestedBatchSize: requestedBatchSize,
+                        ceiling: &sizeLimitCeiling, for: attemptID
+                    ) else { throw error }
+                    try await revalidateActiveRunContext(for: attemptID, preserving: error)
+                    continue
+                }
                 // Collect missing/malformed slots before the account await,
                 // while retaining the existing fail-fast lookup import policy.
                 let validatedFetched = validatedMutationResults(
@@ -421,6 +434,14 @@ extension CloudKitSynchronizer {
                                 failedRecordIDs: [id], otherFailures: returnedFailures
                             )
                         }
+                        if compatibilityVersion > 0,
+                           let version = record[cloudKitSynchronizerModelCompatibilityVersionKey] as? Int,
+                           version > compatibilityVersion {
+                            throw preservingSiblingMutationFailures(
+                                SyncError.higherModelVersionFound,
+                                failedRecordIDs: [id], otherFailures: returnedFailures
+                            )
+                        }
                         observations.append(record)
                     case let .failure(error):
                         let ns = error as NSError
@@ -444,6 +465,7 @@ extension CloudKitSynchronizer {
                                 maximumPerGeneration: Self.maximumHandledRecordRetries,
                                 maximumPerDrain: Self.maximumHandledRetriesPerDrain)
                         }
+                        synchronizationDrainDidImportChanges = true
                         outcomes = try await adapter.saveChanges(in: observations, forceSave: true)
                         try validateInboundLiveResults(outcomes, records: observations)
                         try checkSynchronizationAttempt(attemptID)
@@ -652,6 +674,22 @@ extension CloudKitSynchronizer {
                     .sorted {
                         $0.recordID.recordName < $1.recordID.recordName
                     }
+                if compatibilityVersion > 0,
+                   conflictedRecords.contains(where: { record in
+                       guard let version = record[
+                           cloudKitSynchronizerModelCompatibilityVersionKey
+                       ] as? Int else {
+                           return false
+                       }
+                       return version > compatibilityVersion
+                   }) {
+                    throw preservingSiblingMutationFailures(
+                        SyncError.higherModelVersionFound,
+                        failedRecordIDs: conflictedRecords.map(\.recordID),
+                        otherFailures: unresolvedFailures
+                    )
+                }
+                synchronizationDrainDidImportChanges = true
                 let results: [InboundLiveResult]
                 do {
                     results = try await adapter.saveChanges(
@@ -766,6 +804,7 @@ extension CloudKitSynchronizer {
             )
             try checkSynchronizationAttempt(attemptID)
             guard !prepared.isEmpty else { return }
+            lastUploadPerformedMutations = true
 
             let recordIDs = prepared.map(\.recordID)
             try validatePreparedMutationRecordIDs(recordIDs, in: adapter.recordZoneID)
@@ -924,6 +963,19 @@ extension CloudKitSynchronizer {
                 )
             }
             if !conflictedRecordsByID.isEmpty {
+                // Reject deletion rebase against a record authored by an
+                // incompatible newer client rather than overwriting/deleting it.
+                if compatibilityVersion > 0,
+                   conflictedRecordsByID.values.contains(where: { record in
+                       let version = record[cloudKitSynchronizerModelCompatibilityVersionKey] as? Int ?? 0
+                       return version > compatibilityVersion
+                   }) {
+                    throw preservingSiblingMutationFailures(
+                        SyncError.higherModelVersionFound,
+                        failedRecordIDs: Array(conflictedRecordsByID.keys),
+                        otherFailures: unresolvedFailures
+                    )
+                }
                 // Rebase only server system fields before retrying the local
                 // tombstone. Applying inbound model values here would either
                 // overwrite the local delete or be (correctly) ignored by a

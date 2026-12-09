@@ -361,7 +361,12 @@ extension BigSyncRecordBaseline {
         return true
     }
 
-    static func invalidate(recordName: String, in realm: Realm) {
+    static func invalidate(
+        recordName: String,
+        namespace: String? = nil,
+        schemaSignature: String? = nil,
+        in realm: Realm
+    ) {
         precondition(realm.isInWriteTransaction)
         guard isEnabled(in: realm) else { return }
         let existing = realm.object(ofType: Self.self, forPrimaryKey: recordName)
@@ -370,6 +375,8 @@ extension BigSyncRecordBaseline {
         // an older nil-based receipt install an ancestor from the previous life.
         let row = existing ?? Self()
         if existing == nil { row.recordName = recordName }
+        if let namespace { row.namespace = namespace }
+        if let schemaSignature { row.schemaSignature = schemaSignature }
         row.isComparisonInvalidated = true
         row.serverChangeTag = nil
         row.acceptedSystemFields = nil

@@ -330,10 +330,12 @@ actor RealmProvider {
             self.targetReaderRealmObjects = targetReaderRealmObjects
 
             var targetWriterRealmObjects = [Realm]()
+#if DEBUG
             for targetConfiguration in targetConfigurations {
                 let realmBackgroundActorRealm = try await RealmBackgroundActor.shared.cachedRealm(for: targetConfiguration)
                 targetWriterRealmObjects.append(realmBackgroundActorRealm)
             }
+#endif
             self.targetWriterRealmObjects = targetWriterRealmObjects
         } catch {
             throw error
@@ -348,11 +350,13 @@ actor RealmProvider {
         self.targetReaderRealmPerSchemaName = targetReaderRealmPerSchemaName
 
         var targetWriterRealmPerSchemaName = [String: Realm]()
+#if DEBUG
         for targetWriterRealmObject in targetWriterRealmObjects {
             for objectType in targetWriterRealmObject.configuration.objectTypes ?? [] {
                 targetWriterRealmPerSchemaName[objectType.className()] = targetWriterRealmObject
             }
         }
+#endif
         self.targetWriterRealmPerSchemaName = targetWriterRealmPerSchemaName
     }
 }
@@ -546,6 +550,8 @@ public final class RealmSwiftAdapter:
     var modelTypes = [String: Object.Type]()
     public private(set) var hasChanges = false
     public private(set) var hasChangesCount: Int?
+    @BigSyncBackgroundActor
+    private var hasChangesNotificationSequence: UInt64 = 0
 
     private var resultsChangeSet = ResultsChangeSet()
 
@@ -564,6 +570,9 @@ public final class RealmSwiftAdapter:
 
     @BigSyncBackgroundActor
     private var cancellables = Set<AnyCancellable>()
+    @BigSyncBackgroundActor
+    var targetRealmEvidenceVersionTokens = [ObjectIdentifier: NotificationToken]()
+    let evidenceInspectionCache = BigSyncEvidenceInspectionCache()
 
 #if DEBUG
     @RealmBackgroundActor
@@ -938,6 +947,11 @@ public final class RealmSwiftAdapter:
             cancellable.cancel()
         }
         cancellables.removeAll()
+        for token in targetRealmEvidenceVersionTokens.values {
+            token.invalidate()
+        }
+        targetRealmEvidenceVersionTokens.removeAll()
+        evidenceInspectionCache.clear()
     }
 
     static public func defaultPersistenceConfiguration() -> Realm.Configuration {
@@ -1085,9 +1099,8 @@ public final class RealmSwiftAdapter:
         }
         if let context = recordRebaseContext {
             for target in realmProvider?.targetReaderRealms ?? [] {
-                let committedTarget = committedRealmReadSnapshot(in: target)
-                let inspection = try inspectRecordEvidence(
-                    in: committedTarget,
+                let (inspection, _) = try inspectRecordEvidenceCached(
+                    in: target,
                     context: context
                 )
                 if inspection.hasSubmissionDebt {
@@ -2935,20 +2948,22 @@ public final class RealmSwiftAdapter:
                     if let tracked = persistenceRealm.object(
                         ofType: SyncedEntity.self,
                         forPrimaryKey: mutation.recordName
-                    ), tracked.pendingGeneration == mutation.generation,
-                    tracked.pendingReplicaBindingGenerationIdentifier
-                        == mutation.replicaBindingGenerationIdentifier,
-                       (mutation.isDeletion
-                            ? tracked.entityState == .deletedLocally
-                            : tracked.entityState == .new
-                                || tracked.entityState == .changed) {
-                        // A model may adopt retained tombstones while this
-                        // exact journal generation is already in the physical
-                        // deletion lane. Generation equality proves ownership,
-                        // not that the cached transport kind is still current.
-                        // Forward the existing generation through updateTracking
-                        // when its lane changed; never manufacture a new edit.
-                        continue
+                    ) {
+                        if tracked.pendingGeneration == mutation.generation,
+                           tracked.pendingReplicaBindingGenerationIdentifier
+                               == mutation.replicaBindingGenerationIdentifier,
+                           (mutation.isDeletion
+                                ? tracked.entityState == .deletedLocally
+                                : tracked.entityState == .new
+                                    || tracked.entityState == .changed) {
+                            // A model may adopt retained tombstones while this
+                            // exact journal generation is already in the physical
+                            // deletion lane. Generation equality proves ownership,
+                            // not that the cached transport kind is still current.
+                            // Forward the existing generation through updateTracking
+                            // when its lane changed; never manufacture a new edit.
+                            continue
+                        }
                     }
                     updateTracking(
                         objectIdentifier: mutation.objectIdentifier,
@@ -3359,7 +3374,46 @@ public final class RealmSwiftAdapter:
             hasChanges = false
             return
         }
-        let count = results.count
+        let count: Int
+        if accountScopePropertyByClassName.isEmpty {
+            count = results.count
+        } else {
+            var targetReadSnapshots = [String: Realm]()
+            var eligibleCount = 0
+            for entity in results {
+                let entityType = entity.entityType
+                if accountScopePropertyByClassName[entityType] == nil {
+                    eligibleCount += 1
+                    continue
+                }
+                guard let targetRealm = realmProvider?.targetReaderRealmPerSchemaName[entityType] else {
+                    continue
+                }
+                let targetSnapshot: Realm
+                if let existing = targetReadSnapshots[entityType] {
+                    targetSnapshot = existing
+                } else {
+                    let snapshot = committedRealmReadSnapshot(in: targetRealm)
+                    targetReadSnapshots[entityType] = snapshot
+                    targetSnapshot = snapshot
+                }
+                guard syncedEntityIsEligibleForActiveAccount(entity, targetReadSnapshot: targetSnapshot) else {
+                    continue
+                }
+                if let generation = entity.pendingGeneration,
+                   !preparedGenerationIsEligibleForActiveTransport(
+                    recordName: entity.identifier,
+                    entityType: entityType,
+                    generation: generation,
+                    trackingReadSnapshot: realm,
+                    targetReadSnapshot: targetSnapshot
+                   ) {
+                    continue
+                }
+                eligibleCount += 1
+            }
+            count = eligibleCount
+        }
         let previousCount = hasChangesCount
         hasChangesCount = count
         hasChanges = count > 0
@@ -3368,15 +3422,19 @@ public final class RealmSwiftAdapter:
         logger.debug(
             "QSCloudKitSynchronizer >> \(count) changed records remaining to upload."
         )
-        let validateOwner = operationOwnerValidator()
-        Task(priority: .background) { @BigSyncBackgroundActor in
-            // A queued status notification belongs to the drain that computed
-            // it, even when cancellation has already admitted a successor.
-            guard (try? validateOwner()) != nil else { return }
+        hasChangesNotificationSequence &+= 1
+        let sequence = hasChangesNotificationSequence
+        let validateOwner = operationLifecycleValidator()
+        Task { @BigSyncBackgroundActor [weak self] in
+            guard let self,
+                  self.hasChangesNotificationSequence == sequence,
+                  (try? validateOwner()) != nil else { return }
             NotificationCenter.default.post(
                 name: .SynchronizerChangesRemainingToUpload,
                 object: nil,
-                userInfo: ["CloudKitSynchronizerChangesRemainingToUploadKey": count]
+                userInfo: [
+                    "CloudKitSynchronizerChangesRemainingToUploadKey": self.hasChangesCount ?? count
+                ]
             )
         }
     }
@@ -3477,6 +3535,10 @@ public final class RealmSwiftAdapter:
             ) {
                 syncedEntity.state = SyncedEntityState.new.rawValue
                 syncedEntity.encodedRecord = nil
+            } else if modified && syncedEntity.state == SyncedEntityState.awaitingServerEvidence.rawValue {
+                syncedEntity.state = syncedEntity.encodedRecord == nil
+                    ? SyncedEntityState.new.rawValue
+                    : SyncedEntityState.changed.rawValue
             } else if syncedEntity.state == SyncedEntityState.synced.rawValue && modified {
                 // Hack to avoid crashing issue: https://github.com/realm/realm-swift/issues/8333
                 //                    persistenceRealm.refresh()
@@ -3932,7 +3994,10 @@ public final class RealmSwiftAdapter:
                         return Set(newValue) != Set(existingValue)
                     case .date:
                         guard let newValue = newValue as? [Date], let existingValue = existingValue as? RealmSwift.MutableSet<Date> else { return true }
-                        return Set(newValue) != Set(existingValue)
+                        let sortedNew = Set(newValue).sorted()
+                        let sortedExisting = Array(existingValue).sorted()
+                        guard sortedNew.count == sortedExisting.count else { return true }
+                        return zip(sortedNew, sortedExisting).contains { abs($0.timeIntervalSince($1)) >= 0.001 }
                     case .UUID:
                         guard let newValue = newValue as? [String], let existingValue = existingValue as? RealmSwift.MutableSet<UUID> else { return true }
                         let decoded = newValue.compactMap(UUID.init(uuidString:))
@@ -3989,7 +4054,8 @@ public final class RealmSwiftAdapter:
                         return newValue != Array(existingValue)
                     case .date:
                         guard let newValue = newValue as? [Date], let existingValue = existingValue as? RealmSwift.List<Date> else { return true }
-                        return newValue != Array(existingValue)
+                        guard newValue.count == existingValue.count else { return true }
+                        return zip(newValue, existingValue).contains { abs($0.timeIntervalSince($1)) >= 0.001 }
                     case .UUID:
                         guard let newValue = newValue as? [String], let existingValue = existingValue as? RealmSwift.List<UUID> else { return true }
                         let decoded = newValue.compactMap(UUID.init(uuidString:))
@@ -4031,9 +4097,14 @@ public final class RealmSwiftAdapter:
                         )
                     case .date:
                         guard let newValue = result as? [String: Date], let existingValue = existingValue as? RealmSwift.Map<String, Date> else { return true }
-                        return !BigSyncStringIdentity.mappedScalarValuesEqual(
-                            newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
-                        )
+                        guard newValue.count == existingValue.count else { return true }
+                        for (key, value) in newValue {
+                            guard let existingDate = existingValue[key],
+                                  abs(value.timeIntervalSince(existingDate)) < 0.001 else {
+                                return true
+                            }
+                        }
+                        return false
                     case .UUID:
                         guard let newValue = result as? [String: String], let existingValue = existingValue as? RealmSwift.Map<String, UUID> else { return true }
                         var decoded = [String: UUID]()
@@ -4122,6 +4193,15 @@ public final class RealmSwiftAdapter:
         let objectProperties = object.objectSchema.properties
         var pendingRelationships = [PendingRelationshipRequest]()
 
+        // For newly created receivers whose `skipSyncingProperties()` inspects
+        // `url` (e.g. `Bookmark`), populate `url` from the incoming record
+        // before querying `skipSyncingProperties()`.
+        if isNewlyCreatedReceiver,
+           objectProperties.contains(where: { $0.name == "url" && $0.type == .string }),
+           let urlString = record["url"] as? String {
+            object.setValue(urlString, forKey: "url")
+        }
+
         let skippedKeys: Set<String>
         if let skippable = object as? SyncSkippablePropertiesModel {
             skippedKeys = skippable.skipSyncingProperties() ?? []
@@ -4199,18 +4279,11 @@ public final class RealmSwiftAdapter:
                         record["explicitlyModifiedAt"] as? Date
                         ?? .distantPast
                     let localExplicitlyModifiedAt = object["explicitlyModifiedAt"] as? Date ?? .distantPast
-                    let result: Bool
-                    if remoteExplicitlyModifiedAt > localExplicitlyModifiedAt {
-                        result = true
-                    } else if remoteExplicitlyModifiedAt == localExplicitlyModifiedAt {
-                        let remoteModifiedAt =
-                            record["modifiedAt"] as? Date
-                            ?? .distantPast
-                        let localModifiedAt = object["modifiedAt"] as? Date ?? .distantPast
-                        result = remoteModifiedAt >= localModifiedAt
-                    } else {
-                        result = false
-                    }
+                    let result = adapter.nonContractRemoteTimestampWins(
+                        record: record,
+                        object: object,
+                        acceptOnTie: true
+                    )
                     try Task.checkCancellation()
                     logger.info("QSCloudKitSynchronizer >> Conflict resolution: \(object.objectSchema.className) \(object.primaryKeyValue ?? "") – local explicitly modified=\(localExplicitlyModifiedAt), remote explicitly modified=\(remoteExplicitlyModifiedAt) => accepted remote: \(result)")
                     //#if DEBUG
@@ -4266,6 +4339,39 @@ public final class RealmSwiftAdapter:
             }
         }
         return pendingRelationships
+    }
+
+    @BigSyncBackgroundActor
+    func nonContractRemoteTimestampWins(
+        record: CKRecord,
+        object: Object,
+        acceptOnTie: Bool
+    ) -> Bool {
+        let remoteExplicitlyModifiedAt =
+            record["explicitlyModifiedAt"] as? Date ?? .distantPast
+        let localExplicitlyModifiedAt =
+            object["explicitlyModifiedAt"] as? Date ?? .distantPast
+        let explicitDelta =
+            remoteExplicitlyModifiedAt.timeIntervalSince(localExplicitlyModifiedAt)
+        if explicitDelta >= 0.001 {
+            return true
+        }
+        if explicitDelta <= -0.001 {
+            return false
+        }
+        let remoteModifiedAt =
+            record["modifiedAt"] as? Date ?? .distantPast
+        let localModifiedAt =
+            object["modifiedAt"] as? Date ?? .distantPast
+        let modifiedDelta =
+            remoteModifiedAt.timeIntervalSince(localModifiedAt)
+        if modifiedDelta >= 0.001 {
+            return true
+        }
+        if modifiedDelta <= -0.001 {
+            return false
+        }
+        return acceptOnTie
     }
 
     /// Incoming apply snapshots skip fields before conflict selection and
@@ -4734,7 +4840,7 @@ public final class RealmSwiftAdapter:
                 throw malformed("a Realm relationship type")
             }
             let targetIdentifiers: [String]
-            if let recordName = record.value(forKey: property.name) as? String,
+            if let recordName = value as? String,
                let objectIdentifier = objectIdentifier(
                     fromCloudKitRecordName: recordName,
                     expectedEntityType: expectedEntityType
@@ -4753,7 +4859,7 @@ public final class RealmSwiftAdapter:
                 to: &pendingRelationships
             )
         } else if property.type == .UUID {
-            if let uuidString = record.value(forKey: key) as? String,
+            if let uuidString = value as? String,
                let uuid = UUID(uuidString: uuidString) {
                 try Task.checkCancellation()
                 object.setValue(uuid, forKey: key)
@@ -5362,12 +5468,12 @@ public final class RealmSwiftAdapter:
     func getRecord(for syncedEntity: SyncedEntity) -> CKRecord? {
         guard let recordData = syncedEntity.encodedRecord,
               let decompressed = ZSTDCompressor.shared.decompress(data: recordData),
-              let unarchiver = try? NSKeyedUnarchiver(forReadingWith: decompressed) else {
+              let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: decompressed) else {
             return nil
         }
-        let record = CKRecord(coder: unarchiver)
-        unarchiver.finishDecoding()
-        return record
+        unarchiver.requiresSecureCoding = true
+        defer { unarchiver.finishDecoding() }
+        return CKRecord(coder: unarchiver)
     }
 
     @BigSyncBackgroundActor
@@ -6762,7 +6868,7 @@ public final class RealmSwiftAdapter:
                let base = object.realm?.object(ofType: BigSyncRecordBaseline.self,
                     forPrimaryKey: syncedEntity.identifier),
                base.namespace == recordRebaseContext?.namespace, !base.isComparisonInvalidated,
-               base.schemaSignature == contract.signature, let systemFields = base.acceptedSystemFields {
+               let systemFields = base.acceptedSystemFields {
                 template = try BigSyncRecordPayload.record(systemFields: systemFields)
                 guard template.recordID == record.recordID,
                       template.recordType == record.recordType,
@@ -7391,9 +7497,9 @@ public final class RealmSwiftAdapter:
                 guard let objectClass = realmObjectClass(
                     name: record.recordType
                 ) else {
-                    throw RealmSwiftAdapterError.unknownInboundEntityType(
-                        record.recordType
-                    )
+                    dispositionsByRecordName[record.recordID.recordName] =
+                        .ignoredExplicitAuthority
+                    continue
                 }
 
                 let recordValidatingType = objectClass as?
@@ -7596,6 +7702,13 @@ public final class RealmSwiftAdapter:
                 await targetReaderRealm.asyncRefresh()
                 try validateOwner()
             }
+            guard let persistenceRealm = realmProvider.persistenceRealm else {
+                throw RealmSwiftAdapterError.setupUnavailable
+            }
+            // Tracking state can suppress target admission entirely. Capture
+            // one committed snapshot per chunk rather than refreshing/freezing
+            // on every single record in the read-only loop.
+            let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
             var remoteRecreationClaims = Set<String>()
             for record in chunk {
                 try validateOwner()
@@ -7612,9 +7725,9 @@ public final class RealmSwiftAdapter:
                 guard let objectClass = realmObjectClass(
                     name: record.recordType
                 ) else {
-                    throw RealmSwiftAdapterError.unknownInboundEntityType(
-                        record.recordType
-                    )
+                    dispositionsByRecordName[record.recordID.recordName] =
+                        .ignoredExplicitAuthority
+                    continue
                 }
                 if objectClass is BigSyncRecordContractProviding.Type {
                     guard recordRebaseContext != nil,
@@ -7622,14 +7735,14 @@ public final class RealmSwiftAdapter:
                         throw BigSyncRecordContractError.invalidDeclaration(record.recordType)
                     }
                     try requireRecordEvidenceSchema(in: target, entityType: record.recordType)
-                    if let declaration = objectClass as? BigSyncRecordContractProviding.Type {
-                        try declaration.bigSyncRecordContract.incomingRepresentation
-                            .validatePresence(in: record, for: objectClass.init())
-                    }
                 }
                 let semanticScopeIdentifier = (objectClass as?
                     BigSyncInboundSemanticRecordValidating.Type)?
                     .inboundSemanticQuarantineScopeIdentifier(record)
+                if let declaration = objectClass as? BigSyncRecordContractProviding.Type {
+                    try declaration.bigSyncRecordContract.incomingRepresentation
+                        .validatePresence(in: record, for: objectClass.init())
+                }
                 if let validatingType = objectClass as?
                     BigSyncInboundSemanticRecordValidating.Type {
                     do {
@@ -7658,14 +7771,6 @@ public final class RealmSwiftAdapter:
                     }
                 }
 
-                guard let persistenceRealm = realmProvider.persistenceRealm else {
-                    throw RealmSwiftAdapterError.setupUnavailable
-                }
-                // Tracking state can suppress target admission entirely. Read
-                // its committed version so a foreign provisional deletion or
-                // change tag cannot turn an unapplied inbound record into a
-                // preserved/unchanged result and advance the page cursor.
-                let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
                 try validateOwner()
                 var syncedEntity: SyncedEntity? = Self.getSyncedEntity(
                     objectIdentifier: record.recordID.recordName, realm: trackingSnapshot)
@@ -7928,7 +8033,8 @@ public final class RealmSwiftAdapter:
                                 relationships: [PendingRelationshipRequest],
                                 appliedRecordNames: Set<String>,
                                 preservedDispositionsByRecordName:
-                                    [String: InboundLiveDisposition]
+                                    [String: InboundLiveDisposition],
+                                retiredPendingGenerations: [String: String]
                             ) in
                             try validateOwner()
                             var relationshipRequests =
@@ -7936,8 +8042,9 @@ public final class RealmSwiftAdapter:
                             var appliedRecordNames = Set<String>()
                             var preservedDispositionsByRecordName =
                                 [String: InboundLiveDisposition]()
+                            var retiredPendingGenerations = [String: String]()
                             guard realmProvider.targetReaderRealms != nil else {
-                                return ([], [], [:])
+                                return ([], [], [:], [:])
                             }
                             var candidatesByRealm = [
                                 String: (
@@ -8042,6 +8149,14 @@ public final class RealmSwiftAdapter:
                                             switch result {
                                             case .notAdopted: break
                                             case .committed:
+                                                if let priorGeneration = currentMutationGeneration,
+                                                   targetReaderRealm.object(
+                                                       ofType: BigSyncPendingMutation.self,
+                                                       forPrimaryKey: candidate.syncedEntityID
+                                                   ) == nil {
+                                                    retiredPendingGenerations[candidate.syncedEntityID] =
+                                                        priorGeneration
+                                                }
                                                 appliedRecordNames.insert(candidate.syncedEntityID)
                                                 continue
                                             case let .preservedPendingLocal(generation):
@@ -8085,6 +8200,41 @@ public final class RealmSwiftAdapter:
                                             continue
                                         }
                                         if replacementDisposition == .preferExistingObject {
+                                            if let comparisonContext,
+                                               BigSyncRecordBaseline.isEnabled(in: targetReaderRealm),
+                                               candidate.objectType is BigSyncRecordContractProviding.Type {
+                                                let decoded = try self.decodedComparisonObject(
+                                                    candidate.record, type: candidate.objectType
+                                                )
+                                                let remoteFields = try BigSyncRecordFingerprint.fields(of: decoded)
+                                                let schemaSignature = try BigSyncCompiledRecordContract.compile(candidate.objectType)?.signature ?? ""
+                                                if BigSyncRecordLifecycle.isPhysicalDeletion(decoded) {
+                                                    BigSyncRecordBaseline.invalidate(
+                                                        recordName: candidate.record.recordID.recordName,
+                                                        namespace: comparisonContext.namespace,
+                                                        schemaSignature: schemaSignature,
+                                                        in: targetReaderRealm
+                                                    )
+                                                } else {
+                                                    _ = BigSyncRecordBaseline.install(
+                                                        recordName: candidate.record.recordID.recordName,
+                                                        namespace: comparisonContext.namespace,
+                                                        fields: remoteFields,
+                                                        serverChangeTag: candidate.record.recordChangeTag,
+                                                        schemaSignature: schemaSignature,
+                                                        systemFields: try BigSyncRecordPayload.systemFields(of: candidate.record),
+                                                        in: targetReaderRealm
+                                                    )
+                                                }
+                                                if let submitted = self.matchingSubmission(
+                                                    recordName: candidate.syncedEntityID,
+                                                    context: comparisonContext,
+                                                    in: targetReaderRealm
+                                                ) {
+                                                    targetReaderRealm.delete(submitted)
+                                                }
+                                                try comparisonContext.validate(in: targetReaderRealm)
+                                            }
                                             guard let metadata = object as? ChangeMetadataRecordable else {
                                                 throw BigSyncSemanticAdmissionUnavailable(entityType: candidate.entityType)
                                             }
@@ -8100,6 +8250,84 @@ public final class RealmSwiftAdapter:
                                                 .preservedPendingLocal(generation: generation)
                                             continue
                                         }
+                                        if replacementDisposition == .preserveExistingObject {
+                                            // Immutable semantic records accept newer
+                                            // CloudKit system fields without allowing
+                                            // audit or payload fields to replace the
+                                            // already-admitted local fact. Handle this
+                                            // before the pending-mutation fence so an
+                                            // offline duplicate never overwrites or
+                                            // deadlocks against the accepted server row.
+                                            var keptPendingGeneration: String?
+                                            if let comparisonContext,
+                                               BigSyncRecordBaseline.isEnabled(in: targetReaderRealm),
+                                               candidate.objectType is BigSyncRecordContractProviding.Type {
+                                                let decoded = try self.decodedComparisonObject(
+                                                    candidate.record, type: candidate.objectType
+                                                )
+                                                let remoteFields = try BigSyncRecordFingerprint.fields(of: decoded)
+                                                let schemaSignature = try BigSyncCompiledRecordContract.compile(candidate.objectType)?.signature ?? ""
+                                                if BigSyncRecordLifecycle.isPhysicalDeletion(decoded) {
+                                                    BigSyncRecordBaseline.invalidate(
+                                                        recordName: candidate.record.recordID.recordName,
+                                                        namespace: comparisonContext.namespace,
+                                                        schemaSignature: schemaSignature,
+                                                        in: targetReaderRealm
+                                                    )
+                                                } else {
+                                                    _ = BigSyncRecordBaseline.install(
+                                                        recordName: candidate.record.recordID.recordName,
+                                                        namespace: comparisonContext.namespace,
+                                                        fields: remoteFields,
+                                                        serverChangeTag: candidate.record.recordChangeTag,
+                                                        schemaSignature: schemaSignature,
+                                                        systemFields: try BigSyncRecordPayload.systemFields(of: candidate.record),
+                                                        in: targetReaderRealm
+                                                    )
+                                                }
+                                                if let submitted = self.matchingSubmission(
+                                                    recordName: candidate.syncedEntityID,
+                                                    context: comparisonContext,
+                                                    in: targetReaderRealm
+                                                ) {
+                                                    targetReaderRealm.delete(submitted)
+                                                }
+                                                if let pendingGeneration = currentMutationGeneration {
+                                                    if let existing = object,
+                                                       try BigSyncRecordFingerprint.fields(of: existing) == remoteFields,
+                                                       let mutation = targetReaderRealm.object(
+                                                           ofType: BigSyncPendingMutation.self,
+                                                           forPrimaryKey: candidate.syncedEntityID
+                                                       ),
+                                                       mutation.generation == pendingGeneration {
+                                                        targetReaderRealm.delete(mutation)
+                                                        retiredPendingGenerations[candidate.syncedEntityID] = pendingGeneration
+                                                    } else {
+                                                        keptPendingGeneration = pendingGeneration
+                                                    }
+                                                }
+                                                try comparisonContext.validate(in: targetReaderRealm)
+                                            } else if let pendingGeneration = currentMutationGeneration,
+                                                      let mutation = targetReaderRealm.object(
+                                                          ofType: BigSyncPendingMutation.self,
+                                                          forPrimaryKey: candidate.syncedEntityID
+                                                      ),
+                                                      mutation.generation == pendingGeneration {
+                                                targetReaderRealm.delete(mutation)
+                                                retiredPendingGenerations[candidate.syncedEntityID] = pendingGeneration
+                                            }
+                                            logger.info(
+                                                "QSCloudKitSynchronizer >> Preserved immutable target while importing server metadata: \(candidate.syncedEntityID)"
+                                            )
+                                            if let keptPendingGeneration {
+                                                preservedDispositionsByRecordName[candidate.syncedEntityID] =
+                                                    .preservedPendingLocal(generation: keptPendingGeneration)
+                                            } else {
+                                                preservedDispositionsByRecordName[candidate.syncedEntityID] =
+                                                    .preservedImmutable
+                                            }
+                                            continue
+                                        }
                                         if currentMutationGeneration != nil,
                                            replacementDisposition != .preferIncomingRecord {
                                             // The durable local journal is the
@@ -8113,20 +8341,6 @@ public final class RealmSwiftAdapter:
                                             // if-server-unchanged fence.
                                             logger.info(
                                                 "QSCloudKitSynchronizer >> Preserved journaled local values while importing server metadata: \(candidate.syncedEntityID)"
-                                            )
-                                            continue
-                                        }
-                                        if replacementDisposition == .preserveExistingObject {
-                                            // Immutable semantic records may
-                                            // accept newer CloudKit system
-                                            // fields without allowing audit or
-                                            // payload fields to replace the
-                                            // already-admitted local fact.
-                                            logger.info(
-                                                "QSCloudKitSynchronizer >> Preserved immutable target while importing server metadata: \(candidate.syncedEntityID)"
-                                            )
-                                            appliedRecordNames.insert(
-                                                candidate.syncedEntityID
                                             )
                                             continue
                                         }
@@ -8175,6 +8389,7 @@ public final class RealmSwiftAdapter:
                                                     candidate.record, type: candidate.objectType
                                                 )
                                                 let remoteFields = try BigSyncRecordFingerprint.fields(of: decoded)
+                                                let schemaSignature = try BigSyncCompiledRecordContract.compile(object)?.signature ?? ""
                                                 guard try BigSyncRecordFingerprint.fields(of: object) == remoteFields else {
                                                     throw BigSyncIncomingRepresentationError.actualValueMismatch(
                                                         recordName: candidate.record.recordID.recordName
@@ -8183,6 +8398,8 @@ public final class RealmSwiftAdapter:
                                                 if BigSyncRecordLifecycle.isPhysicalDeletion(object) {
                                                     BigSyncRecordBaseline.invalidate(
                                                         recordName: candidate.record.recordID.recordName,
+                                                        namespace: comparisonContext.namespace,
+                                                        schemaSignature: schemaSignature,
                                                         in: targetReaderRealm
                                                     )
                                                 } else {
@@ -8191,10 +8408,17 @@ public final class RealmSwiftAdapter:
                                                         namespace: comparisonContext.namespace,
                                                         fields: remoteFields,
                                                         serverChangeTag: candidate.record.recordChangeTag,
-                                                        schemaSignature: try BigSyncCompiledRecordContract.compile(object)?.signature ?? "",
+                                                        schemaSignature: schemaSignature,
                                                         systemFields: try BigSyncRecordPayload.systemFields(of: candidate.record),
                                                         in: targetReaderRealm
                                                     )
+                                                }
+                                                if let submitted = self.matchingSubmission(
+                                                    recordName: candidate.syncedEntityID,
+                                                    context: comparisonContext,
+                                                    in: targetReaderRealm
+                                                ) {
+                                                    targetReaderRealm.delete(submitted)
                                                 }
                                                 try comparisonContext.validate(in: targetReaderRealm)
                                             }
@@ -8224,12 +8448,14 @@ public final class RealmSwiftAdapter:
                             return (
                                 relationshipRequests,
                                 appliedRecordNames,
-                                preservedDispositionsByRecordName
+                                preservedDispositionsByRecordName,
+                                retiredPendingGenerations
                             )
                     }()
                     try validateOwner()
                     let relationshipRequests = importResult.relationships
                     let appliedRecordNames = importResult.appliedRecordNames
+                    let retiredPendingGenerations = importResult.retiredPendingGenerations
                     for (recordName, disposition) in importResult
                         .preservedDispositionsByRecordName {
                         dispositionsByRecordName[recordName] = disposition
@@ -8292,18 +8518,31 @@ public final class RealmSwiftAdapter:
                                 continue
                             }
                             syncedEntity.encodedRecord = encodedFields
-                            if (syncedEntity.entityState == .deletedRemotely
-                                || syncedEntity.entityState
-                                    == .recreatingRemotely),
-                               appliedRecordNames.contains(
-                                item.syncedEntityID
-                               ),
+                            let targetMutationSnapshot: (String) -> Realm? = { entityType in
+                                guard let targetRealm = realmProvider
+                                    .targetReaderRealmPerSchemaName[entityType] else {
+                                    return nil
+                                }
+                                return self.committedRealmReadSnapshot(in: targetRealm)
+                            }
+                            if let retiredGeneration = retiredPendingGenerations[item.syncedEntityID],
+                               (syncedEntity.pendingGeneration == retiredGeneration
+                                || syncedEntity.pendingGeneration == nil),
+                               let targetSnapshot = targetMutationSnapshot(item.entityType),
+                               targetSnapshot.object(
+                                ofType: BigSyncPendingMutation.self,
+                                forPrimaryKey: item.syncedEntityID
+                               ) == nil {
+                                syncedEntity.clearPendingMutation()
+                                syncedEntity.state = SyncedEntityState.synced.rawValue
+                            } else if (syncedEntity.entityState == .deletedRemotely
+                                || syncedEntity.entityState == .recreatingRemotely
+                                || syncedEntity.entityState == .awaitingServerEvidence),
+                               (appliedRecordNames.contains(item.syncedEntityID)
+                                || importResult.preservedDispositionsByRecordName[item.syncedEntityID] == .preservedImmutable),
                                syncedEntity.pendingGeneration == nil,
-                               let targetRealm = realmProvider
-                                .targetReaderRealmPerSchemaName[
-                                    item.entityType
-                                ],
-                               targetRealm.object(
+                               let targetSnapshot = targetMutationSnapshot(item.entityType),
+                               targetSnapshot.object(
                                 ofType: BigSyncPendingMutation.self,
                                 forPrimaryKey: item.syncedEntityID
                                ) == nil {
@@ -8403,22 +8642,22 @@ public final class RealmSwiftAdapter:
                 relationshipCount: count
             )
         }
-        if comparisonContext != nil {
-            var namesByRealm = [String: (realm: Realm, names: Set<String>)]()
-            for record in records {
-                guard let realm = realmProvider.targetReaderRealmPerSchemaName[record.recordType],
-                      BigSyncRecordBaseline.isEnabled(in: realm) else { continue }
-                let key = BigSyncMutationTrackingRegistry.identity(for: realm.configuration)
-                namesByRealm[key, default: (realm, [])].names.insert(record.recordID.recordName)
-            }
-            for group in namesByRealm.values {
-                await group.realm.asyncRefresh()
-                try validateOwner()
-                let pending = pendingMutationSnapshots(for: group.names, in: group.realm)
-                try validateOwner()
-                try await forwardPendingMutations(pending, in: group.realm)
-                try validateOwner()
-            }
+        var namesByRealm = [String: (realm: Realm, names: Set<String>)]()
+        for record in records {
+            guard let realm = realmProvider.targetReaderRealmPerSchemaName[record.recordType],
+                  realm.schema.objectSchema.contains(where: {
+                      $0.className == BigSyncPendingMutation.className()
+                  }) else { continue }
+            let key = BigSyncMutationTrackingRegistry.identity(for: realm.configuration)
+            namesByRealm[key, default: (realm, [])].names.insert(record.recordID.recordName)
+        }
+        for group in namesByRealm.values {
+            await group.realm.asyncRefresh()
+            try validateOwner()
+            let pending = pendingMutationSnapshots(for: group.names, in: group.realm)
+            try validateOwner()
+            try await forwardPendingMutations(pending, in: group.realm)
+            try validateOwner()
         }
         var comparisonQuarantines = [BigSyncInboundSemanticQuarantine]()
         if let comparisonContext {
@@ -8506,13 +8745,12 @@ public final class RealmSwiftAdapter:
             return object.isDeleted
         }
         deletions.reserveCapacity(recordIDs.count)
+        let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
         for recordID in recordIDs {
             try validateOwner()
             guard recordID.zoneID == recordZoneID else {
                 throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
             }
-            let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
-            try validateOwner()
             let syncedEntity = Self.getSyncedEntity(
                 objectIdentifier: recordID.recordName,
                 realm: trackingSnapshot
@@ -8534,11 +8772,6 @@ public final class RealmSwiftAdapter:
                     .ignoredExplicitAuthority
                 continue
             }
-            guard let objectClass = realmObjectClass(name: entityType) else {
-                throw RealmSwiftAdapterError.unknownInboundEntityType(
-                    entityType
-                )
-            }
             let prefix = entityType + "."
             guard recordID.recordName.hasPrefix(prefix) else {
                 throw RealmSwiftAdapterError.malformedRecordIdentifier(
@@ -8549,8 +8782,18 @@ public final class RealmSwiftAdapter:
             let objectIdentifier = String(
                 recordID.recordName.dropFirst(prefix.count)
             )
-            guard !objectIdentifier.isEmpty,
-                  let primaryKey = getObjectIdentifier(
+            guard !objectIdentifier.isEmpty else {
+                throw RealmSwiftAdapterError.malformedRecordIdentifier(
+                    recordName: recordID.recordName,
+                    entityType: entityType
+                )
+            }
+            guard let objectClass = realmObjectClass(name: entityType) else {
+                dispositionsByRecordName[recordID.recordName] =
+                    .ignoredExplicitAuthority
+                continue
+            }
+            guard let primaryKey = getObjectIdentifier(
                     stringObjectId: objectIdentifier,
                     entityType: entityType
                   ) else {
@@ -9650,12 +9893,11 @@ public final class RealmSwiftAdapter:
             var conflicts = Set<String>()
             var hasSubmissionDebt = false
             for realm in targetReaderRealms {
-                let committedRealm = committedRealmReadSnapshot(in: realm)
-                guard committedRealm.schema.objectSchema.contains(where: {
+                guard realm.schema.objectSchema.contains(where: {
                     $0.className == BigSyncRecordConflict.className()
                 }) else { continue }
-                let inspection = try inspectRecordEvidence(
-                    in: committedRealm,
+                let (inspection, committedRealm) = try inspectRecordEvidenceCached(
+                    in: realm,
                     context: context
                 )
                 if !inspection.isConsistent {
@@ -10817,9 +11059,12 @@ public final class RealmSwiftAdapter:
 final class ZSTDCompressor {
     /// A single shared compressor instance for the entire app.
     static let shared = ZSTDCompressor()
+    private static let maximumDecompressedBytes: UInt64 = 64 * 1024 * 1024
 
     private let cdict: OpaquePointer?
     private let ddict: OpaquePointer?
+    private let cctx: OpaquePointer?
+    private let dctx: OpaquePointer?
 
     private init() {
         guard let dictURL = Bundle.module.url(forResource: "ckrecordDictionary", withExtension: nil, subdirectory: "zstd"),
@@ -10843,27 +11088,15 @@ final class ZSTDCompressor {
             fatalError("Failed to create ZSTD dictionaries.")
         }
         self.ddict = tempDDict
+        self.cctx = ZSTD_createCCtx()
+        self.dctx = ZSTD_createDCtx()
     }
 
-    //    func close() {
-    //        if let cdict {
-    //            ZSTD_freeCDict(cdict)
-    //        }
-    //        if let ddict {
-    //            ZSTD_freeDDict(ddict)
-    //        }
-    //    }
-
-    /// Compress the provided data using the cached dictionary.
+    /// Compress the provided data using the cached dictionary and reusable context.
     func compress(data: Data) throws -> Data? {
-        guard let cdict else {
+        guard let cdict, let cctx else {
             return nil
         }
-        // Create a new compression context for each call.
-        guard let cctx = ZSTD_createCCtx() else {
-            return nil
-        }
-        defer { ZSTD_freeCCtx(cctx) }
 
         let bound = ZSTD_compressBound(data.count)
         try Task.checkCancellation()
@@ -10892,42 +11125,42 @@ final class ZSTDCompressor {
         return Data(bytes: dstBuffer, count: compressedSize)
     }
 
-    /// Decompress data using the cached dictionary.
+    /// Decompress data using the cached dictionary and reusable context.
     func decompress(data: Data) -> Data? {
-        guard let ddict else {
-            return nil
-        }
-        // Create a new decompression context each time.
-        guard let dctx = ZSTD_createDCtx() else {
-            return nil
-        }
-        defer { ZSTD_freeDCtx(dctx) }
-
-        let expectedSize = ZSTD_getFrameContentSize(data.withUnsafeBytes { $0.baseAddress }, data.count)
-        guard expectedSize != ZSTD_CONTENTSIZE_ERROR && expectedSize != ZSTD_CONTENTSIZE_UNKNOWN else {
+        guard let ddict, let dctx, !data.isEmpty else {
             return nil
         }
 
-        let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(expectedSize))
-        defer { dstBuffer.deallocate() }
+        return data.withUnsafeBytes { srcBuffer -> Data? in
+            let expectedSize = ZSTD_getFrameContentSize(srcBuffer.baseAddress, srcBuffer.count)
+            guard expectedSize != ZSTD_CONTENTSIZE_ERROR,
+                  expectedSize != ZSTD_CONTENTSIZE_UNKNOWN,
+                  expectedSize <= Self.maximumDecompressedBytes else {
+                return nil
+            }
+            let capacity = Int(expectedSize)
+            if capacity == 0 {
+                return Data()
+            }
+            let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+            defer { dstBuffer.deallocate() }
 
-        let actualSize = data.withUnsafeBytes {
-            ZSTD_decompress_usingDDict(
+            let actualSize = ZSTD_decompress_usingDDict(
                 dctx,
                 dstBuffer,
-                Int(expectedSize),
-                $0.baseAddress,
-                data.count,
+                capacity,
+                srcBuffer.baseAddress,
+                srcBuffer.count,
                 ddict
             )
-        }
 
-        if ZSTD_isError(actualSize) != 0 {
-            print("Zstd decompression error: \(String(cString: ZSTD_getErrorName(actualSize)))")
-            return nil
-        }
+            if ZSTD_isError(actualSize) != 0 {
+                print("Zstd decompression error: \(String(cString: ZSTD_getErrorName(actualSize)))")
+                return nil
+            }
 
-        return Data(bytes: dstBuffer, count: actualSize)
+            return Data(bytes: dstBuffer, count: actualSize)
+        }
     }
 }
 
@@ -11102,11 +11335,18 @@ extension RealmSwiftAdapter {
         let remote = try BigSyncRecordFingerprint.fields(of: remoteObject)
         let local = try BigSyncRecordFingerprint.fields(of: object)
         let stored = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
-        var base = stored?.namespace == context.namespace && stored?.isComparisonInvalidated == false
-            && stored?.schemaSignature == (contract?.signature ?? "") ? stored?.fieldDigests : nil
+        let currentNamespaceBase = stored.flatMap {
+            ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                ? $0 : nil
+        }
+        var base = currentNamespaceBase?.isComparisonInvalidated == false
+            && currentNamespaceBase.map({ base in
+                contract?.acceptsBaselineSignature(base.schemaSignature) == true
+            }) == true
+            ? currentNamespaceBase?.fieldDigests : nil
         if let contract, let submitted = matchingSubmission(recordName: name, context: context, in: realm),
-           submitted.schemaSignature == contract.signature,
-           submitted.comparisonRevision == stored?.revision,
+           contract.acceptsBaselineSignature(submitted.schemaSignature),
+           submitted.comparisonRevision == currentNamespaceBase?.revision,
            Dictionary(uniqueKeysWithValues: submitted.fields.map { ($0.key, $0.value) }) == remote {
             // This is an observed server representation of the exact unresolved
             // candidate, not an assumption that transmission succeeded.
@@ -11167,7 +11407,11 @@ extension RealmSwiftAdapter {
                 return .committed
             }
             let conflict = try preserveUnbasedConflict(record: record, object: object,
-                generation: pending.generation, revision: stored?.revision,
+                generation: pending.generation,
+                revision: stored.flatMap {
+                    ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                        ? $0.revision : nil
+                },
                 signature: contract.signature, context: context, in: realm)
             return .unresolved(conflict)
         case let .commit(transition):
@@ -11181,6 +11425,14 @@ extension RealmSwiftAdapter {
                 local: local, remote: remote, pending: pending != nil, context: context, in: realm)
             if let submission = matchingSubmission(recordName: name, context: context, in: realm) {
                 realm.delete(submission)
+            }
+            for openConflict in realm.objects(BigSyncRecordConflict.self).where({
+                $0.namespace == context.namespace
+                    && $0.recordName == name
+                    && !$0.isResolved
+                    && !$0.isPreservationReceipt
+            }) {
+                openConflict.isResolved = true
             }
             return .committed
         }
@@ -11235,16 +11487,22 @@ extension RealmSwiftAdapter {
                 throw BigSyncIncomingRepresentationError.actualValueMismatch(recordName: record.recordID.recordName)
             }
         }
+        let schemaSignature = try BigSyncCompiledRecordContract.compile(object)?.signature ?? ""
         let changedBase: Bool
         if BigSyncRecordLifecycle.isPhysicalDeletion(object) {
             changedBase = realm.object(ofType: BigSyncRecordBaseline.self,
                                       forPrimaryKey: record.recordID.recordName) != nil
-            BigSyncRecordBaseline.invalidate(recordName: record.recordID.recordName, in: realm)
+            BigSyncRecordBaseline.invalidate(
+                recordName: record.recordID.recordName,
+                namespace: context.namespace,
+                schemaSignature: schemaSignature,
+                in: realm
+            )
         } else {
             changedBase = BigSyncRecordBaseline.install(
                 recordName: record.recordID.recordName, namespace: context.namespace,
                 fields: remote, serverChangeTag: record.recordChangeTag,
-                schemaSignature: try BigSyncCompiledRecordContract.compile(object)?.signature ?? "",
+                schemaSignature: schemaSignature,
                 systemFields: try BigSyncRecordPayload.systemFields(of: record), in: realm
             )
         }
@@ -11273,8 +11531,12 @@ extension RealmSwiftAdapter {
               try recordRebasePolicy(for: type.init()) != .disabled else { return nil }
         let object = try decodedComparisonObject(record, type: type)
         let snapshot = targetReadSnapshot ?? committedRealmReadSnapshot(in: realm)
-        let base = snapshot.object(
+        let rawBase = snapshot.object(
             ofType: BigSyncRecordBaseline.self, forPrimaryKey: record.recordID.recordName)
+        let base = rawBase.flatMap {
+            ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                ? $0 : nil
+        }
         return .init(context: context,
                      revision: base?.revision,
                      fields: try BigSyncRecordFingerprint.fields(of: object),
@@ -11445,12 +11707,15 @@ extension RealmSwiftAdapter {
                         guard !cancelSync, recordRebaseContext == proof.context else { throw CancellationError() }
                         try proof.context.validate(in: realm)
                         try validateOwner()
-                        let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                        let rawBase = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                        let base = rawBase.flatMap {
+                            ($0.namespace == proof.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                                ? $0 : nil
+                        }
                         // Resume the exact accepted receipt if the target base
                         // committed before tracking acknowledgement. Tag and
                         // payload must both match; a newer base is not a match.
                         let alreadyInstalled = base?.isComparisonInvalidated == false
-                            && base?.namespace == proof.context.namespace
                             && base?.fieldDigests == proof.fields
                             && base?.schemaSignature == proof.schemaSignature
                             && base?.serverChangeTag == saved.recordChangeTag
@@ -11786,7 +12051,7 @@ extension RealmSwiftAdapter {
                   let target = targets[saved.recordType],
                   let object = target.object(ofType: validated.type, forPrimaryKey: validated.objectID),
                   objectIsEligibleForActiveAccount(object, entityType: saved.recordType),
-                  let tombstone = object as? SoftDeletable, tombstone.isDeleted else { continue }
+                  BigSyncRecordLifecycle.retainsTombstone(validated.type) else { continue }
 
             // Journal consumption follows this tracking commit. The sent
             // generation is allowed; a successor must retain its evidence,
@@ -11981,10 +12246,10 @@ extension RealmSwiftAdapter {
                       let objectID = getObjectIdentifier(recordName: name, entityType: typeName),
                       let object = realm.object(ofType: type, forPrimaryKey: objectID),
                       let contract = try BigSyncCompiledRecordContract.compile(object),
-                      contract.signature == conflict.schemaSignature,
                       incoming.recordID.zoneID == recordZoneID,
                       incoming.recordID.recordName == name, incoming.recordType == typeName,
-                      realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)?.revision
+                      (realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                        .flatMap { ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty)) ? $0.revision : nil })
                         == conflict.comparisonRevision else {
                     throw BigSyncRecordContractError.staleConflict
                 }
@@ -12070,16 +12335,18 @@ extension RealmSwiftAdapter {
                   try BigSyncRecordFingerprint.fields(of: object) == proof.fields else {
                 throw RealmSwiftInboundTargetChangedError(recordName: name)
             }
-            let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+            let rawBase = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+            let base = rawBase.flatMap {
+                ($0.namespace == proof.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                    ? $0 : nil
+            }
             guard base?.revision == proof.revision else {
                 throw RealmSwiftInboundTargetChangedError(recordName: name)
             }
             let store = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
             if let submitted = store.submission(recordName: name) {
-                guard submitted.schemaSignature == proof.schemaSignature else {
-                    throw BigSyncRecordContractError.invalidDeclaration(record.recordType)
-                }
-                if submitted.comparisonRevision == base?.revision {
+                if submitted.schemaSignature == proof.schemaSignature,
+                   submitted.comparisonRevision == base?.revision {
                     let candidate = try validatedSubmissionRecord(submitted, recordID: record.recordID,
                         type: type, context: proof.context, materializeAssets: true)
                     let fields = submitted.fields.reduce(into: [String: Data]()) { $0[$1.key] = $1.value }
@@ -12091,13 +12358,8 @@ extension RealmSwiftAdapter {
                     try validateOwner()
                     return
                 }
-                // An accepted newer observation has superseded this proof. A
-                // missing/invalidated base is not permission to discard it.
-                guard let base, !base.isComparisonInvalidated,
-                      base.namespace == proof.context.namespace,
-                      base.schemaSignature == proof.schemaSignature else {
-                    throw BigSyncRecordRebaseError.inconsistentReceipt(name)
-                }
+                // Retire superseded submissions cleanly across contract schema
+                // upgrades, namespace rotations, and invalidated baselines.
                 realm.delete(submitted)
             }
             try store.stage(record: record, generation: generation, proof: proof)
@@ -12143,9 +12405,20 @@ extension RealmSwiftAdapter {
         }
         try validateCleanup()
         let targetRealms = provider.targetReaderRealms ?? []
+        let initialCommittedRealms = targetRealms.map { committedRealmReadSnapshot(in: $0) }
         var resolvedConflictIDs = Set<String>()
-        for realm in targetRealms {
-            let committedRealm = committedRealmReadSnapshot(in: realm)
+        var unresolvedRecordNames = Set<String>()
+        for committedRealm in initialCommittedRealms {
+            guard committedRealm.schema.objectSchema.contains(where: {
+                $0.className == BigSyncRecordConflict.className()
+            }) else { continue }
+            for row in committedRealm.objects(BigSyncRecordConflict.self).where({
+                $0.namespace == context.namespace && !$0.isResolved && !$0.isPreservationReceipt
+            }) {
+                unresolvedRecordNames.insert(row.recordName)
+            }
+        }
+        for committedRealm in initialCommittedRealms {
             guard committedRealm.schema.objectSchema.contains(where: {
                 $0.className == BigSyncRecordConflict.className()
             }) else { continue }
@@ -12153,7 +12426,7 @@ extension RealmSwiftAdapter {
                 $0.namespace == context.namespace
                     && $0.isResolved
                     && !$0.isPreservationReceipt
-            }) {
+            }) where !unresolvedRecordNames.contains(row.recordName) {
                 resolvedConflictIDs.insert(row.id)
             }
         }
@@ -12172,9 +12445,24 @@ extension RealmSwiftAdapter {
             // change while the tracking writer waits, so resample committed
             // target state after admission rather than carrying managed rows or
             // trusting the earlier candidate set.
+            let resampledCommittedRealms = targetRealms.map { committedRealmReadSnapshot(in: $0) }
             var stillResolved = Set<String>()
-            for realm in targetRealms {
-                let committedRealm = committedRealmReadSnapshot(in: realm)
+            var stillUnresolvedRecordNames = Set<String>()
+            for committedRealm in resampledCommittedRealms {
+                guard committedRealm.schema.objectSchema.contains(where: {
+                    $0.className == BigSyncRecordConflict.className()
+                }) else { continue }
+                for row in committedRealm.objects(
+                    BigSyncRecordConflict.self
+                ).where({
+                    $0.namespace == context.namespace
+                        && !$0.isResolved
+                        && !$0.isPreservationReceipt
+                }) {
+                    stillUnresolvedRecordNames.insert(row.recordName)
+                }
+            }
+            for committedRealm in resampledCommittedRealms {
                 guard committedRealm.schema.objectSchema.contains(where: {
                     $0.className == BigSyncRecordConflict.className()
                 }) else { continue }
@@ -12184,7 +12472,8 @@ extension RealmSwiftAdapter {
                     $0.namespace == context.namespace
                         && $0.isResolved
                         && !$0.isPreservationReceipt
-                }) where resolvedConflictIDs.contains(row.id) {
+                }) where resolvedConflictIDs.contains(row.id)
+                    && !stillUnresolvedRecordNames.contains(row.recordName) {
                     stillResolved.insert(row.id)
                 }
             }
@@ -12275,7 +12564,8 @@ extension RealmSwiftAdapter {
                 }
                 let nextID = try preserveUnbasedConflict(record: record, object: object,
                     generation: pending.generation,
-                    revision: realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)?.revision,
+                    revision: realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                        .flatMap { ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty)) ? $0.revision : nil },
                     signature: contract.signature, context: context, in: realm)
                 if nextID != conflictID { previous.isResolved = true }
 #if DEBUG

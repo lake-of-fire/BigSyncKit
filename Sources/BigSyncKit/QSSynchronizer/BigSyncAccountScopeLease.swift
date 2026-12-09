@@ -615,9 +615,27 @@ enum BigSyncReplicaBindingStateStore {
 }
 
 final class BigSyncMutationJournalIdentityReader: @unchecked Sendable {
+    private struct FileFingerprint: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+    }
+
+    private struct CachedIdentity {
+        let fingerprint: FileFingerprint
+        let installationIdentifier: String
+        let identity: BigSyncMutationJournalIdentity
+    }
+
     private let clientIdentity: BigSyncClientIdentity
     private let store: any KeyValueStore
     private let key: String
+    private let cacheLock = NSLock()
+    private var cachedIdentity: CachedIdentity?
 
     init(
         clientIdentity: BigSyncClientIdentity,
@@ -629,14 +647,47 @@ final class BigSyncMutationJournalIdentityReader: @unchecked Sendable {
         self.key = key
     }
 
+    private func currentStoreFileFingerprint() -> FileFingerprint? {
+        guard let fileStore = store as? FileKeyValueStore,
+              fileStore.writesAtomically else {
+            return nil
+        }
+        var info = stat()
+        guard Darwin.lstat(fileStore.fileURL.path, &info) == 0,
+              (info.st_mode & S_IFMT) != S_IFLNK else {
+            return nil
+        }
+        return FileFingerprint(
+            device: info.st_dev,
+            inode: info.st_ino,
+            size: info.st_size,
+            mtimeSec: info.st_mtimespec.tv_sec,
+            mtimeNsec: info.st_mtimespec.tv_nsec,
+            ctimeSec: info.st_ctimespec.tv_sec,
+            ctimeNsec: info.st_ctimespec.tv_nsec
+        )
+    }
+
     func current() -> BigSyncMutationJournalIdentity? {
         try? currentThrowing()
     }
 
     func currentThrowing() throws -> BigSyncMutationJournalIdentity? {
         guard let installationBefore =
-                clientIdentity.currentInstallationIdentifier(),
-              let binding = try BigSyncReplicaBindingStateStore.load(
+                clientIdentity.currentInstallationIdentifier() else {
+            cacheLock.withLock { cachedIdentity = nil }
+            return nil
+        }
+        if let fingerprint = currentStoreFileFingerprint(),
+           let cached = cacheLock.withLock({ cachedIdentity }),
+           cached.fingerprint == fingerprint,
+           cached.installationIdentifier == installationBefore,
+           clientIdentity.currentInstallationIdentifier() == installationBefore {
+            try (store as? DurableKeyValueStore)?.bigSyncValidateDurability()
+            return cached.identity
+        }
+        let fingerprintBeforeRead = currentStoreFileFingerprint()
+        guard let binding = try BigSyncReplicaBindingStateStore.load(
                 store: store,
                 key: key
               ),
@@ -648,13 +699,26 @@ final class BigSyncMutationJournalIdentityReader: @unchecked Sendable {
                     .installationIdentityDigest(
                         for: installationBefore
                     ) else {
+            cacheLock.withLock { cachedIdentity = nil }
             return nil
         }
-        return BigSyncMutationJournalIdentity(
+        let identity = BigSyncMutationJournalIdentity(
             installationIdentifier: installationBefore,
             replicaBindingGenerationIdentifier:
                 binding.mutationGenerationIdentifier
         )
+        if let fingerprintBeforeRead,
+           let fingerprintAfterRead = currentStoreFileFingerprint(),
+           fingerprintBeforeRead == fingerprintAfterRead {
+            cacheLock.withLock {
+                cachedIdentity = CachedIdentity(
+                    fingerprint: fingerprintAfterRead,
+                    installationIdentifier: installationBefore,
+                    identity: identity
+                )
+            }
+        }
+        return identity
     }
 }
 

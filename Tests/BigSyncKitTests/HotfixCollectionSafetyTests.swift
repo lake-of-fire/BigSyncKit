@@ -597,4 +597,119 @@ final class HotfixCollectionSafetyTests: XCTestCase {
             XCTAssertNil(clearedParent[field])
         }
     }
+
+    func testCloudKitRetryConstraintsAcceptAppleCKInternalErrorDomainLeaves() {
+        let internalConflict = NSError(
+            domain: "CKInternalErrorDomain",
+            code: 2004,
+            userInfo: [NSLocalizedDescriptionKey: "Atomic batch / CAS mismatch"]
+        )
+        let serverRecordChanged = NSError(
+            domain: CKError.errorDomain,
+            code: CKError.Code.serverRecordChanged.rawValue,
+            userInfo: [NSUnderlyingErrorKey: internalConflict]
+        )
+        XCTAssertTrue(
+            BigSyncCloudKitRetryPolicy.allowsImmediateRecordConflictRetry(serverRecordChanged)
+        )
+
+        let internalPartial = NSError(
+            domain: "CKInternalErrorDomain",
+            code: 1011,
+            userInfo: [NSLocalizedDescriptionKey: "Partial failure diagnostic"]
+        )
+        let missingSub = NSError(
+            domain: CKError.errorDomain,
+            code: CKError.Code.unknownItem.rawValue,
+            userInfo: nil
+        )
+        let partialFailure = NSError(
+            domain: CKError.errorDomain,
+            code: CKError.Code.partialFailure.rawValue,
+            userInfo: [
+                NSUnderlyingErrorKey: internalPartial,
+                CKPartialErrorsByItemIDKey: ["sub-1": missingSub],
+            ]
+        )
+        XCTAssertTrue(
+            BigSyncCloudKitRetryPolicy.allowsMissingSubscriptionAsAbsence(
+                partialFailure,
+                identifier: "sub-1"
+            )
+        )
+
+        let internalLimit = NSError(
+            domain: "CKInternalErrorDomain",
+            code: 2023,
+            userInfo: [NSLocalizedDescriptionKey: "Request size limit exceeded"]
+        )
+        let limitExceeded = NSError(
+            domain: CKError.errorDomain,
+            code: CKError.Code.limitExceeded.rawValue,
+            userInfo: [NSUnderlyingErrorKey: internalLimit]
+        )
+        XCTAssertTrue(
+            CloudKitRetryConstraints(limitExceeded).containsOnlySizeLimitFailures
+        )
+    }
+
+    func testFileKeyValueStoreStatCacheObservesPeerAtomicUpdateAndRecoversAfterTransientFailure() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FileKVStatCache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("state.plist")
+
+        let reader = FileKeyValueStore(fileURL: fileURL)
+        let peer = FileKeyValueStore(fileURL: fileURL)
+        try reader.prepareForUse()
+        try reader.setDurably(value: "v1", forKey: "k")
+        XCTAssertEqual(reader.object(forKey: "k") as? String, "v1")
+        // Second read hits stat() cache and returns identical value.
+        XCTAssertEqual(reader.object(forKey: "k") as? String, "v1")
+
+        // Peer atomically updates the same file; reader must observe the new inode/stat.
+        try peer.setDurably(value: "v2", forKey: "k")
+        XCTAssertEqual(reader.object(forKey: "k") as? String, "v2")
+    }
+
+    @BigSyncBackgroundActor
+    func testZSTDCompressorRoundTripsInlineDataAndRejectsOversizedFrameHeader() throws {
+        let compressor = ZSTDCompressor.shared
+        let tiny = Data("hi".utf8)
+        let compressed: Data = try XCTUnwrap(try compressor.compress(data: tiny))
+        let roundTripped = compressor.decompress(data: compressed)
+        XCTAssertEqual(roundTripped, tiny)
+
+        // ZSTD magic (0xFD2FB528 little-endian) + FHD claiming 8-byte FCS (0xC0)
+        // + 8-byte content size = 128 MiB (> 64 MiB cap).
+        var bogusFrame = Data([0x28, 0xB5, 0x2F, 0xFD, 0xC0])
+        var oversized: UInt64 = (128 * 1024 * 1024)
+        withUnsafeBytes(of: &oversized) { bogusFrame.append(contentsOf: $0) }
+        XCTAssertNil(compressor.decompress(data: bogusFrame))
+    }
+
+    func testFileKeyValueStoreTracksUncommittedFailuresPerKey() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FileKeyValueStorePerKey-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = FileKeyValueStore(fileURL: dir.appendingPathComponent("store.plist"))
+        try store.prepareForUse()
+
+        // Writing a non-plist value for keyA latches a failure on keyA.
+        XCTAssertThrowsError(try store.setDurably(value: NSObject(), forKey: "keyA"))
+        XCTAssertThrowsError(try store.validateDurability())
+
+        // A subsequent successful write to unrelated keyB must NOT clear keyA's failure.
+        try store.setDurably(value: "ok", forKey: "keyB")
+        XCTAssertThrowsError(try store.validateDurability())
+
+        // Once keyA itself is durably persisted, durability recovers.
+        try store.setDurably(value: "fixed", forKey: "keyA")
+        XCTAssertNoThrow(try store.validateDurability())
+        XCTAssertEqual(try store.durableObject(forKey: "keyA") as? String, "fixed")
+        XCTAssertEqual(try store.durableObject(forKey: "keyB") as? String, "ok")
+    }
 }

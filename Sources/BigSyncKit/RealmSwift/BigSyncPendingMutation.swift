@@ -427,6 +427,13 @@ enum BigSyncMutationTrackingRegistry {
             guard let identity = try combinedProvider() else {
                 throw BigSyncMutationIdentityError.unavailable
             }
+            // A legacy nil-binding mutation can only belong to the current
+            // transport identity when the active transport identity itself has
+            // no replica binding (pre-binding / unbound fixture). Once a real
+            // replica binding is active, nil-binding mutations are legacy.
+            guard identity.replicaBindingGenerationIdentifier == nil else {
+                return false
+            }
             return BigSyncPendingMutation.wasCreatedInInstallation(
                 generation,
                 installationIdentifier: identity.installationIdentifier

@@ -117,7 +117,11 @@ extension CloudKitSynchronizer {
     @BigSyncBackgroundActor
     func persistDatabaseSubscriptionID(_ subscriptionID: String?) throws {
         var dictionary = try readStoredSubscriptionIDsDurably() ?? [:]
-        dictionary[storeKey(for: database)] = subscriptionID
+        let key = storeKey(for: database)
+        if dictionary[key] == subscriptionID {
+            return
+        }
+        dictionary[key] = subscriptionID
         try persistStoredSubscriptionIDsDictionary(
             dictionary.isEmpty ? nil : dictionary
         )
