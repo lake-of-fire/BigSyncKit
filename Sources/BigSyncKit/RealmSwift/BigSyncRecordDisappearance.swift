@@ -67,7 +67,9 @@ extension RealmSwiftAdapter {
     ) throws -> Value {
         try requireDisappearanceOwner(cut, provider: provider)
         if !realm.isFrozen && !realm.isInWriteTransaction {
-            realm.refresh()
+            if realm.refresh() {
+                invalidateEvidenceInspectionCache(for: realm)
+            }
         }
         return try withDisappearanceAuthority(cut, provider: provider, in: realm.freeze()) {
             try body(realm.freeze())
@@ -247,7 +249,7 @@ extension RealmSwiftAdapter {
 #if DEBUG
         try await _testBeforeRemoteDeletionTargetWrite?()
 #endif
-        try await target.asyncWritePreservingOwnership {
+        try await writeTargetRealmPreservingEvidenceCache(target) {
             try withDisappearanceAuthority(cut, provider: provider, in: target) {
                 let object = target.object(ofType: type, forPrimaryKey: objectID)
                 if let object, !objectIsEligibleForActiveAccount(object, entityType: type.className()) {
@@ -365,7 +367,7 @@ extension RealmSwiftAdapter {
                 }
                 guard proof.context == cut.context else { continue }
                 var didInvalidateForRecovery = false
-                try await target.asyncWritePreservingOwnership {
+                try await writeTargetRealmPreservingEvidenceCache(target) {
                     try withDisappearanceAuthority(cut, provider: provider, in: target) {
                         let name = recordID.recordName
                         let rawBase = target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
@@ -434,7 +436,7 @@ extension RealmSwiftAdapter {
 #if DEBUG
             try await _testBeforeMissingServerTargetWrite?()
 #endif
-            try await target.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(target) {
                 try withDisappearanceAuthority(cut, provider: provider, in: target) {
                     let name = recordID.recordName
                     let rawBase = target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
@@ -630,7 +632,7 @@ extension RealmSwiftAdapter {
                 throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
             }
             var committedRevision: String?
-            try await target.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(target) {
                 try withDisappearanceAuthority(proof.cut, provider: provider, in: target) {
                     let name = recordID.recordName
                     let object = target.object(ofType: type, forPrimaryKey: objectID)

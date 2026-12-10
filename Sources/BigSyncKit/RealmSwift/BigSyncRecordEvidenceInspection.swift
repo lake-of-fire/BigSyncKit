@@ -67,6 +67,35 @@ final class BigSyncEvidenceInspectionCache: @unchecked Sendable {
 }
 
 extension RealmSwiftAdapter {
+    /// Synchronously invalidate cached evidence inspection for a target Realm
+    /// handle. Realm's `observe` callback fires asynchronously after the
+    /// adapter's own writes or explicit refreshes, so callers performing target
+    /// writes/refreshes must bump the handle version immediately to ensure
+    /// subsequent `inspectRecordEvidenceCached` checks in the same sync pass
+    /// never reuse a stale result when `liveRealm.refresh()` returns `false`.
+    @BigSyncBackgroundActor
+    func invalidateEvidenceInspectionCache(for liveRealm: Realm) {
+        let nativeIdentity = ObjectIdentifier(ObjectiveCSupport.convert(object: liveRealm))
+        evidenceInspectionCache.bump(nativeIdentity)
+    }
+
+    @BigSyncBackgroundActor
+    func refreshTargetRealmPreservingEvidenceCache(_ targetRealm: Realm) async {
+        if await targetRealm.asyncRefresh() {
+            invalidateEvidenceInspectionCache(for: targetRealm)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    @discardableResult
+    func writeTargetRealmPreservingEvidenceCache<Result>(
+        _ targetRealm: Realm,
+        _ operation: () throws -> Result
+    ) async throws -> Result {
+        defer { invalidateEvidenceInspectionCache(for: targetRealm) }
+        return try await targetRealm.asyncWritePreservingOwnership(operation)
+    }
+
     /// Cached terminal-boundary evidence inspection keyed by target Realm handle
     /// version + namespace. Any write to the target Realm (local, adapter, or
     /// external) invalidates the handle version synchronously via Realm's
