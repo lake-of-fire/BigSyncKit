@@ -92,7 +92,10 @@ extension RealmSwiftAdapter {
         _ operation: () throws -> Result
     ) async throws -> Result {
         defer { invalidateEvidenceInspectionCache(for: targetRealm) }
-        return try await targetRealm.asyncWritePreservingOwnership(operation)
+        return try await targetRealm.asyncWritePreservingOwnership {
+            defer { invalidateEvidenceInspectionCache(for: targetRealm) }
+            return try operation()
+        }
     }
 
     /// Cached terminal-boundary evidence inspection keyed by target Realm handle
@@ -263,6 +266,21 @@ extension RealmSwiftAdapter {
                 result.issues.append("orphaned-active-submission:\(name)")
             }
             do {
+                guard let compiled = try BigSyncCompiledRecordContract.compile(type) else {
+                    result.issues.append("active-submission-representation-inconsistent:\(name)")
+                    continue
+                }
+                guard submission.id == BigSyncRecordPayload.identity([context.namespace, name]),
+                      !submission.generation.isEmpty else {
+                    result.issues.append("active-submission-representation-inconsistent:\(name)")
+                    continue
+                }
+                guard compiled.acceptsBaselineSignature(submission.schemaSignature) else {
+                    if !BigSyncCompiledRecordContract.isValidHexSignature(submission.schemaSignature) {
+                        result.issues.append("active-submission-representation-inconsistent:\(name)")
+                    }
+                    continue
+                }
                 _ = try validatedSubmissionRecord(submission,
                     recordID: .init(recordName: name, zoneID: recordZoneID), type: type, context: context)
                 let rawBase = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)

@@ -2030,7 +2030,7 @@ public class CloudKitSynchronizer: NSObject {
         // Keep adapters cancelled until the caller finishes wiping/rebuilding
         // local Realms and starts the next `synchronizeCloudKit()` run, so live
         // Realm observers cannot forward doomed local mutations into persistence
-        // between cache reset and `forceAdoptRemoteDatasetID`.
+        // between cache reset and local Realm cleanup/rebuild.
         try await resetSyncCachesOwnedByCurrentFlow(
             includingAdapters: true,
             resumeAdapters: false
@@ -4262,6 +4262,7 @@ public class CloudKitSynchronizer: NSObject {
         }
         cancelSync = true
         syncing = false
+        lastUploadPerformedMutations = false
         retrySleepUntil = nil
         consecutiveTransientCloudKitFailures = 0
         consecutiveTokenRecoveryRetries = 0

@@ -669,13 +669,31 @@ final class BigSyncClientProcessPresenceTests: XCTestCase {
         try withNamespace { url in
             let current = try BigSyncClientProcessPresence(leaseURL: url)
             let damaged = current.directoryURL.appendingPathComponent("damaged.json")
-            try Data("not a client record".utf8).write(to: damaged)
-            XCTAssertThrowsError(try current.beginExclusive())
+            let unsupportedRecord = #"{"version":2,"owner":{"pid":1234,"nonce":"00000000-0000-0000-0000-000000000001"}}"#
+            try Data(unsupportedRecord.utf8).write(to: damaged)
+            XCTAssertThrowsError(try current.beginExclusive()) { error in
+                XCTAssertEqual(error as? BigSyncClientIdentityLeaseError, .leaseUnavailable(EINVAL))
+            }
             XCTAssertFalse(FileManager.default.fileExists(atPath: current.gateURL.path))
             XCTAssertTrue(FileManager.default.fileExists(atPath: current.recordURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: damaged.path))
             try FileManager.default.removeItem(at: damaged)
             try current.beginExclusive()
             current.endExclusive()
+        }
+    }
+
+    func testTruncatedCorruptPeerRecordJSONIsUnlinkedAndDoesNotWedgeExclusiveAdmission() throws {
+        try withNamespace { url in
+            let current = try BigSyncClientProcessPresence(leaseURL: url)
+            let corrupt = current.directoryURL.appendingPathComponent("corrupt.json")
+            try Data("not a client record".utf8).write(to: corrupt)
+            try current.beginExclusive()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: corrupt.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: current.gateURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: current.recordURL.path))
+            current.endExclusive()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: current.gateURL.path))
         }
     }
 

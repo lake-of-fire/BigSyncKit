@@ -2259,6 +2259,7 @@ extension SyncPhaseAttemptOwnershipTests {
             let mode: CloudKitSynchronizer.SynchronizeMode = downloadOnly ? .downloadOnly : .sync
             sync.syncMode = mode
             XCTAssertEqual(sync.activeSynchronizationMode, mode)
+            sync.lastUploadPerformedMutations = true
             if let cancelFromPending {
                 adapter.pendingStateRead = {
                     withUnsafeCurrentTask { $0?.cancel() }

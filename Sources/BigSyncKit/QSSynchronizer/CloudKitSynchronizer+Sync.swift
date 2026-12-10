@@ -32,6 +32,7 @@ extension CloudKitSynchronizer {
             try checkSynchronizationAttempt(attemptID)
             self.serverChangeToken = token
             self.uploadRetries = 0
+            self.lastUploadPerformedMutations = false
             self.didNotifyUpload = Set<CKRecordZone.ID>()
             self.preparedZoneIDsInCurrentRun.removeAll()
             await fetchChanges()
@@ -1007,20 +1008,10 @@ enum BigSyncRetrySleep {
             ) else {
                 throw BigSyncRetrySleepError.invalidDelay
             }
-            let nextRemaining: TimeInterval?
-            if remaining.isFinite {
-                let consumed = Double(nanoseconds) / 1_000_000_000
-                let candidate = max(0, remaining - consumed)
-                guard candidate < remaining else {
-                    throw BigSyncRetrySleepError.invalidDelay
-                }
-                nextRemaining = candidate
-            } else {
-                nextRemaining = nil
-            }
+            let consumed = Double(nanoseconds) / 1_000_000_000
             try await Task.sleep(nanoseconds: nanoseconds)
-            if let nextRemaining {
-                remaining = nextRemaining
+            if remaining.isFinite {
+                remaining = max(0, remaining - consumed)
             }
         }
     }
