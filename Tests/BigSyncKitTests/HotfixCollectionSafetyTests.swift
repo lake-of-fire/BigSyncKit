@@ -911,4 +911,203 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         let afterWrite = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
         XCTAssertEqual(afterWrite.unresolvedSubmissionCount, 1)
     }
+
+    @BigSyncBackgroundActor
+    func testEvidenceInspectionCacheKeysByFullRebaseContext() async throws {
+        let nonce = UUID().uuidString
+        var persistence = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        persistence.inMemoryIdentifier = "hotfix-evidence-context-tracking-" + nonce
+        var targetConfig = Realm.Configuration()
+        targetConfig.inMemoryIdentifier = "hotfix-evidence-context-target-" + nonce
+        targetConfig.objectTypes = [
+            HotfixContractNoSkipModel.self,
+            BigSyncPendingMutation.self,
+        ] + BigSyncLocalRecordEvidence.objectTypes
+        let assetDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hotfix-evidence-context-assets-" + nonce)
+        realmFixtureOwner.ownDirectory(assetDirectory)
+        let adapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: persistence,
+            targetRealmConfigurations: [targetConfig],
+            excludedClassNames: [],
+            recordZoneID: CKRecordZone.ID(
+                zoneName: "hotfix-evidence-context-zone",
+                ownerName: CKCurrentUserDefaultName
+            ),
+            logger: Logger(label: "HotfixEvidenceContextTests"),
+            startSetupTask: false,
+            assetDirectoryURL: assetDirectory
+        )
+        realmFixtureOwner.own(adapter)
+        try await adapter.resetSyncCaches()
+        let target = try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first)
+
+        let sharedNamespace = "ns-" + nonce
+        let contextA = BigSyncRecordRebaseContext(
+            namespace: sharedNamespace,
+            account: "acct-" + nonce,
+            binding: "bind-A-" + nonce
+        )
+        let contextB = BigSyncRecordRebaseContext(
+            namespace: sharedNamespace,
+            account: "acct-" + nonce,
+            binding: "bind-B-" + nonce
+        )
+        let recordName = HotfixContractNoSkipModel.className() + ".item-1"
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let item = HotfixContractNoSkipModel()
+            item.id = "item-1"
+            item.title = "hello"
+            target.add(item, update: .modified)
+
+            let fence = BigSyncRecordBaseline()
+            fence.recordName = recordName
+            fence.namespace = sharedNamespace
+            fence.revision = "rev-1"
+            fence.isComparisonInvalidated = true
+            target.add(fence, update: .modified)
+
+            let mutation = BigSyncPendingMutation()
+            mutation.recordName = recordName
+            mutation.entityType = HotfixContractNoSkipModel.className()
+            mutation.objectIdentifier = "item-1"
+            mutation.replicaBindingGenerationIdentifier = contextA.binding
+            mutation.generation = "gen-1"
+            target.add(mutation, update: .modified)
+        }
+
+        // For contextA the mutation matches contextA.binding, so inspection is clean and cached.
+        let inspectionA = try adapter.inspectRecordEvidenceCached(in: target, context: contextA).inspection
+        XCTAssertTrue(inspectionA.isConsistent, inspectionA.issues.joined(separator: ","))
+        XCTAssertEqual(inspectionA.invalidatedBaselineCount, 1)
+
+        // Same Realm handle and namespace, different binding: must not reuse contextA's cached clean result.
+        let inspectionB = try adapter.inspectRecordEvidenceCached(in: target, context: contextB).inspection
+        XCTAssertFalse(inspectionB.isConsistent)
+        XCTAssertTrue(
+            inspectionB.issues.contains("invalidated-comparison-unexplained-live-target:\(recordName)"),
+            "Expected unexplained live target issue for binding mismatch, got: \(inspectionB.issues)"
+        )
+    }
+
+    @BigSyncBackgroundActor
+    func testPrepareContractUploadReplaysAndAcknowledgesLegacyAcceptedSubmissionSignature() async throws {
+        let nonce = UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hotfix-legacy-sub-" + nonce, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        realmFixtureOwner.ownDirectory(directory)
+
+        let account = "hotfix-acct-" + nonce
+        let binding = "hotfix-bind-" + nonce
+        var targetConfig = Realm.Configuration()
+        targetConfig.fileURL = directory.appendingPathComponent("target.realm")
+        targetConfig.objectTypes = [
+            HotfixContractSkippedModel.self,
+            BigSyncPendingMutation.self,
+        ]
+        BigSyncMutationPolicy.enableRecordRebasing(in: &targetConfig)
+        BigSyncMutationPolicy(excludedClassNames: []).install(
+            configurations: [targetConfig],
+            mutationJournalIdentityProvider: {
+                .init(
+                    installationIdentifier: "hotfix-local",
+                    replicaBindingGenerationIdentifier: binding
+                )
+            }
+        )
+        var trackingConfig = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        trackingConfig.fileURL = directory.appendingPathComponent("tracking.realm")
+        let adapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: trackingConfig,
+            targetRealmConfigurations: [targetConfig],
+            excludedClassNames: [],
+            recordZoneID: CKRecordZone.ID(
+                zoneName: "hotfix-legacy-sub-zone",
+                ownerName: CKCurrentUserDefaultName
+            ),
+            logger: Logger(label: "HotfixLegacySubmissionTests"),
+            startSetupTask: false,
+            assetDirectoryURL: directory.appendingPathComponent("assets", isDirectory: true)
+        )
+        realmFixtureOwner.own(adapter)
+        adapter.mergePolicy = .custom
+        try await adapter.resetSyncCaches()
+        adapter.invalidateTokens()
+        try await adapter.activateReplicaBinding(
+            accountScopeIdentifier: account,
+            replicaBindingGenerationIdentifier: binding
+        )
+        try await adapter.activateTransportNamespace(
+            containerIdentifier: "iCloud.test.hotfix-legacy-sub",
+            databaseScope: .private
+        )
+        let target = try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first)
+        let context = try XCTUnwrap(adapter.recordRebaseContext)
+        let compiled = try XCTUnwrap(try BigSyncCompiledRecordContract.compile(HotfixContractSkippedModel()))
+        let legacySignature = try XCTUnwrap(compiled.legacyAcceptedSignatures.first)
+        let recordName = HotfixContractSkippedModel.className() + ".item-1"
+
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let item = HotfixContractSkippedModel()
+            item.id = "item-1"
+            item.title = "hello"
+            item.localOnlyNote = "unsynced"
+            target.add(item)
+            item.refreshChangeMetadata(explicitlyModified: true, at: Date(timeIntervalSinceReferenceDate: 100))
+        }
+        try await adapter.didFinishImport()
+
+        let initialPrepared = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        XCTAssertEqual(initialPrepared.count, 1)
+        XCTAssertEqual(initialPrepared.first?.requiresAcceptanceCheck, false)
+
+        // Simulate a pre-upgrade submission persisted under a legacy accepted contract signature.
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let submitted = try XCTUnwrap(
+                target.objects(BigSyncRecordSubmission.self).first(where: { $0.recordName == recordName })
+            )
+            submitted.schemaSignature = legacySignature
+        }
+
+        let replayed = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        XCTAssertEqual(replayed.count, 1)
+        XCTAssertEqual(replayed.first?.requiresAcceptanceCheck, true)
+        XCTAssertEqual(replayed.first?.comparisonBase?.schemaSignature, legacySignature)
+        XCTAssertEqual(replayed.first?.generation, initialPrepared.first?.generation)
+
+        try await adapter.didUpload(
+            savedRecords: replayed.map(\.record),
+            matchingPreparedUploads: replayed
+        )
+        XCTAssertTrue(target.objects(BigSyncRecordSubmission.self).isEmpty)
+        XCTAssertTrue(target.objects(BigSyncPendingMutation.self).isEmpty)
+        let installedBaseline = try XCTUnwrap(
+            target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: recordName)
+        )
+        XCTAssertEqual(installedBaseline.schemaSignature, compiled.signature)
+        let afterAck = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertTrue(afterAck.isConsistent, afterAck.issues.joined(separator: ","))
+        XCTAssertEqual(afterAck.unresolvedSubmissionCount, 0)
+
+        // Unrecognized non-legacy submission signatures must still be retired and restaged cleanly.
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let item = try XCTUnwrap(target.object(ofType: HotfixContractSkippedModel.self, forPrimaryKey: "item-1"))
+            item.title = "updated"
+            item.refreshChangeMetadata(explicitlyModified: true, at: Date(timeIntervalSinceReferenceDate: 200))
+        }
+        try await adapter.didFinishImport()
+        let secondPrepared = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        XCTAssertEqual(secondPrepared.count, 1)
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let submitted = try XCTUnwrap(
+                target.objects(BigSyncRecordSubmission.self).first(where: { $0.recordName == recordName })
+            )
+            submitted.schemaSignature = String(repeating: "f", count: 64)
+        }
+        let restaged = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        XCTAssertEqual(restaged.count, 1)
+        XCTAssertEqual(restaged.first?.requiresAcceptanceCheck, false)
+        XCTAssertEqual(restaged.first?.comparisonBase?.schemaSignature, compiled.signature)
+    }
 }

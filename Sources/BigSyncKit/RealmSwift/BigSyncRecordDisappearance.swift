@@ -360,7 +360,7 @@ extension RealmSwiftAdapter {
                 }
                 guard let proof = item.comparisonBase,
                       let submittedIdentity = proof.submissionIdentity,
-                      proof.schemaSignature == contract.signature,
+                      contract.acceptsBaselineSignature(proof.schemaSignature),
                       let target = provider?.targetReaderRealmPerSchemaName[type.className()],
                       let objectID = getObjectIdentifier(recordName: recordID.recordName, entityType: type.className()) else {
                     throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
@@ -425,7 +425,7 @@ extension RealmSwiftAdapter {
                 continue
             }
             guard let proof = item.comparisonBase, let submittedIdentity = proof.submissionIdentity,
-                  proof.schemaSignature == contract.signature,
+                  contract.acceptsBaselineSignature(proof.schemaSignature),
                   let target = provider?.targetReaderRealmPerSchemaName[type.className()],
                   let objectID = getObjectIdentifier(recordName: recordID.recordName, entityType: type.className()) else {
                 throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)

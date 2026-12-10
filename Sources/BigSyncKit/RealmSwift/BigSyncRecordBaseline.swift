@@ -269,7 +269,7 @@ enum BigSyncRecordFingerprint {
 }
 
 
-struct BigSyncRecordRebaseContext: Sendable, Equatable {
+struct BigSyncRecordRebaseContext: Sendable, Equatable, Hashable {
     let namespace: String
     let account: String
     let binding: String

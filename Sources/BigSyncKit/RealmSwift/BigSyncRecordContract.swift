@@ -106,10 +106,6 @@ struct BigSyncCompiledRecordContract: Sendable {
     /// corrupt signatures.
     let legacyAcceptedSignatures: Set<String>
 
-    var legacyPreSkipFilterSignature: String? {
-        legacyAcceptedSignatures.first
-    }
-
     func acceptsBaselineSignature(_ candidate: String) -> Bool {
         candidate == signature || legacyAcceptedSignatures.contains(candidate)
     }

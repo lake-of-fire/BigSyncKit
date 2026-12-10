@@ -54,6 +54,7 @@ struct BigSyncCompiledRecordContract {
     struct Declaration { let deletion: Deletion = .physical }
     let signature = "signature-1"
     let declaration = Declaration()
+    func acceptsBaselineSignature(_ candidate: String) -> Bool { candidate == signature }
     static func compile(_ object: Object) throws -> Self? { try DisappearanceCallbacks.compile?(); return object is HarnessLegacyNote ? nil : Self() }
 }
 enum BigSyncRecordFingerprint { static func fields(of object: Object) throws -> [String: Data] { [:] } }

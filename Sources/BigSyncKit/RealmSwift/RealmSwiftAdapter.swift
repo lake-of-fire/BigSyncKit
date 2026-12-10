@@ -11655,7 +11655,7 @@ extension RealmSwiftAdapter {
         var generations = [String: String]()
         var admittedRecords = [CKRecord]()
         var accepted = [String: RealmSwiftAcceptedComparisonReceipt]()
-        typealias ReceiptItem = (saved: CKRecord, type: Object.Type, proof: BigSyncPreparedRecordBase)
+        typealias ReceiptItem = (saved: CKRecord, type: Object.Type, proof: BigSyncPreparedRecordBase, installedSignature: String)
         var groups = [String: (realm: Realm, items: [ReceiptItem])]()
         for saved in savedRecords {
             guard seen.insert(saved.recordID).inserted,
@@ -11686,12 +11686,15 @@ extension RealmSwiftAdapter {
             }
             let decoded = try decodedComparisonObject(saved, type: type)
             let savedFields = try BigSyncRecordFingerprint.fields(of: decoded)
-            guard savedFields == proof.fields,
-                  (try BigSyncCompiledRecordContract.compile(decoded)?.signature ?? "") == proof.schemaSignature else {
+            let compiled = try BigSyncCompiledRecordContract.compile(decoded)
+            let signatureMatches = compiled?.acceptsBaselineSignature(proof.schemaSignature)
+                ?? proof.schemaSignature.isEmpty
+            guard savedFields == proof.fields, signatureMatches else {
                 throw BigSyncRecordRebaseError.inconsistentReceipt(saved.recordID.recordName)
             }
+            let installedSignature = compiled?.signature ?? proof.schemaSignature
             let key = BigSyncMutationTrackingRegistry.identity(for: realm.configuration)
-            groups[key, default: (realm, [])].items.append((saved, type, proof))
+            groups[key, default: (realm, [])].items.append((saved, type, proof, installedSignature))
         }
         let retainedDeletionCleanup = try prepareRetainedDeletionQuarantineCleanup(
             savedRecords: savedRecords, preparedByID: preparedByID
@@ -11719,7 +11722,7 @@ extension RealmSwiftAdapter {
                         // payload must both match; a newer base is not a match.
                         let alreadyInstalled = base?.isComparisonInvalidated == false
                             && base?.fieldDigests == proof.fields
-                            && base?.schemaSignature == proof.schemaSignature
+                            && base?.schemaSignature == item.installedSignature
                             && base?.serverChangeTag == saved.recordChangeTag
                             && (!(item.type is BigSyncRecordContractProviding.Type)
                                 || (proof.submissionIdentity != nil && base?.revision == proof.submissionIdentity))
@@ -11731,7 +11734,7 @@ extension RealmSwiftAdapter {
                         guard let pending, pendingMutationIsEligibleForActiveTransport(pending) else { continue }
                         BigSyncRecordBaseline.install(recordName: name, namespace: proof.context.namespace,
                             fields: proof.fields, serverChangeTag: saved.recordChangeTag,
-                            schemaSignature: proof.schemaSignature,
+                            schemaSignature: item.installedSignature,
                             systemFields: try BigSyncRecordPayload.systemFields(of: saved),
                             acceptedRevision: proof.submissionIdentity, in: realm)
                         guard let current = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name) else {
@@ -12347,9 +12350,12 @@ extension RealmSwiftAdapter {
             guard base?.revision == proof.revision else {
                 throw RealmSwiftInboundTargetChangedError(recordName: name)
             }
+            let compiledContract = try BigSyncCompiledRecordContract.compile(object)
             let store = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
             if let submitted = store.submission(recordName: name) {
-                if submitted.schemaSignature == proof.schemaSignature,
+                let signatureMatches = compiledContract?.acceptsBaselineSignature(submitted.schemaSignature)
+                    ?? (submitted.schemaSignature == proof.schemaSignature)
+                if signatureMatches,
                    submitted.comparisonRevision == base?.revision {
                     let candidate = try validatedSubmissionRecord(submitted, recordID: record.recordID,
                         type: type, context: proof.context, materializeAssets: true)

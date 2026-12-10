@@ -25,7 +25,7 @@ public struct BigSyncComparisonEvidenceError: Error, LocalizedError, Sendable {
 final class BigSyncEvidenceInspectionCache: @unchecked Sendable {
     private let lock = NSLock()
     private var versions = [ObjectIdentifier: UInt64]()
-    private var entries = [ObjectIdentifier: (namespace: String, version: UInt64, result: BigSyncRecordEvidenceInspection)]()
+    private var entries = [ObjectIdentifier: [BigSyncRecordRebaseContext: (version: UInt64, result: BigSyncRecordEvidenceInspection)]]()
 
     func bump(_ identity: ObjectIdentifier) {
         lock.withLock {
@@ -38,10 +38,9 @@ final class BigSyncEvidenceInspectionCache: @unchecked Sendable {
         lock.withLock { versions[identity, default: 0] }
     }
 
-    func cached(for identity: ObjectIdentifier, namespace: String, version: UInt64) -> BigSyncRecordEvidenceInspection? {
+    func cached(for identity: ObjectIdentifier, context: BigSyncRecordRebaseContext, version: UInt64) -> BigSyncRecordEvidenceInspection? {
         lock.withLock {
-            guard let entry = entries[identity],
-                  entry.namespace == namespace,
+            guard let entry = entries[identity]?[context],
                   entry.version == version,
                   entry.result.isConsistent,
                   !entry.result.hasSubmissionDebt else {
@@ -51,10 +50,10 @@ final class BigSyncEvidenceInspectionCache: @unchecked Sendable {
         }
     }
 
-    func store(_ result: BigSyncRecordEvidenceInspection, for identity: ObjectIdentifier, namespace: String, version: UInt64) {
+    func store(_ result: BigSyncRecordEvidenceInspection, for identity: ObjectIdentifier, context: BigSyncRecordRebaseContext, version: UInt64) {
         lock.withLock {
             guard versions[identity, default: 0] == version else { return }
-            entries[identity] = (namespace: namespace, version: version, result: result)
+            entries[identity, default: [:]][context] = (version: version, result: result)
         }
     }
 
@@ -97,7 +96,7 @@ extension RealmSwiftAdapter {
     }
 
     /// Cached terminal-boundary evidence inspection keyed by target Realm handle
-    /// version + namespace. Any write to the target Realm (local, adapter, or
+    /// version + rebase context. Any write to the target Realm (local, adapter, or
     /// external) invalidates the handle version synchronously via Realm's
     /// notification callback or `realm.refresh()`, so corruptions are always
     /// detected on the next check while repeated checks on an unchanged Realm
@@ -128,7 +127,7 @@ extension RealmSwiftAdapter {
         if !didAdvance,
            !liveRealm.isInWriteTransaction,
            targetRealmEvidenceVersionTokens[nativeIdentity] != nil,
-           let cached = cache.cached(for: nativeIdentity, namespace: context.namespace, version: version) {
+           let cached = cache.cached(for: nativeIdentity, context: context, version: version) {
             return (cached, committedRealm)
         }
         let result = try inspectRecordEvidence(in: committedRealm, context: context)
@@ -136,7 +135,7 @@ extension RealmSwiftAdapter {
            result.isConsistent,
            !result.hasSubmissionDebt,
            targetRealmEvidenceVersionTokens[nativeIdentity] != nil {
-            cache.store(result, for: nativeIdentity, namespace: context.namespace, version: version)
+            cache.store(result, for: nativeIdentity, context: context, version: version)
         }
         return (result, committedRealm)
     }
