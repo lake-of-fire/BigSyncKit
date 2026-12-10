@@ -100,15 +100,18 @@ enum BigSyncRecordLifecycle {
 struct BigSyncCompiledRecordContract: Sendable {
     let declaration: BigSyncRecordContract
     let signature: String
-    /// Pre-upgrade signature computed before `skipSyncingProperties()` was
-    /// excluded from the contract hash. Preserves compatibility with existing
-    /// on-disk baselines for models that already skipped properties prior to
-    /// the filter fix without blindly accepting arbitrary/corrupt signatures.
-    let legacyPreSkipFilterSignature: String?
+    /// Legacy signatures accepted for existing on-disk baselines and submissions
+    /// across contract-hash migrations (exact pre-skip-filter `v2` signatures
+    /// and transitional `v1` signatures) without blindly accepting arbitrary or
+    /// corrupt signatures.
+    let legacyAcceptedSignatures: Set<String>
+
+    var legacyPreSkipFilterSignature: String? {
+        legacyAcceptedSignatures.first
+    }
 
     func acceptsBaselineSignature(_ candidate: String) -> Bool {
-        candidate == signature
-            || (legacyPreSkipFilterSignature != nil && candidate == legacyPreSkipFilterSignature)
+        candidate == signature || legacyAcceptedSignatures.contains(candidate)
     }
 
     static func isValidHexSignature(_ candidate: String) -> Bool {
@@ -194,35 +197,45 @@ struct BigSyncCompiledRecordContract: Sendable {
                 throw BigSyncRecordContractError.invalidDeclaration(name)
             }
         }
-        var parts = ["bigsync-record-contract-v1", name, contract.deletion.rawValue]
-        parts += contract.incomingRepresentation.signatureParts
+        var contractBodyParts = [name, contract.deletion.rawValue]
+        contractBodyParts += contract.incomingRepresentation.signatureParts
         switch contract.policy {
-        case .disabled: parts.append("disabled")
-        case .atomicRecord: parts.append("atomic")
-        case .independentFields: parts.append("independent")
+        case .disabled: contractBodyParts.append("disabled")
+        case .atomicRecord: contractBodyParts.append("atomic")
+        case .independentFields: contractBodyParts.append("independent")
         case let .lifetimeBundle(field, independent):
-            parts += ["lifetime", field] + independent.sorted()
+            contractBodyParts += ["lifetime", field] + independent.sorted()
         }
-        parts += ["semantic-metadata"] + contract.semanticMetadataFields.sorted()
-        parts += ["preserve"] + contract.preserveConflictingFields.sorted()
+        contractBodyParts += ["semantic-metadata"] + contract.semanticMetadataFields.sorted()
+        contractBodyParts += ["preserve"] + contract.preserveConflictingFields.sorted()
         for group in contract.atomicFieldGroups.map({ $0.sorted() }).sorted(by: {
             $0.lexicographicallyPrecedes($1)
-        }) { parts += ["group"] + group }
+        }) { contractBodyParts += ["group"] + group }
         let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
         let stringIntegers = (type(of: object) as? BigSyncStringEncodedIntegerModel.Type)?
             .bigSyncStringEncodedIntegerPropertyNames ?? []
         // Exclude local-only skipped properties from the contract signature so
         // adding or evolving unsynced local fields does not invalidate existing
-        // CloudKit comparison baselines on upgrade.
-        func hashSignature(includeSkipped: Bool) -> String {
-            var allParts = parts
+        // CloudKit comparison baselines on upgrade. Keep `"bigsync-record-contract-v2"`
+        // and the per-property skipped flag ("false" for synced properties) so
+        // models without skipped properties keep byte-identical pre-filter `v2`
+        // signatures and adding skipped properties later does not churn them.
+        func hashSignature(
+            versionPrefix: String,
+            includeSkippedProperties: Bool,
+            includeSkippedFlag: Bool
+        ) -> String {
+            var allParts = [versionPrefix] + contractBodyParts
             for property in object.objectSchema.properties
-                .filter({ includeSkipped || !skipped.contains($0.name) })
+                .filter({ includeSkippedProperties || !skipped.contains($0.name) })
                 .sorted(by: { $0.name < $1.name }) {
                 allParts += [property.name, String(describing: property.type),
                              String(property.isOptional), String(property.isArray),
-                             String(property.isSet), String(property.isMap),
-                             String(stringIntegers.contains(property.name))]
+                             String(property.isSet), String(property.isMap)]
+                if includeSkippedFlag {
+                    allParts.append(String(skipped.contains(property.name)))
+                }
+                allParts.append(String(stringIntegers.contains(property.name)))
             }
             var hash = SHA256()
             for part in allParts {
@@ -233,12 +246,40 @@ struct BigSyncCompiledRecordContract: Sendable {
             }
             return hash.finalize().map { String(format: "%02x", $0) }.joined()
         }
-        let filteredSignature = hashSignature(includeSkipped: false)
-        let legacySignature = skipped.isEmpty ? nil : hashSignature(includeSkipped: true)
+        let filteredSignature = hashSignature(
+            versionPrefix: "bigsync-record-contract-v2",
+            includeSkippedProperties: false,
+            includeSkippedFlag: true
+        )
+        var legacySignatures = Set<String>()
+        // Exact pre-08694fc `v2` signature (all properties + skipped flag).
+        legacySignatures.insert(hashSignature(
+            versionPrefix: "bigsync-record-contract-v2",
+            includeSkippedProperties: true,
+            includeSkippedFlag: true
+        ))
+        // `v2` filtered signature without the per-property skipped flag.
+        legacySignatures.insert(hashSignature(
+            versionPrefix: "bigsync-record-contract-v2",
+            includeSkippedProperties: false,
+            includeSkippedFlag: false
+        ))
+        // Transitional `v1` signatures emitted by `08694fc` (filtered & unfiltered).
+        legacySignatures.insert(hashSignature(
+            versionPrefix: "bigsync-record-contract-v1",
+            includeSkippedProperties: false,
+            includeSkippedFlag: false
+        ))
+        legacySignatures.insert(hashSignature(
+            versionPrefix: "bigsync-record-contract-v1",
+            includeSkippedProperties: true,
+            includeSkippedFlag: false
+        ))
+        legacySignatures.remove(filteredSignature)
         return Self(
             declaration: contract,
             signature: filteredSignature,
-            legacyPreSkipFilterSignature: legacySignature == filteredSignature ? nil : legacySignature
+            legacyAcceptedSignatures: legacySignatures
         )
     }
 }

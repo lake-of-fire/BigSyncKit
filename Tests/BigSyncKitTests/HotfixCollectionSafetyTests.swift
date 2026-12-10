@@ -1,4 +1,5 @@
 import CloudKit
+import CryptoKit
 import Foundation
 import Logging
 import RealmSwift
@@ -95,6 +96,43 @@ private final class HotfixCollectionReviewUnsupported: Object,
         // or depending on which property Realm enumerates first.
         Self.candidateProperties.subtracting([selectedProperty])
             .union(["selectedProperty"])
+    }
+}
+
+@objc(HotfixContractNoSkipModel)
+private final class HotfixContractNoSkipModel: Object,
+    ChangeMetadataRecordable, BigSyncRecordContractProviding {
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+    @Persisted(primaryKey: true) var id = ""
+    @Persisted var createdAt = Date()
+    @Persisted var modifiedAt = Date()
+    @Persisted var explicitlyModifiedAt: Date?
+    @Persisted var isDeleted = false
+    @Persisted var title = ""
+
+    static var bigSyncRecordContract: BigSyncRecordContract {
+        BigSyncRecordContract(policy: .independentFields, deletion: .physical)
+    }
+}
+
+@objc(HotfixContractSkippedModel)
+private final class HotfixContractSkippedModel: Object,
+    ChangeMetadataRecordable, SyncSkippablePropertiesModel, BigSyncRecordContractProviding {
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+    @Persisted(primaryKey: true) var id = ""
+    @Persisted var createdAt = Date()
+    @Persisted var modifiedAt = Date()
+    @Persisted var explicitlyModifiedAt: Date?
+    @Persisted var isDeleted = false
+    @Persisted var title = ""
+    @Persisted var localOnlyNote = ""
+
+    func skipSyncingProperties() -> Set<String>? {
+        ["localOnlyNote"]
+    }
+
+    static var bigSyncRecordContract: BigSyncRecordContract {
+        BigSyncRecordContract(policy: .independentFields, deletion: .physical)
     }
 }
 
@@ -711,5 +749,166 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         XCTAssertNoThrow(try store.validateDurability())
         XCTAssertEqual(try store.durableObject(forKey: "keyA") as? String, "fixed")
         XCTAssertEqual(try store.durableObject(forKey: "keyB") as? String, "ok")
+    }
+
+    func testCompiledRecordContractPreservesV2IdentityAndAcceptsLegacyUpgradeSignatures() throws {
+        func referenceHash(
+            for object: Object,
+            prefix: String,
+            includeSkippedProperties: Bool,
+            includeSkippedFlag: Bool
+        ) -> String {
+            let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
+            var parts = [
+                prefix,
+                object.objectSchema.className,
+                BigSyncRecordDeletionBehavior.physical.rawValue,
+            ]
+            parts += BigSyncIncomingRepresentationPolicy.strict.signatureParts
+            parts += [
+                "independent",
+                "semantic-metadata",
+                "preserve",
+            ]
+            for property in object.objectSchema.properties
+                .filter({ includeSkippedProperties || !skipped.contains($0.name) })
+                .sorted(by: { $0.name < $1.name }) {
+                parts += [
+                    property.name,
+                    String(describing: property.type),
+                    String(property.isOptional),
+                    String(property.isArray),
+                    String(property.isSet),
+                    String(property.isMap),
+                ]
+                if includeSkippedFlag {
+                    parts.append(String(skipped.contains(property.name)))
+                }
+                parts.append(String(false))
+            }
+            var hash = SHA256()
+            for part in parts {
+                let bytes = Data(part.utf8)
+                var size = UInt64(bytes.count).bigEndian
+                withUnsafeBytes(of: &size) { hash.update(data: Data($0)) }
+                hash.update(data: bytes)
+            }
+            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+
+        let noSkipObject = HotfixContractNoSkipModel()
+        let noSkipCompiled = try XCTUnwrap(try BigSyncCompiledRecordContract.compile(noSkipObject))
+        let noSkipPre08694fcV2 = referenceHash(
+            for: noSkipObject,
+            prefix: "bigsync-record-contract-v2",
+            includeSkippedProperties: true,
+            includeSkippedFlag: true
+        )
+        let noSkipV1 = referenceHash(
+            for: noSkipObject,
+            prefix: "bigsync-record-contract-v1",
+            includeSkippedProperties: false,
+            includeSkippedFlag: false
+        )
+        XCTAssertEqual(noSkipCompiled.signature, noSkipPre08694fcV2)
+        XCTAssertTrue(noSkipCompiled.acceptsBaselineSignature(noSkipPre08694fcV2))
+        XCTAssertTrue(noSkipCompiled.acceptsBaselineSignature(noSkipV1))
+        XCTAssertFalse(noSkipCompiled.acceptsBaselineSignature(String(repeating: "a", count: 64)))
+        XCTAssertFalse(noSkipCompiled.acceptsBaselineSignature("old-codec"))
+
+        let skippedObject = HotfixContractSkippedModel()
+        let skippedCompiled = try XCTUnwrap(try BigSyncCompiledRecordContract.compile(skippedObject))
+        let skippedFilteredV2 = referenceHash(
+            for: skippedObject,
+            prefix: "bigsync-record-contract-v2",
+            includeSkippedProperties: false,
+            includeSkippedFlag: true
+        )
+        let skippedPre08694fcV2 = referenceHash(
+            for: skippedObject,
+            prefix: "bigsync-record-contract-v2",
+            includeSkippedProperties: true,
+            includeSkippedFlag: true
+        )
+        let skippedV1Filtered = referenceHash(
+            for: skippedObject,
+            prefix: "bigsync-record-contract-v1",
+            includeSkippedProperties: false,
+            includeSkippedFlag: false
+        )
+        let skippedV1Unfiltered = referenceHash(
+            for: skippedObject,
+            prefix: "bigsync-record-contract-v1",
+            includeSkippedProperties: true,
+            includeSkippedFlag: false
+        )
+        XCTAssertEqual(skippedCompiled.signature, skippedFilteredV2)
+        XCTAssertNotEqual(skippedFilteredV2, skippedPre08694fcV2)
+        XCTAssertTrue(skippedCompiled.acceptsBaselineSignature(skippedPre08694fcV2))
+        XCTAssertTrue(skippedCompiled.acceptsBaselineSignature(skippedV1Filtered))
+        XCTAssertTrue(skippedCompiled.acceptsBaselineSignature(skippedV1Unfiltered))
+        XCTAssertFalse(skippedCompiled.acceptsBaselineSignature(String(repeating: "b", count: 64)))
+    }
+
+    @BigSyncBackgroundActor
+    func testEvidenceInspectionCacheInvalidatesSynchronouslyAfterAdapterTargetWrite() async throws {
+        let nonce = UUID().uuidString
+        var persistence = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        persistence.inMemoryIdentifier = "hotfix-evidence-cache-tracking-" + nonce
+        var targetConfig = Realm.Configuration()
+        targetConfig.inMemoryIdentifier = "hotfix-evidence-cache-target-" + nonce
+        targetConfig.objectTypes = [
+            HotfixContractNoSkipModel.self,
+            BigSyncPendingMutation.self,
+        ] + BigSyncLocalRecordEvidence.objectTypes
+        let assetDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hotfix-evidence-cache-assets-" + nonce)
+        realmFixtureOwner.ownDirectory(assetDirectory)
+        let adapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: persistence,
+            targetRealmConfigurations: [targetConfig],
+            excludedClassNames: [],
+            recordZoneID: CKRecordZone.ID(
+                zoneName: "hotfix-evidence-cache-zone",
+                ownerName: CKCurrentUserDefaultName
+            ),
+            logger: Logger(label: "HotfixEvidenceCacheTests"),
+            startSetupTask: false,
+            assetDirectoryURL: assetDirectory
+        )
+        realmFixtureOwner.own(adapter)
+        try await adapter.resetSyncCaches()
+        let target = try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first)
+        let context = BigSyncRecordRebaseContext(
+            namespace: "ns-" + nonce,
+            account: "acct-" + nonce,
+            binding: "bind-" + nonce
+        )
+
+        // Populate cache with a clean inspection.
+        let initial = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertTrue(initial.isConsistent)
+        XCTAssertEqual(initial.unresolvedSubmissionCount, 0)
+
+        // Commit a target write through the adapter's target-write helper and
+        // inspect immediately in the same sync pass (without yielding to the
+        // runloop for async Realm notification delivery).
+        let recordName = HotfixContractNoSkipModel.className() + ".item-1"
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let submission = BigSyncRecordSubmission()
+            submission.id = BigSyncRecordPayload.identity([context.namespace, recordName])
+            submission.recordName = recordName
+            submission.namespace = context.namespace
+            submission.generation = "gen-1"
+            submission.schemaSignature = try XCTUnwrap(
+                try BigSyncCompiledRecordContract.compile(HotfixContractNoSkipModel.self)?.signature
+            )
+            target.add(submission, update: .modified)
+        }
+
+        // `target.refresh()` returns false here because `target` itself
+        // committed the write; cache must still reflect the new submission.
+        let afterWrite = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertEqual(afterWrite.unresolvedSubmissionCount, 1)
     }
 }

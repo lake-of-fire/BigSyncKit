@@ -2611,7 +2611,9 @@ public final class RealmSwiftAdapter:
     @BigSyncBackgroundActor
     func committedRealmReadSnapshot(in realm: Realm) -> Realm {
         if !realm.isFrozen && !realm.isInWriteTransaction {
-            realm.refresh()
+            if realm.refresh() {
+                invalidateEvidenceInspectionCache(for: realm)
+            }
         }
         return realm.freeze()
     }
@@ -2995,7 +2997,7 @@ public final class RealmSwiftAdapter:
 
         try validateOwner()
         if !ignoredGenerationsByRecordName.isEmpty {
-            try await targetReaderRealm.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(targetReaderRealm) {
                 try validateOwner()
                 for (recordName, ignoredGeneration) in ignoredGenerationsByRecordName {
                     try validateOwner()
@@ -5258,7 +5260,7 @@ public final class RealmSwiftAdapter:
             guard let targetRealm = realmProvider.targetReaderRealmPerSchemaName[
                 originObjectClass.className()
             ] else { continue }
-            await targetRealm.asyncRefresh()
+            await refreshTargetRealmPreservingEvidenceCache(targetRealm)
             try Task.checkCancellation()
             try validatePreparationOwner()
 
@@ -5273,7 +5275,7 @@ public final class RealmSwiftAdapter:
 #if DEBUG
             try await _testBeforePendingRelationshipTargetWrite?()
 #endif
-            try await targetRealm.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(targetRealm) {
                 try validatePreparationOwner()
                 try Task.checkCancellation()
                 try validatePreparationOwner()
@@ -5689,7 +5691,7 @@ public final class RealmSwiftAdapter:
                 namespace, cancellationGeneration: expectedCancellationGeneration
             )
             guard !restoredMutations.isEmpty else { continue }
-            try await targetRealm.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(targetRealm) {
                 try requireCurrentTransport(
                     namespace,
                     cancellationGeneration: expectedCancellationGeneration
@@ -5940,7 +5942,7 @@ public final class RealmSwiftAdapter:
                 // destination-binding journal generations for retained live
                 // rows without changing user objects or domain timestamps.
                 let changedAt = Date()
-                try await targetRealm.asyncWritePreservingOwnership {
+                try await writeTargetRealmPreservingEvidenceCache(targetRealm) {
                     try requireCurrentTransport(
                         namespace,
                         cancellationGeneration:
@@ -6039,7 +6041,7 @@ public final class RealmSwiftAdapter:
                 // it before publishing tracking, so interruption resumes through
                 // ordinary forwarding rather than a tracking-only generation.
                 var journalRecordNames = [String]()
-                try await targetRealm.asyncWritePreservingOwnership {
+                try await writeTargetRealmPreservingEvidenceCache(targetRealm) {
                     try requireCurrentTransport(
                         namespace,
                         cancellationGeneration: expectedCancellationGeneration
@@ -7340,7 +7342,7 @@ public final class RealmSwiftAdapter:
 #if DEBUG
             try await _testBeforeCleanupTargetWrite?()
 #endif
-            try await targetRealm.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(targetRealm) {
                 let committedTracking = committedRealmReadSnapshot(in: persistenceRealm)
                 try validateOwner()
                 for deletion in deletions {
@@ -7482,7 +7484,7 @@ public final class RealmSwiftAdapter:
                 ] = realm
             }
             for targetReaderRealm in readerRealmsForChunk.values {
-                await targetReaderRealm.asyncRefresh()
+                await refreshTargetRealmPreservingEvidenceCache(targetReaderRealm)
                 try validateOwner()
             }
 
@@ -7699,7 +7701,7 @@ public final class RealmSwiftAdapter:
                 ] = realm
             }
             for targetReaderRealm in readerRealmsForChunk.values {
-                await targetReaderRealm.asyncRefresh()
+                await refreshTargetRealmPreservingEvidenceCache(targetReaderRealm)
                 try validateOwner()
             }
             guard let persistenceRealm = realmProvider.persistenceRealm else {
@@ -8086,10 +8088,10 @@ public final class RealmSwiftAdapter:
                             for group in candidatesByRealm.values {
                                 let targetReaderRealm = group.realm
                                 try validateOwner()
-                                await targetReaderRealm.asyncRefresh()
+                                await self.refreshTargetRealmPreservingEvidenceCache(targetReaderRealm)
                                 try validateOwner()
 
-                                try await targetReaderRealm.asyncWritePreservingOwnership { [weak self] in
+                                try await self.writeTargetRealmPreservingEvidenceCache(targetReaderRealm) { [weak self] in
                                     try validateOwner()
                                     guard let self else { return }
                                     try validateOwner()
@@ -8652,7 +8654,7 @@ public final class RealmSwiftAdapter:
             namesByRealm[key, default: (realm, [])].names.insert(record.recordID.recordName)
         }
         for group in namesByRealm.values {
-            await group.realm.asyncRefresh()
+            await refreshTargetRealmPreservingEvidenceCache(group.realm)
             try validateOwner()
             let pending = pendingMutationSnapshots(for: group.names, in: group.realm)
             try validateOwner()
@@ -8710,7 +8712,7 @@ public final class RealmSwiftAdapter:
         await persistenceRealm.asyncRefresh()
         try validateOwner()
         for targetRealm in realmProvider.targetReaderRealms ?? [] {
-            await targetRealm.asyncRefresh()
+            await refreshTargetRealmPreservingEvidenceCache(targetRealm)
             try validateOwner()
         }
         try validateOwner()
@@ -8930,7 +8932,7 @@ public final class RealmSwiftAdapter:
 #if DEBUG
             try await _testBeforeRemoteDeletionTargetWrite?()
 #endif
-            try await targetRealm.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(targetRealm) {
                 try validateOwner()
                 for deletion in entityDeletions {
                     try validateOwner()
@@ -8995,7 +8997,7 @@ public final class RealmSwiftAdapter:
                 .targetReaderRealmPerSchemaName[deletion.entityType] else {
                 continue
             }
-            await targetRealm.asyncRefresh()
+            await refreshTargetRealmPreservingEvidenceCache(targetRealm)
             try validateOwner()
             let committedTarget = committedRealmReadSnapshot(in: targetRealm)
             try validateOwner()
@@ -9499,7 +9501,7 @@ public final class RealmSwiftAdapter:
                 for group in generationsByRealm.values {
                     let targetReaderRealm = group.realm
                     let generations = group.generations
-                    try await targetReaderRealm.asyncWritePreservingOwnership {
+                    try await writeTargetRealmPreservingEvidenceCache(targetReaderRealm) {
                         try validateOwner()
                         for (recordName, generation) in generations {
                             try Task.checkCancellation()
@@ -9783,7 +9785,7 @@ public final class RealmSwiftAdapter:
             for group in generationsByRealm.values {
                 let targetReaderRealm = group.realm
                 let generations = group.generations
-                try await targetReaderRealm.asyncWritePreservingOwnership {
+                try await writeTargetRealmPreservingEvidenceCache(targetReaderRealm) {
                     try validateOwner()
                     for (recordName, generation) in generations {
                         try Task.checkCancellation()
@@ -11698,7 +11700,7 @@ extension RealmSwiftAdapter {
             guard let group = groups[key] else { continue }
             let realm = group.realm
             for chunk in group.items.chunks(ofCount: 500) {
-                try await realm.asyncWritePreservingOwnership {
+                try await writeTargetRealmPreservingEvidenceCache(realm) {
                     try validateOwner()
                     for item in chunk {
                         try Task.checkCancellation()
@@ -12223,7 +12225,9 @@ extension RealmSwiftAdapter {
             guard realm.schema.objectSchema.contains(where: { $0.className == BigSyncRecordConflict.className() }) else {
                 continue
             }
-            realm.refresh()
+            if realm.refresh() {
+                invalidateEvidenceInspectionCache(for: realm)
+            }
             try validateOwner()
             guard let selected = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: id),
                   selected.namespace == context.namespace, !selected.isResolved else { continue }
@@ -12233,7 +12237,7 @@ extension RealmSwiftAdapter {
 #if DEBUG
             try await _testBeforeRecordConflictDecisionWrite?()
 #endif
-            try await realm.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(realm) {
                 try validateConflictAuthority()
                 try context.validate(in: realm)
                 guard recordRebaseContext == context,
@@ -12316,7 +12320,7 @@ extension RealmSwiftAdapter {
         try requireRecordEvidenceSchema(in: realm, entityType: record.recordType)
         var result: PreparedRecordUpload?
         let preparationCancellationGeneration = cancellationGeneration
-        try await realm.asyncWritePreservingOwnership {
+        try await writeTargetRealmPreservingEvidenceCache(realm) {
             try validateOwner()
             try Task.checkCancellation()
             guard !cancelSync, cancellationGeneration == preparationCancellationGeneration,
@@ -12548,7 +12552,7 @@ extension RealmSwiftAdapter {
                   snapshot.namespace == context.namespace, !snapshot.isResolved else { continue }
             let name = snapshot.recordName, typeName = snapshot.entityType
             let record = try BigSyncRecordPayload.decode(snapshot.incomingPayload)
-            try await realm.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(realm) {
                 try validateConflictAuthority()
                 guard recordRebaseContext == context else { throw CancellationError() }
                 try context.validate(in: realm)
@@ -12625,7 +12629,7 @@ public extension RealmSwiftAdapter {
         guard !retiredConflictIDs.isEmpty else { return }
         for realm in realmProvider?.targetReaderRealms ?? [] {
             guard realm.schema.objectSchema.contains(where: { $0.className == BigSyncRecordConflict.className() }) else { continue }
-            try await realm.asyncWritePreservingOwnership {
+            try await writeTargetRealmPreservingEvidenceCache(realm) {
                 try validateConflictAuthority()
                 guard recordRebaseContext == context else { throw CancellationError() }
                 try context.validate(in: realm)
