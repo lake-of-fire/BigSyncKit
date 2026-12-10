@@ -11343,7 +11343,8 @@ extension RealmSwiftAdapter {
         }
         var base = currentNamespaceBase?.isComparisonInvalidated == false
             && currentNamespaceBase.map({ base in
-                contract?.acceptsBaselineSignature(base.schemaSignature) == true
+                contract.map { $0.acceptsBaselineSignature(base.schemaSignature) }
+                    ?? base.schemaSignature.isEmpty
             }) == true
             ? currentNamespaceBase?.fieldDigests : nil
         if let contract, let submitted = matchingSubmission(recordName: name, context: context, in: realm),

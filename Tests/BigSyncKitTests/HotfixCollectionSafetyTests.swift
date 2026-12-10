@@ -912,6 +912,118 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         XCTAssertEqual(afterWrite.unresolvedSubmissionCount, 1)
     }
 
+#if DEBUG
+    @BigSyncBackgroundActor
+    func testEvidenceInspectionCacheInvalidatesBeforeAsyncCommitSettlement() async throws {
+        let nonce = UUID().uuidString
+        var persistence = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        persistence.inMemoryIdentifier = "hotfix-evidence-midcommit-tracking-" + nonce
+        var targetConfig = Realm.Configuration()
+        targetConfig.inMemoryIdentifier = "hotfix-evidence-midcommit-target-" + nonce
+        targetConfig.objectTypes = [
+            HotfixContractNoSkipModel.self,
+            BigSyncPendingMutation.self,
+        ] + BigSyncLocalRecordEvidence.objectTypes
+        let assetDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hotfix-evidence-midcommit-assets-" + nonce)
+        realmFixtureOwner.ownDirectory(assetDirectory)
+        let adapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: persistence,
+            targetRealmConfigurations: [targetConfig],
+            excludedClassNames: [],
+            recordZoneID: CKRecordZone.ID(
+                zoneName: "hotfix-evidence-midcommit-zone",
+                ownerName: CKCurrentUserDefaultName
+            ),
+            logger: Logger(label: "HotfixEvidenceMidCommitTests"),
+            startSetupTask: false,
+            assetDirectoryURL: assetDirectory
+        )
+        realmFixtureOwner.own(adapter)
+        try await adapter.resetSyncCaches()
+        let target = try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first)
+        let context = BigSyncRecordRebaseContext(
+            namespace: "ns-" + nonce,
+            account: "acct-" + nonce,
+            binding: "bind-" + nonce
+        )
+
+        // Populate cache with a clean inspection.
+        let initial = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertTrue(initial.isConsistent)
+        XCTAssertEqual(initial.unresolvedSubmissionCount, 0)
+        let nativeIdentity = ObjectIdentifier(ObjectiveCSupport.convert(object: target))
+        let preWriteVersion = adapter.evidenceInspectionCache.version(for: nativeIdentity)
+        XCTAssertNotNil(
+            adapter.evidenceInspectionCache.cached(
+                for: nativeIdentity,
+                context: context,
+                version: preWriteVersion
+            )
+        )
+
+        final class MidCommitProbe: @unchecked Sendable {
+            let lock = NSLock()
+            var didObserveSubmit = false
+            var cachedWasNilAtSubmit = false
+            var versionAdvancedAtSubmit = false
+            var interleavedTask: Task<Int, Error>?
+        }
+        let probe = MidCommitProbe()
+        let recordName = HotfixContractNoSkipModel.className() + ".item-1"
+        try await RealmWriteLifecycleObservation.$didSubmitCommit.withValue({
+            let cachedAtSubmit = adapter.evidenceInspectionCache.cached(
+                for: nativeIdentity,
+                context: context,
+                version: preWriteVersion
+            )
+            let versionAtSubmit = adapter.evidenceInspectionCache.version(for: nativeIdentity)
+            let task = Task { @BigSyncBackgroundActor in
+                let liveTarget = try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first)
+                let inspection = try adapter.inspectRecordEvidenceCached(in: liveTarget, context: context).inspection
+                return inspection.unresolvedSubmissionCount
+            }
+            probe.lock.withLock {
+                probe.didObserveSubmit = true
+                probe.cachedWasNilAtSubmit = (cachedAtSubmit == nil)
+                probe.versionAdvancedAtSubmit = (versionAtSubmit != preWriteVersion)
+                probe.interleavedTask = task
+            }
+        }) {
+            try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+                let submission = BigSyncRecordSubmission()
+                submission.id = BigSyncRecordPayload.identity([context.namespace, recordName])
+                submission.recordName = recordName
+                submission.namespace = context.namespace
+                submission.generation = "gen-1"
+                submission.schemaSignature = try XCTUnwrap(
+                    try BigSyncCompiledRecordContract.compile(HotfixContractNoSkipModel.self)?.signature
+                )
+                target.add(submission, update: .modified)
+            }
+        }
+
+        let (observedSubmit, cachedWasNil, versionAdvanced, interleavedTask) = probe.lock.withLock {
+            (probe.didObserveSubmit, probe.cachedWasNilAtSubmit, probe.versionAdvancedAtSubmit, probe.interleavedTask)
+        }
+        XCTAssertTrue(observedSubmit, "Expected commit submission hook to fire")
+        XCTAssertTrue(cachedWasNil, "Evidence cache must already be invalidated before commitAsyncWrite settles")
+        XCTAssertTrue(versionAdvanced, "Evidence cache version must advance before commitAsyncWrite settles")
+        let task = try XCTUnwrap(interleavedTask)
+        let interleavedCount = try await task.value
+        XCTAssertTrue(
+            interleavedCount == 0 || interleavedCount == 1,
+            "Interleaved mid-commit read may see pre- or post-commit Realm version, got \(interleavedCount)"
+        )
+        let postSettlement = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertEqual(
+            postSettlement.unresolvedSubmissionCount,
+            1,
+            "Post-settlement inspection must observe committed submission and not be poisoned by interleaved read"
+        )
+    }
+#endif
+
     @BigSyncBackgroundActor
     func testEvidenceInspectionCacheKeysByFullRebaseContext() async throws {
         let nonce = UUID().uuidString
@@ -1045,52 +1157,63 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         let target = try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first)
         let context = try XCTUnwrap(adapter.recordRebaseContext)
         let compiled = try XCTUnwrap(try BigSyncCompiledRecordContract.compile(HotfixContractSkippedModel()))
-        let legacySignature = try XCTUnwrap(compiled.legacyAcceptedSignatures.first)
+        let legacySignatures = compiled.legacyAcceptedSignatures.sorted()
+        XCTAssertFalse(legacySignatures.isEmpty)
         let recordName = HotfixContractSkippedModel.className() + ".item-1"
 
-        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
-            let item = HotfixContractSkippedModel()
-            item.id = "item-1"
-            item.title = "hello"
-            item.localOnlyNote = "unsynced"
-            target.add(item)
-            item.refreshChangeMetadata(explicitlyModified: true, at: Date(timeIntervalSinceReferenceDate: 100))
-        }
-        try await adapter.didFinishImport()
+        for (index, legacySignature) in legacySignatures.enumerated() {
+            try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+                let item = target.object(ofType: HotfixContractSkippedModel.self, forPrimaryKey: "item-1")
+                    ?? HotfixContractSkippedModel()
+                if item.realm == nil {
+                    item.id = "item-1"
+                    target.add(item)
+                }
+                item.title = "hello-\(index)"
+                item.localOnlyNote = "unsynced-\(index)"
+                item.refreshChangeMetadata(
+                    explicitlyModified: true,
+                    at: Date(timeIntervalSinceReferenceDate: TimeInterval(100 + index))
+                )
+            }
+            try await adapter.didFinishImport()
 
-        let initialPrepared = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
-        XCTAssertEqual(initialPrepared.count, 1)
-        XCTAssertEqual(initialPrepared.first?.requiresAcceptanceCheck, false)
+            let initialPrepared = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            XCTAssertEqual(initialPrepared.count, 1)
+            XCTAssertEqual(initialPrepared.first?.requiresAcceptanceCheck, false)
 
-        // Simulate a pre-upgrade submission persisted under a legacy accepted contract signature.
-        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
-            let submitted = try XCTUnwrap(
-                target.objects(BigSyncRecordSubmission.self).first(where: { $0.recordName == recordName })
+            // Simulate a pre-upgrade submission persisted under each legacy accepted contract signature.
+            try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+                let submitted = try XCTUnwrap(
+                    target.objects(BigSyncRecordSubmission.self).first(where: { $0.recordName == recordName })
+                )
+                submitted.schemaSignature = legacySignature
+            }
+
+            let replayed = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            XCTAssertEqual(replayed.count, 1)
+            XCTAssertEqual(replayed.first?.requiresAcceptanceCheck, true)
+            XCTAssertEqual(replayed.first?.comparisonBase?.schemaSignature, legacySignature)
+            XCTAssertEqual(replayed.first?.generation, initialPrepared.first?.generation)
+
+            try await adapter.didUpload(
+                savedRecords: replayed.map(\.record),
+                matchingPreparedUploads: replayed
             )
-            submitted.schemaSignature = legacySignature
+            XCTAssertTrue(target.objects(BigSyncRecordSubmission.self).isEmpty)
+            XCTAssertTrue(target.objects(BigSyncPendingMutation.self).isEmpty)
+            let installedBaseline = try XCTUnwrap(
+                target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: recordName)
+            )
+            XCTAssertEqual(installedBaseline.schemaSignature, compiled.signature)
+            let afterAck = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+            XCTAssertTrue(afterAck.isConsistent, afterAck.issues.joined(separator: ","))
+            XCTAssertEqual(afterAck.unresolvedSubmissionCount, 0)
         }
 
-        let replayed = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
-        XCTAssertEqual(replayed.count, 1)
-        XCTAssertEqual(replayed.first?.requiresAcceptanceCheck, true)
-        XCTAssertEqual(replayed.first?.comparisonBase?.schemaSignature, legacySignature)
-        XCTAssertEqual(replayed.first?.generation, initialPrepared.first?.generation)
-
-        try await adapter.didUpload(
-            savedRecords: replayed.map(\.record),
-            matchingPreparedUploads: replayed
-        )
-        XCTAssertTrue(target.objects(BigSyncRecordSubmission.self).isEmpty)
-        XCTAssertTrue(target.objects(BigSyncPendingMutation.self).isEmpty)
-        let installedBaseline = try XCTUnwrap(
-            target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: recordName)
-        )
-        XCTAssertEqual(installedBaseline.schemaSignature, compiled.signature)
-        let afterAck = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
-        XCTAssertTrue(afterAck.isConsistent, afterAck.issues.joined(separator: ","))
-        XCTAssertEqual(afterAck.unresolvedSubmissionCount, 0)
-
-        // Unrecognized non-legacy submission signatures must still be retired and restaged cleanly.
+        // Unrecognized valid-hex schema-upgrade submission signatures must not fail
+        // consistency audit as corrupt evidence, must preserve submission debt, and
+        // must still be retired and restaged cleanly on upload preparation.
         try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
             let item = try XCTUnwrap(target.object(ofType: HotfixContractSkippedModel.self, forPrimaryKey: "item-1"))
             item.title = "updated"
@@ -1105,9 +1228,142 @@ final class HotfixCollectionSafetyTests: XCTestCase {
             )
             submitted.schemaSignature = String(repeating: "f", count: 64)
         }
+        let upgradeSubmissionInspection = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertTrue(
+            upgradeSubmissionInspection.isConsistent,
+            "Valid-hex superseded schema submission must not report corruption: \(upgradeSubmissionInspection.issues)"
+        )
+        XCTAssertEqual(upgradeSubmissionInspection.unresolvedSubmissionCount, 1)
+
+        // Malformed non-hex submission signatures must still fail consistency inspection.
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let submitted = try XCTUnwrap(
+                target.objects(BigSyncRecordSubmission.self).first(where: { $0.recordName == recordName })
+            )
+            submitted.schemaSignature = "corrupt-non-hex"
+        }
+        let corruptSubmissionInspection = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertFalse(corruptSubmissionInspection.isConsistent)
+        XCTAssertTrue(
+            corruptSubmissionInspection.issues.contains("active-submission-representation-inconsistent:\(recordName)"),
+            "Expected corrupt signature issue, got: \(corruptSubmissionInspection.issues)"
+        )
+        XCTAssertEqual(corruptSubmissionInspection.unresolvedSubmissionCount, 1)
+
+        // Restore valid-hex superseded signature and verify prepareContractUpload retires & restages cleanly.
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let submitted = try XCTUnwrap(
+                target.objects(BigSyncRecordSubmission.self).first(where: { $0.recordName == recordName })
+            )
+            submitted.schemaSignature = String(repeating: "f", count: 64)
+        }
         let restaged = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
         XCTAssertEqual(restaged.count, 1)
         XCTAssertEqual(restaged.first?.requiresAcceptanceCheck, false)
         XCTAssertEqual(restaged.first?.comparisonBase?.schemaSignature, compiled.signature)
+    }
+
+    @BigSyncBackgroundActor
+    func testSupersededHexSignatureSubmissionStillValidatesIdentityAndGeneration() async throws {
+        let nonce = UUID().uuidString
+        var persistence = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        persistence.inMemoryIdentifier = "hotfix-superseded-sub-tracking-" + nonce
+        var targetConfig = Realm.Configuration()
+        targetConfig.inMemoryIdentifier = "hotfix-superseded-sub-target-" + nonce
+        targetConfig.objectTypes = [
+            HotfixContractNoSkipModel.self,
+            BigSyncPendingMutation.self,
+        ] + BigSyncLocalRecordEvidence.objectTypes
+        let assetDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hotfix-superseded-sub-assets-" + nonce)
+        realmFixtureOwner.ownDirectory(assetDirectory)
+        let adapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: persistence,
+            targetRealmConfigurations: [targetConfig],
+            excludedClassNames: [],
+            recordZoneID: CKRecordZone.ID(
+                zoneName: "hotfix-superseded-sub-zone",
+                ownerName: CKCurrentUserDefaultName
+            ),
+            logger: Logger(label: "HotfixSupersededSubmissionTests"),
+            startSetupTask: false,
+            assetDirectoryURL: assetDirectory
+        )
+        realmFixtureOwner.own(adapter)
+        try await adapter.resetSyncCaches()
+        let target = try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first)
+        let context = BigSyncRecordRebaseContext(
+            namespace: "ns-" + nonce,
+            account: "acct-" + nonce,
+            binding: "bind-" + nonce
+        )
+        let recordName = HotfixContractNoSkipModel.className() + ".item-1"
+        let expectedID = BigSyncRecordPayload.identity([context.namespace, recordName])
+        let supersededHexSignature = String(repeating: "f", count: 64)
+
+        // Seed an eligible pending mutation so orphaned-active-submission does not fire.
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            let mutation = BigSyncPendingMutation()
+            mutation.recordName = recordName
+            mutation.entityType = HotfixContractNoSkipModel.className()
+            mutation.objectIdentifier = "item-1"
+            mutation.replicaBindingGenerationIdentifier = context.binding
+            mutation.generation = "gen-1"
+            target.add(mutation, update: .modified)
+
+            let submission = BigSyncRecordSubmission()
+            submission.id = expectedID
+            submission.recordName = recordName
+            submission.namespace = context.namespace
+            submission.generation = ""
+            submission.schemaSignature = supersededHexSignature
+            target.add(submission, update: .modified)
+        }
+
+        // Valid-hex superseded signature with empty generation must fail consistency audit.
+        let emptyGenerationInspection = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertFalse(emptyGenerationInspection.isConsistent)
+        XCTAssertTrue(
+            emptyGenerationInspection.issues.contains("active-submission-representation-inconsistent:\(recordName)"),
+            "Empty generation on superseded-signature submission must fail audit, got: \(emptyGenerationInspection.issues)"
+        )
+
+        // Valid-hex superseded signature with mismatched primary-key id must also fail consistency audit.
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            target.delete(target.objects(BigSyncRecordSubmission.self))
+            let submission = BigSyncRecordSubmission()
+            submission.id = "wrong-submission-id"
+            submission.recordName = recordName
+            submission.namespace = context.namespace
+            submission.generation = "gen-1"
+            submission.schemaSignature = supersededHexSignature
+            target.add(submission, update: .modified)
+        }
+
+        let wrongIDInspection = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertFalse(wrongIDInspection.isConsistent)
+        XCTAssertTrue(
+            wrongIDInspection.issues.contains("active-submission-representation-inconsistent:\(recordName)"),
+            "Mismatched id on superseded-signature submission must fail audit, got: \(wrongIDInspection.issues)"
+        )
+
+        // With matching id, non-empty generation, and valid-hex superseded signature, inspection is clean.
+        try await adapter.writeTargetRealmPreservingEvidenceCache(target) {
+            target.delete(target.objects(BigSyncRecordSubmission.self))
+            let submission = BigSyncRecordSubmission()
+            submission.id = expectedID
+            submission.recordName = recordName
+            submission.namespace = context.namespace
+            submission.generation = "gen-1"
+            submission.schemaSignature = supersededHexSignature
+            target.add(submission, update: .modified)
+        }
+
+        let validSupersededInspection = try adapter.inspectRecordEvidenceCached(in: target, context: context).inspection
+        XCTAssertTrue(
+            validSupersededInspection.isConsistent,
+            "Valid superseded-signature submission should pass consistency audit, got: \(validSupersededInspection.issues)"
+        )
+        XCTAssertEqual(validSupersededInspection.unresolvedSubmissionCount, 1)
     }
 }

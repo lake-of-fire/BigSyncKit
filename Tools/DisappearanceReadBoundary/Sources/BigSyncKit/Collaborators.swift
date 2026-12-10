@@ -5,18 +5,25 @@ import RealmSwift
 @globalActor public actor BigSyncBackgroundActor { public static let shared = BigSyncBackgroundActor() }
 extension Realm {
     @BigSyncBackgroundActor
-    public func asyncWritePreservingOwnership(_ operation: () throws -> Void) async throws {
+    @discardableResult
+    public func asyncWritePreservingOwnership<Result>(_ operation: () throws -> Result) async throws -> Result {
         try Task.checkCancellation()
-        try write { try operation(); try Task.checkCancellation() }
+        var output: Result!
+        try write {
+            output = try operation()
+            try Task.checkCancellation()
+        }
         DisappearanceCallbacks.afterWrite?(self)
+        return output
     }
 }
 struct BigSyncRecordRebaseContext: Sendable, Equatable {
     let namespace: String
+    var account: String { "account-1" }
     var binding: String { "binding-1" }
     func validate(in realm: Realm) throws {
         precondition(realm.isInWriteTransaction)
-        guard let identity = BigSyncMutationTrackingRegistry.currentMutationJournalIdentity(in: realm),
+        guard let identity = try BigSyncMutationTrackingRegistry.currentMutationJournalIdentity(in: realm),
               !identity.installationIdentifier.isEmpty,
               identity.replicaBindingGenerationIdentifier == binding else { throw CancellationError() }
     }
@@ -31,7 +38,7 @@ enum DisappearanceCallbacks {
 }
 enum BigSyncMutationTrackingRegistry {
     struct Identity { let installationIdentifier: String; let replicaBindingGenerationIdentifier: String }
-    static func currentMutationJournalIdentity(in realm: Realm) -> Identity? {
+    static func currentMutationJournalIdentity(in realm: Realm) throws -> Identity? {
         DisappearanceCallbacks.identity?()
         return Identity(installationIdentifier: "installation-1", replicaBindingGenerationIdentifier: "binding-1")
     }
@@ -45,16 +52,21 @@ enum InboundDeletionDisposition: Equatable {
     case preservedNewerLive(generation: String)
 }
 protocol SoftDeletable: AnyObject { var isDeleted: Bool { get set } }
-protocol ChangeMetadataRecordable { func journalCurrentValuePreservingChangeMetadata(at: Date) }
+protocol ChangeMetadataRecordable { func journalCurrentValuePreservingChangeMetadata(at: Date) throws }
 protocol BigSyncInboundSemanticDeletionValidating {
     static func validateInboundSemanticDeletion(_ recordID: CKRecord.ID, existingObject: Object?) throws
 }
 struct BigSyncCompiledRecordContract {
-    enum Deletion { case physical }
+    enum Deletion { case physical, retained }
     struct Declaration { let deletion: Deletion = .physical }
     let signature = "signature-1"
     let declaration = Declaration()
     func acceptsBaselineSignature(_ candidate: String) -> Bool { candidate == signature }
+    static func isValidHexSignature(_ candidate: String) -> Bool {
+        candidate.utf8.count == 64 && candidate.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+        }
+    }
     static func compile(_ object: Object) throws -> Self? { try DisappearanceCallbacks.compile?(); return object is HarnessLegacyNote ? nil : Self() }
 }
 enum BigSyncRecordFingerprint { static func fields(of object: Object) throws -> [String: Data] { [:] } }
@@ -74,9 +86,17 @@ final class BigSyncRecordBaseline: Object {
         r.schemaSignature = schemaSignature; r.revision = revision; r.isComparisonInvalidated = isComparisonInvalidated
         r.fields = fields; r.serverChangeTag = serverChangeTag; r.acceptedSystemFields = acceptedSystemFields; return r
     }
-    static func invalidate(recordName: String, in realm: Realm) {
+    static func invalidate(
+        recordName: String,
+        namespace: String? = nil,
+        schemaSignature: String? = nil,
+        in realm: Realm
+    ) {
         let r = realm.object(ofType: Self.self, forPrimaryKey: recordName) ?? Self()
-        r.recordName = recordName; r.revision = UUID().uuidString; r.isComparisonInvalidated = true
+        r.recordName = recordName
+        if let namespace { r.namespace = namespace }
+        if let schemaSignature { r.schemaSignature = schemaSignature }
+        r.revision = UUID().uuidString; r.isComparisonInvalidated = true
         r.fields = [:]; r.serverChangeTag = nil; r.acceptedSystemFields = nil; realm.add(r)
     }
 }
@@ -126,11 +146,15 @@ final class HarnessNote: Object, SoftDeletable, ChangeMetadataRecordable {
     override func copyRow() -> Object {
         let r = Self(); r.id = id; r.isDeleted = isDeleted; r.account = account; r.text = text; return r
     }
-    func journalCurrentValuePreservingChangeMetadata(at: Date) {
+    func journalCurrentValuePreservingChangeMetadata(at: Date) throws {
         let realm = realm!
         let r = BigSyncPendingMutation(); r.recordName = Self.className() + "." + id
         r.generation = UUID().uuidString; realm.add(r); DisappearanceCallbacks.journal?()
     }
+}
+final class BigSyncInboundSemanticQuarantine: Object {
+    var recordName = ""
+    var semanticScopeIdentifier = ""
 }
 struct ComparisonBase {
     let context: BigSyncRecordRebaseContext
@@ -184,4 +208,31 @@ public final class RealmSwiftAdapter: @unchecked Sendable {
     @BigSyncBackgroundActor func requeueMissingServerRecords(_ ids: [CKRecord.ID], matchingPreparedGenerations: [String: String]) async throws { legacyRequeues.append((ids, matchingPreparedGenerations)) }
     @BigSyncBackgroundActor func didDelete(recordIDs: [CKRecord.ID], matchingGenerations: [String: String]) async throws {}
     @BigSyncBackgroundActor func updateHasChanges(realm: Realm) {}
+    @BigSyncBackgroundActor func invalidateEvidenceInspectionCache(for liveRealm: Realm) {}
+    @BigSyncBackgroundActor func activeInboundSemanticQuarantines(
+        accountScopeIdentifier: String,
+        in realm: Realm
+    ) -> [BigSyncInboundSemanticQuarantine] { [] }
+    @BigSyncBackgroundActor func operationOwnerValidator(
+        allowProviderInitialization: Bool = false
+    ) -> (@BigSyncBackgroundActor @Sendable () throws -> Void) {
+        let generation = cancellationGeneration
+        let provider = realmProvider
+        return {
+            guard !Task.isCancelled, !self.cancelSync, self.cancellationGeneration == generation else {
+                throw CancellationError()
+            }
+            guard self.realmProvider === provider || (allowProviderInitialization && provider == nil) else {
+                throw CancellationError()
+            }
+        }
+    }
+    @BigSyncBackgroundActor
+    @discardableResult
+    func writeTargetRealmPreservingEvidenceCache<Result>(
+        _ targetRealm: Realm,
+        _ operation: () throws -> Result
+    ) async throws -> Result {
+        try await targetRealm.asyncWritePreservingOwnership(operation)
+    }
 }

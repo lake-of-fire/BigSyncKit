@@ -42,8 +42,11 @@ final class BigSyncRecordBaseline: Object {
     static func isEnabled(in realm: Realm) -> Bool { realm.schema.objectSchema.contains { $0.className == className() } }
 }
 final class BigSyncRecordSubmission: Object {
+    var id: String { get { self["id"] as? String ?? "" } set { self["id"] = newValue } }
     var recordName: String { get { self["recordName"] as? String ?? "" } set { self["recordName"] = newValue } }
     var namespace: String { get { self["namespace"] as? String ?? "namespace-1" } set { self["namespace"] = newValue } }
+    var schemaSignature: String { get { self["schemaSignature"] as? String ?? "signature-1" } set { self["schemaSignature"] = newValue } }
+    var generation: String { get { self["generation"] as? String ?? "generation-1" } set { self["generation"] = newValue } }
     var comparisonRevision: String? { get { self["comparisonRevision"] as? String ?? "revision-1" } set { self["comparisonRevision"] = newValue } }
 }
 final class BigSyncRecordConflict: Object {
@@ -70,6 +73,12 @@ final class BigSyncInboundSemanticQuarantine: Object {
 struct BigSyncCompiledRecordContract {
     let signature = "signature-1"
     func acceptsBaselineSignature(_ candidate: String) -> Bool { candidate == signature }
+    static func isValidHexSignature(_ candidate: String) -> Bool {
+        candidate.utf8.count == 64 && candidate.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+        }
+    }
+    static func compile(_ type: Object.Type) throws -> Self? { type is BigSyncRecordContractProviding.Type ? Self() : nil }
     static func compile(_ object: Object) throws -> Self? { object is BigSyncRecordContractProviding ? Self() : nil }
 }
 enum BigSyncRecordFingerprint {
@@ -89,6 +98,7 @@ enum BigSyncRecordFingerprint {
 }
 enum BigSyncRecordLifecycle { static func isPhysicalDeletion(_ object: Object) -> Bool { (object as? SoftDeletable)?.isDeleted == true } }
 enum BigSyncRecordPayload {
+    static func identity(_ parts: [String]) -> String { parts.joined(separator: "|") }
     static func record(from object: Object, recordID: CKRecord.ID) throws -> CKRecord {
         let record = CKRecord(recordType: type(of: object).className(), recordID: recordID)
         record.fields = BigSyncRecordFingerprint.strings(of: object)
@@ -107,6 +117,8 @@ final class RealmProvider {
 }
 public final class RealmSwiftAdapter: @unchecked Sendable {
     var realmProvider: RealmProvider?
+    let evidenceInspectionCache = BigSyncEvidenceInspectionCache()
+    @BigSyncBackgroundActor var targetRealmEvidenceVersionTokens = [ObjectIdentifier: NotificationToken]()
     var modelTypes: [String: Object.Type] = [AuditNote.className(): AuditNote.self, AuditOtherNote.className(): AuditOtherNote.self]
     var excludedClassNames: [String] = []
     var accountScopePropertyByClassName: [String: String] = [:]
