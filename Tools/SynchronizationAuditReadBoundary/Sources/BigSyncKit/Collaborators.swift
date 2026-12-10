@@ -7,7 +7,7 @@ import RealmSwift
 @globalActor public actor BigSyncBackgroundActor { public static let shared = BigSyncBackgroundActor() }
 protocol SoftDeletable { var isDeleted: Bool { get } }
 protocol BigSyncRecordContractProviding {}
-struct BigSyncRecordRebaseContext: Equatable, Sendable {
+struct BigSyncRecordRebaseContext: Equatable, Hashable, Sendable {
     let namespace: String
     let account: String
     let binding: String
@@ -69,6 +69,7 @@ final class BigSyncInboundSemanticQuarantine: Object {
 }
 struct BigSyncCompiledRecordContract {
     let signature = "signature-1"
+    func acceptsBaselineSignature(_ candidate: String) -> Bool { candidate == signature }
     static func compile(_ object: Object) throws -> Self? { object is BigSyncRecordContractProviding ? Self() : nil }
 }
 enum BigSyncRecordFingerprint {
