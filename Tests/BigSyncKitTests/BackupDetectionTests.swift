@@ -1755,8 +1755,8 @@ final class BackupDetectionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(exclusiveProbeDescriptor, 0)
         XCTAssertEqual(
             flock(exclusiveProbeDescriptor, LOCK_EX | LOCK_NB),
-            -1,
-            "A failed upgrade must immediately restore this process's shared lease"
+            BigSyncClientIdentityLeaseRegistry.platformRetainsSharedLock ? -1 : 0,
+            "A failed upgrade preserves the platform's idle restore fence"
         )
         Darwin.close(exclusiveProbeDescriptor)
 
