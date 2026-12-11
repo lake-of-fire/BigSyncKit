@@ -320,6 +320,7 @@ private final class ResponseResultCapture { var calls = 0; var error: Error? }
 final class SyncMutationResponseIdentityTests: XCTestCase {
     @BigSyncBackgroundActor
     private func run(_ route: ResponseRoute, _ alteration: ResponseAlteration, sibling: CKError? = nil,
+                     expectedAccount: String = "identity-account",
                      acknowledgeFailure: Error? = nil, failsAccountAfterResult: Bool = false,
                      conflictRetryAfter: (any Sendable)? = nil,
                      repairUnderlyingError: Error? = nil,
@@ -357,8 +358,8 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
             backupDetectionBaseURL: dir, logger: Logger(label: "ResponseIdentity"))
         sync.accountScopeAuthorityFence.clear() // Controlled fixture starts with validated authority.
         sync.activeRunContext = .init(attemptID: sync.synchronizationAttemptID,
-            runID: sync.synchronizationRunID, accountIdentifier: "identity-account",
-            accountScopeIdentifier: CloudKitSynchronizer.accountScopeIdentifier(for: "identity-account"))
+            runID: sync.synchronizationRunID, accountIdentifier: expectedAccount,
+            accountScopeIdentifier: CloudKitSynchronizer.accountScopeIdentifier(for: expectedAccount))
         let result = ResponseResultCapture()
         if route.deletes {
             try await sync.uploadDeletionsUsingAsyncStore(adapter: adapter, restrictedToEntityType: nil,
@@ -486,6 +487,32 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
         XCTAssertTrue(adapter.imported.isEmpty)
         let count = await transport.mutationCount; XCTAssertEqual(count, 2)
     }
+    @BigSyncBackgroundActor
+    func testAccountChangedBeforeAcceptanceLookupSendsNoRecordIDs() async throws {
+        let (_, transport, _, error) = try await run(.lookup, .none, expectedAccount: "previous-account")
+        XCTAssertTrue(CloudKitRetryConstraints(try XCTUnwrap(error)).containsAccountChange)
+        let lookups = await transport.lookupCount
+        XCTAssertEqual(lookups, 0)
+    }
+
+    @BigSyncBackgroundActor
+    func testConfirmedAccountReplacementRevokesSuccessfulSiblingResults() async throws {
+        let stop = CKError(.notAuthenticated, userInfo: [
+            NSUnderlyingErrorKey: OneOffRecordZoneResetError.cloudKitAccountChanged as NSError
+        ])
+        for route in [ResponseRoute.lookup, .save, .deleteConflict] {
+            let (adapter, _, account, error) = try await run(route, .none, sibling: stop)
+            let constraints = CloudKitRetryConstraints(try XCTUnwrap(error))
+            XCTAssertTrue(constraints.containsAccountChange)
+            XCTAssertTrue(constraints.codes.contains(.notAuthenticated))
+            XCTAssertEqual(adapter.pending, ["target", "success", "other"])
+            XCTAssertTrue(adapter.imported.isEmpty && adapter.rebased.isEmpty)
+            XCTAssertTrue(adapter.uploaded.isEmpty && adapter.deleted.isEmpty)
+            let probes = await account.callsAfterResult
+            XCTAssertEqual(probes, 0)
+        }
+    }
+
     @BigSyncBackgroundActor
     func testMatchingLookupStillConsumesObservationWithoutSendingMutation() async throws {
         let (adapter, transport, _, error) = try await run(.lookup, .none)

@@ -10,6 +10,21 @@ import CloudKit
 import AsyncAlgorithms
 import Combine
 
+/// The final page may echo its request. Returning to an earlier page would
+/// roll the durable cursor back, even if the server declares the feed done.
+private struct ChangeFeedCursorHistory {
+    private var seen = Set<Data>()
+
+    mutating func accepts(_ cursor: Data, after request: Data?, moreComing: Bool) -> Bool {
+        // Empty archives decode to nil. A terminal empty feed may start
+        // there, but a page must never erase an established token.
+        if cursor.isEmpty { return !moreComing && request?.isEmpty != false }
+        if let request { seen.insert(request) }
+        if !moreComing && cursor == request { return true }
+        return seen.insert(cursor).inserted
+    }
+}
+
 fileprivate func isZoneNotFoundOrDeletedError(_ error: Error?) -> Bool {
     guard let error else { return false }
     return cloudKitErrors(in: error).contains {
@@ -1115,6 +1130,17 @@ extension CloudKitSynchronizer {
             return lifecycleFailure(kind)
 
         case .missing:
+            // A constrained miss is not enough evidence to permanently stop
+            // an established zone. Propagate the original error so neither
+            // setup nor bootstrap can interpret it as permission to create.
+            if let operationError {
+                let constraints = CloudKitRetryConstraints(operationError)
+                do { try checkRunContext(context) } catch { return error }
+                guard constraints.isErrorGraphComplete,
+                      !constraints.blocksAccountOperations,
+                      !constraints.blocksImmediateRetry,
+                      !constraints.requestsTokenRecovery else { return operationError }
+            }
             if allowsEncryptedBootstrapAbsence {
                 // After CloudKit has reported the encrypted-key reset, later
                 // zone-scoped calls may surface only ordinary zoneNotFound.
@@ -1377,6 +1403,7 @@ extension CloudKitSynchronizer {
         reportProgress("database-fetch-start")
 
         var pageCursor = serverChangeToken
+        var history = ChangeFeedCursorHistory()
         var changedZoneIDs = Set<CKRecordZone.ID>()
         var deletedZoneIDs = Set<CKRecordZone.ID>()
         var pageDeletions = [CloudKitZoneDeletion]()
@@ -1397,14 +1424,16 @@ extension CloudKitSynchronizer {
                 )
                 let constraints = CloudKitRetryConstraints(error)
                 try checkSynchronizationAttempt(attemptID)
-                if let context = activeRunContext,
-                   let disposition = classification.zoneDispositions[recordZoneID],
-                   !constraints.blocksAccountOperations {
+                if let context = activeRunContext, !constraints.blocksAccountOperations {
                     try checkRunContext(context)
-                    if constraints.isErrorGraphComplete {
+                    let disposition = classification.zoneDispositions[recordZoneID]
+                    // Expiry can trigger durable cursor recovery even when
+                    // CloudKit returned no zone loss. Fence that response too.
+                    if constraints.isErrorGraphComplete,
+                       constraints.requestsTokenRecovery || disposition != nil {
                         try await revalidateRunContext(context, preserving: error)
                     }
-                    if let lifecycleError = applyCloudKitLoss(
+                    if let disposition, let lifecycleError = applyCloudKitLoss(
                         disposition,
                         zoneID: recordZoneID,
                         context: context,
@@ -1418,8 +1447,8 @@ extension CloudKitSynchronizer {
                 throw error
             }
             try await revalidateActiveRunContext(for: attemptID)
-            if page.moreComing,
-               page.cursor.serializedData.isEmpty || page.cursor == pageCursor {
+            guard history.accepts(page.cursor.serializedData, after: pageCursor?.serializedData,
+                                  moreComing: page.moreComing) else {
                 throw CloudKitPaginationError.databaseCursorDidNotAdvance
             }
             changedZoneIDs.formUnion(page.changedZoneIDs)
@@ -1534,6 +1563,7 @@ extension CloudKitSynchronizer {
 
         for (zoneID, adapter) in adapters {
             var pageCursor = activeZoneTokens[zoneID]
+            var history = ChangeFeedCursorHistory()
             var pageIndex = 0
             func validateFetchOwner() throws {
                 try checkSynchronizationAttempt(attemptID)
@@ -1580,20 +1610,19 @@ extension CloudKitSynchronizer {
                         error: error,
                         defaultZoneID: zoneID
                     )
-                    guard let disposition = classification
-                        .zoneDispositions[zoneID] else {
-                        throw error
-                    }
+                    let disposition = classification.zoneDispositions[zoneID]
                     try validateFetchOwner()
                     // Record-level failures from a returned page cannot prove
                     // zone absence. Explicit terminal and encrypted losses
                     // still go through the normal lifecycle handling.
                     let hasRecordFailures = !classification.affectedRecordIDs.isEmpty
-                    if disposition == .missing, hasRecordFailures { throw error }
-                    if constraints.isErrorGraphComplete {
+                    let recordScopedMiss = disposition == .missing && hasRecordFailures
+                    if constraints.isErrorGraphComplete,
+                       constraints.requestsTokenRecovery || (disposition != nil && !recordScopedMiss) {
                         try await revalidateRunContext(context, preserving: error)
                     }
                     try validateFetchOwner()
+                    guard let disposition, !recordScopedMiss else { throw error }
                     if let lifecycleError = applyCloudKitLoss(
                         disposition,
                         zoneID: zoneID,
@@ -1619,8 +1648,8 @@ extension CloudKitSynchronizer {
                 }
                 try await revalidateActiveRunContext(for: attemptID)
                 try validateFetchOwner()
-                if page.moreComing,
-                   page.cursor.serializedData.isEmpty || page.cursor == pageCursor {
+                guard history.accepts(page.cursor.serializedData, after: pageCursor?.serializedData,
+                                      moreComing: page.moreComing) else {
                     throw CloudKitPaginationError.recordZoneCursorDidNotAdvance
                 }
                 try ChangeRequestProcessor.validateInboundPageIdentities(

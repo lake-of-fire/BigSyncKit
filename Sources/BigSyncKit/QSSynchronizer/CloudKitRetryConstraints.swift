@@ -286,7 +286,10 @@ private func inspectCloudKitErrors(
         let info = item.error.userInfo
         if let cloudError = item.error as? CKError {
             errors.append(cloudError)
-            if cloudError.code == .partialFailure {
+            if cloudError.code == .partialFailure || info[CKPartialErrorsByItemIDKey] != nil {
+                // A leaf carrying item failures is malformed. Retain known
+                // stops and deadlines, but never infer permission to repair.
+                if cloudError.code != .partialFailure { isComplete = false }
                 let partial = cloudKitPartialErrors(in: info)
                 isComplete = isComplete && partial.isComplete
                 for child in partial.entries {

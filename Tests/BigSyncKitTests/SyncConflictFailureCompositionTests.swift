@@ -153,6 +153,10 @@ final class SyncConflictFailureCompositionTests: XCTestCase {
         ]
         for payload in payloads {
             let hidden = [CKPartialErrorsByItemIDKey: payload]
+            XCTAssertFalse(CloudKitRetryConstraints(
+                CKError(.serverRecordChanged, userInfo: hidden)).isErrorGraphComplete)
+            XCTAssertFalse(CloudKitRetryConstraints(
+                CKError(.unknownItem, userInfo: hidden)).isErrorGraphComplete)
             XCTAssertFalse(BigSyncCloudKitRetryPolicy.allowsImmediateRecordConflictRetry(
                 CKError(.serverRecordChanged, userInfo: hidden)))
             XCTAssertFalse(BigSyncCloudKitRetryPolicy.allowsMissingRecordAsAbsence(
@@ -160,6 +164,23 @@ final class SyncConflictFailureCompositionTests: XCTestCase {
             XCTAssertFalse(CloudKitRetryConstraints(
                 CKError(.limitExceeded, userInfo: hidden)).containsOnlySizeLimitFailures)
         }
+    }
+
+    func testMalformedLeafRetainsAccountStopAndDeadlineWithoutGrantingZoneRecovery() {
+        let zone = CKRecordZone.ID(zoneName: "unexpected-item-errors")
+        let error = CKError(.zoneNotFound, userInfo: [
+            CKPartialErrorsByItemIDKey: [
+                "stop": CKError(.notAuthenticated),
+                "delay": CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 97]),
+            ],
+        ])
+        let constraints = CloudKitRetryConstraints(error)
+        XCTAssertTrue(constraints.blocksAccountOperations)
+        XCTAssertEqual(constraints.serverMinimum, 97)
+        XCTAssertFalse(constraints.isErrorGraphComplete)
+        let loss = CloudKitLossClassifier.classify(error: error, defaultZoneID: zone)
+        XCTAssertFalse(loss.isErrorGraphComplete)
+        XCTAssertNil(loss.zoneDispositions[zone])
     }
 
     func testPublicConflictRetryPolicyAdmitsOnlyUnconstrainedConflictTrees() {

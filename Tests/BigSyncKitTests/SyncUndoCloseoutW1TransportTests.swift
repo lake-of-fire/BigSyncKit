@@ -253,6 +253,43 @@ extension SyncUndoCloseoutW1Tests {
     }
 
     @BigSyncBackgroundActor
+    func testLookupHitAlongsideFreshEditDrainsBothWithoutAlternatingLookups() async throws {
+        let (adapter, realm, first, original) = try await acceptedNote()
+        let secondID = UUID()
+        let second = CKRecord(recordType: original.recordType, recordID: .init(
+            recordName: original.recordType + "." + secondID.uuidString, zoneID: adapter.recordZoneID))
+        for key in original.allKeys() { second[key] = original[key] }
+        let other = try tagged(second, "accepted-B")
+        _ = try await deliver([other], to: adapter)
+        let fresh = try XCTUnwrap(realm.object(ofType: W1ContractNote.self, forPrimaryKey: secondID))
+        let transport = W1ScriptedTransport()
+        _ = try await transport.modifyRecords(saving: [original, other], deleting: [],
+            savePolicy: .ifServerRecordUnchanged, atomically: false)
+
+        // Interrupt preparation before the first save, then edit a sibling
+        // that already exists remotely. Both server values are still old.
+        _ = try await edit(first, text: "interrupted", time: 30, realm: realm, adapter: adapter)
+        let staged = try await adapter.preparedRecordsToUpload(limit: 50, restrictedToEntityType: nil)
+        XCTAssertEqual(staged.map { $0.record.recordID }, [original.recordID])
+        _ = try await edit(fresh, text: "fresh", time: 40, realm: realm, adapter: adapter)
+        let sync = synchronizer(adapter, transport: transport)
+        let wakeups = W1ExplicitWakeups()
+        adapter.modelAdapterDelegate = wakeups
+        try await sync.synchronizeAdapter(adapter)
+
+        let lookups = await transport.lookups()
+        let saves = await transport.history()
+        XCTAssertEqual(lookups, 1)
+        XCTAssertEqual(saves.count, 2, "One seed call and one upload")
+        XCTAssertEqual(saves.last?.texts.sorted(), ["fresh", "interrupted"])
+        let inventory = try await transport.inventory()
+        XCTAssertEqual(inventory.first { $0.recordID == original.recordID }?["text"] as? String, "interrupted")
+        XCTAssertEqual(inventory.first { $0.recordID == other.recordID }?["text"] as? String, "fresh")
+        try await quiet(adapter, realm: realm)
+        _ = wakeups
+    }
+
+    @BigSyncBackgroundActor
     func testActualAcceptanceLookupUnknownItemRetriesUncertainFirstCandidateWithoutDiscardingIt() async throws {
         let (original, realm) = try await fixture()
         let object = W1ContractNote()

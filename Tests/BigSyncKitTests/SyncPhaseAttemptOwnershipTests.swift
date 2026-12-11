@@ -1929,8 +1929,120 @@ extension SyncPhaseAttemptOwnershipTests {
     }
 
     @BigSyncBackgroundActor
+    func testConstrainedRecordMissCannotPermanentlyDisableEstablishedZone() async throws {
+        try await withFixture { sync, adapter, _, _ in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let zone = adapter.recordZoneID
+            try sync.markConfiguredZoneEstablished(zone, accountScopeIdentifier: context.accountScopeIdentifier)
+            let error = CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: [
+                CKRecord.ID(recordName: "miss", zoneID: zone): CKError(.zoneNotFound),
+                CKRecord.ID(recordName: "retry", zoneID: zone): CKError(.networkFailure),
+            ]])
+            let failure = try XCTUnwrap(sync.applyCloudKitLoss(error: error, defaultZoneID: zone, context: context))
+            XCTAssertTrue(CloudKitRetryConstraints(failure).requiresDeferredRetry)
+            XCTAssertNil(try sync.configuredZoneTerminalState(zone))
+            XCTAssertTrue(try sync.configuredZoneIsEstablished(zone))
+
+            // A subsequent authoritative miss must still prevent recreation.
+            XCTAssertNotNil(sync.applyCloudKitLoss(error: CKError(.zoneNotFound), defaultZoneID: zone, context: context))
+            XCTAssertEqual(try sync.configuredZoneTerminalState(zone)?.deletionKind, .unknown)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testExpiredHistoryResponseFromReplacedAccountCannotResetCursors() async throws {
+        for database in [true, false] {
+            try await withFixture { sync, adapter, probe, transport in
+                let original = DatabaseChangeCursor(serializedData: Data("before-switch".utf8))
+                sync.serverChangeToken = original
+                try sync.persistDatabaseToken(original)
+                await transport.observeFailures { @BigSyncBackgroundActor in
+                    probe.currentAccount = "replacement-account"
+                }
+                let expired = CKError(.changeTokenExpired) as NSError
+                do {
+                    if database {
+                        await transport.failDatabase(expired)
+                        _ = try await sync.fetchDatabaseChanges()
+                    } else {
+                        await transport.failZonePage(expired)
+                        try await sync.fetchZoneChanges([adapter.recordZoneID])
+                    }
+                    XCTFail("Expired response must fail")
+                } catch {
+                    let constraints = CloudKitRetryConstraints(error)
+                    XCTAssertTrue(constraints.containsAccountChange)
+                    XCTAssertTrue(constraints.requestsTokenRecovery)
+                    await sync.failSynchronization(error: error, for: sync.synchronizationAttemptID)
+                }
+                XCTAssertEqual(try sync.readStoredDatabaseTokenDurably(), original)
+                XCTAssertTrue(probe.savedTokens.isEmpty)
+            }
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testDatabaseContinuationCycleCannotApplyDeletion() async throws {
+        try await checkDatabaseCycle(moreComing: true)
+        try await checkDatabaseCycle(moreComing: false)
+    }
+
+    @BigSyncBackgroundActor
+    private func checkDatabaseCycle(moreComing: Bool) async throws {
+        try await withFixture { sync, adapter, _, transport in
+            let zone = adapter.recordZoneID
+            let first = DatabaseChangeCursor(serializedData: Data("first".utf8))
+            let next = DatabaseChangeCursor(serializedData: Data("next".utf8))
+            sync.serverChangeToken = first
+            await transport.returnDatabasePages([
+                .init(cursor: next, changedZoneIDs: [], deletions: [], moreComing: true),
+                .init(cursor: first, changedZoneIDs: [], deletions: [.init(zoneID: zone, kind: .deleted)], moreComing: moreComing),
+            ])
+            do {
+                _ = try await sync.fetchDatabaseChanges()
+                XCTFail("Database continuation returned to its starting point")
+            } catch let error as CloudKitPaginationError {
+                XCTAssertEqual(error, .databaseCursorDidNotAdvance)
+            }
+            let requests = await transport.databaseFetchCount
+            XCTAssertEqual(requests, 2)
+            XCTAssertNil(try sync.configuredZoneTerminalState(zone))
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testZoneContinuationCycleStopsBeforeReimportingAPage() async throws {
+        try await checkZoneCycle(moreComing: true)
+        try await checkZoneCycle(moreComing: false)
+    }
+
+    @BigSyncBackgroundActor
+    private func checkZoneCycle(moreComing: Bool) async throws {
+        try await withFixture { sync, adapter, probe, transport in
+            let zone = adapter.recordZoneID
+            let first = try XCTUnwrap(sync.activeZoneTokens[zone])
+            let next = RecordZoneChangeCursor(serializedData: Data("next".utf8))
+            let record = CKRecord(recordType: "SyncPhaseFixture", recordID: .init(recordName: "cycle", zoneID: zone))
+            await transport.returnZonePages([
+                .init(cursor: next, records: [record], deletedRecordIDs: [], moreComing: true),
+                .init(cursor: first, records: [record], deletedRecordIDs: [], moreComing: moreComing),
+                .init(cursor: next, records: [], deletedRecordIDs: [], moreComing: false),
+            ])
+            do {
+                try await sync.fetchZoneChanges([zone])
+                XCTFail("Zone continuation returned to its starting point")
+            } catch let error as CloudKitPaginationError {
+                XCTAssertEqual(error, .recordZoneCursorDidNotAdvance)
+            }
+            XCTAssertEqual(probe.liveImportCount, 1)
+            XCTAssertEqual(probe.savedTokens, [next])
+            XCTAssertEqual(sync.activeZoneTokens[zone], next)
+        }
+    }
+
+    @BigSyncBackgroundActor
     func testDatabasePageWithUnusableContinuationCannotApplyZoneDeletion() async throws {
-        for returnedCursorIsEmpty in [false, true] {
+        for (returnedCursorIsEmpty, moreComing) in [(false, true), (true, true), (true, false)] {
             try await withFixture { sync, adapter, _, transport in
                 let original = DatabaseChangeCursor(serializedData: Data("committed-db".utf8))
                 let returned = returnedCursorIsEmpty
@@ -1941,7 +2053,7 @@ extension SyncPhaseAttemptOwnershipTests {
                 try sync.persistDatabaseToken(original)
                 await transport.returnDatabasePages([
                     .init(cursor: returned, changedZoneIDs: [],
-                          deletions: [.init(zoneID: zone, kind: .deleted)], moreComing: true),
+                          deletions: [.init(zoneID: zone, kind: .deleted)], moreComing: moreComing),
                 ])
 
                 do {
@@ -1960,7 +2072,7 @@ extension SyncPhaseAttemptOwnershipTests {
 
     @BigSyncBackgroundActor
     func testRecordZoneContinuationKeepsOnlyThePriorCommittedPage() async throws {
-        for returnedCursorIsEmpty in [false, true] {
+        for (returnedCursorIsEmpty, moreComing) in [(false, true), (true, true), (true, false)] {
             try await withFixture { sync, adapter, probe, transport in
                 let zone = adapter.recordZoneID
                 let committed = RecordZoneChangeCursor(serializedData: Data("first-page".utf8))
@@ -1972,7 +2084,7 @@ extension SyncPhaseAttemptOwnershipTests {
                 }
                 await transport.returnZonePages([
                     .init(cursor: committed, records: [record("first")], deletedRecordIDs: [], moreComing: true),
-                    .init(cursor: invalid, records: [record("stalled")], deletedRecordIDs: [], moreComing: true),
+                    .init(cursor: invalid, records: [record("stalled")], deletedRecordIDs: [], moreComing: moreComing),
                     .init(cursor: committed, records: [], deletedRecordIDs: [], moreComing: false),
                 ])
 

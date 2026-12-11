@@ -88,6 +88,7 @@ private func validatedMutationResults<Value>(
 private func mutationFailureAllowsImmediateRepair(_ error: Error) -> Bool {
     let constraints = CloudKitRetryConstraints(error)
     return constraints.isErrorGraphComplete
+        && !constraints.blocksAccountOperations
         && !constraints.blocksImmediateRetry
         && constraints.codes.isSubset(of: [.unknownItem, .serverRecordChanged])
 }
@@ -303,6 +304,11 @@ extension CloudKitSynchronizer {
                 // NSError metadata is a synchronous callout. Do not use its
                 // answer after it revoked the original task or account owner.
                 try checkSynchronizationAttempt(attemptID)
+                // A confirmed replacement revokes the entire response,
+                // including siblings that succeeded under the old account.
+                if constraints.containsAccountChange {
+                    throw OneOffRecordZoneResetError.cloudKitAccountChanged
+                }
                 if constraints.blocksAccountOperations || !constraints.isErrorGraphComplete {
                     return
                 }
@@ -373,6 +379,11 @@ extension CloudKitSynchronizer {
     ) async throws {
         var retryBudget = HandledMutationRetryBudget()
         var sizeLimitCeiling: Int?
+        // Preparation stages the entire batch before we look up any older
+        // submissions. A lookup hit forces re-preparation, but its fresh
+        // siblings have never reached modifyRecords. Keep that fact only for
+        // the exact archived candidates in this drain, never by record ID.
+        var unsentSubmissions = Set<String>()
         while true {
             try checkSynchronizationAttempt(attemptID)
             let requestedBatchSize = min(batchSize, sizeLimitCeiling ?? batchSize)
@@ -388,8 +399,13 @@ extension CloudKitSynchronizer {
             )
             try checkSynchronizationAttempt(attemptID)
 
-            let uncertain = prepared.filter(\.requiresAcceptanceCheck)
+            let uncertain = prepared.filter { item in
+                guard item.requiresAcceptanceCheck else { return false }
+                guard let identity = item.comparisonBase?.submissionIdentity else { return true }
+                return !unsentSubmissions.contains(identity)
+            }
             if !uncertain.isEmpty, let lookup = recordStore as? any CloudKitRecordFetching {
+                try await revalidateActiveRunContext(for: attemptID)
                 let fetched: [CKRecord.ID: Result<CKRecord, Error>]
                 do {
                     fetched = try await lookup.fetchRecords(with: uncertain.map { $0.record.recordID })
@@ -487,13 +503,21 @@ extension CloudKitSynchronizer {
                     }
                     try requireResolvedUploadConflictOutcomes(outcomes, preservingFailures: lookupFailures)
                     guard lookupFailures.isEmpty else { throw partialMutationError(lookupFailures) }
-                    // The observed accepted base retires/supersedes the old
-                    // candidate. Reprepare rather than send a stale batch.
+                    // Without this distinction two existing records can
+                    // alternate lookups until the retry budget is exhausted.
+                    // Carry no CKRecords or temporary asset URLs across import.
+                    let checkedIDs = Set(uncertain.map { $0.record.recordID })
+                    unsentSubmissions = Set(prepared.compactMap { item in
+                        checkedIDs.contains(item.record.recordID) ? nil : item.comparisonBase?.submissionIdentity
+                    })
                     continue
                 }
                 guard lookupFailures.isEmpty else { throw partialMutationError(lookupFailures) }
             }
 
+            // A thrown request can have taken effect, including on a split
+            // retry. Every subsequent submission must be checked again.
+            unsentSubmissions.removeAll()
             let records = prepared.map(\.record)
             let generations = prepared.reduce(into: [String: String]()) {
                 guard let generation = $1.generation else { return }
