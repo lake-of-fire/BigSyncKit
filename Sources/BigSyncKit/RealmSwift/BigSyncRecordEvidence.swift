@@ -663,7 +663,7 @@ struct BigSyncRecordEvidenceStore {
             }
             return false
         }
-        Self.makeRoomForResolvedReceipt(reason: reason, in: realm)
+        makeRoomForResolvedReceipt(reason: reason)
         let receipt = BigSyncRecordConflict()
         receipt.id = receiptID
         receipt.namespace = context.namespace
@@ -676,11 +676,15 @@ struct BigSyncRecordEvidenceStore {
         return true
     }
 
-    private static func makeRoomForResolvedReceipt(reason: String, in realm: Realm) {
+    private func makeRoomForResolvedReceipt(reason: String) {
         // Separate caps keep bulk note deletion from evicting the receipts
         // which prevent already deleted recovery copies from reappearing.
+        // Receipt identity spans binding rotations for one account and zone.
+        // Other accounts and zones cannot evict this owner's replay protection.
+        let owner = context.preservationNamespace
         let existingReceipts = realm.objects(BigSyncRecordConflict.self).where {
             $0.isPreservationReceipt && $0.isResolved && $0.reason == reason
+                && $0.namespace.starts(with: owner)
         }
         if existingReceipts.count >= BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount {
             let overflow = existingReceipts.count - BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount + 1

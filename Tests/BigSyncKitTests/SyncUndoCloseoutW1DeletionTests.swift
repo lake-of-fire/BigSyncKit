@@ -123,10 +123,29 @@ extension SyncUndoCloseoutW1Tests {
         let limit = BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount
         let context = try XCTUnwrap(adapter.recordRebaseContext)
         let name = original.recordID.recordName
+        let otherZone = BigSyncRecordTransport(containerIdentifier: "iCloud.test.w1-closeout",
+            databaseScopeRawValue: CKDatabase.Scope.private.rawValue, zoneID: .init(zoneName: "another-zone"))
+        let transport = BigSyncRecordTransport(containerIdentifier: "iCloud.test.w1-closeout",
+            databaseScopeRawValue: CKDatabase.Scope.private.rawValue, zoneID: original.recordID.zoneID)
+        let foreign = [
+            otherZone.context(account: context.account, binding: context.binding),
+            transport.context(account: "other-account", binding: context.binding),
+        ]
+        let previousBinding = transport.context(account: context.account, binding: "previous-binding")
         try realm.write {
             try note.deleteVersionedNote()
             let oldest = try XCTUnwrap(realm.objects(BigSyncRecordConflict.self).first)
             oldest.createdAt = .distantPast
+            for owner in foreign {
+                let receipt = BigSyncRecordConflict()
+                receipt.id = owner.namespace
+                receipt.namespace = owner.namespace
+                receipt.reason = "note-text-deleted"
+                receipt.isResolved = true
+                receipt.isPreservationReceipt = true
+                receipt.createdAt = .distantPast
+                realm.add(receipt)
+            }
             for index in 0..<limit {
                 let id = UUID().uuidString
                 let mutation = BigSyncPendingMutation(recordName: original.recordType + "." + id,
@@ -137,7 +156,8 @@ extension SyncUndoCloseoutW1Tests {
                     mutation: mutation, in: realm)
                 let resolved = BigSyncRecordConflict()
                 resolved.id = "historical-\(index)"
-                resolved.namespace = context.namespace
+                resolved.namespace = index == 0 ? previousBinding.namespace : context.namespace
+                if index == 0 { resolved.createdAt = Date(timeIntervalSince1970: 1) }
                 resolved.reason = "note-text-deleted"
                 resolved.isResolved = true
                 resolved.isPreservationReceipt = true
@@ -154,7 +174,11 @@ extension SyncUndoCloseoutW1Tests {
                 revision: realm.objects(BigSyncRecordBaseline.self).first?.revision)
         }
         XCTAssertEqual(receipts.where { $0.reason == "note-pending-deletion" }.count, limit)
-        XCTAssertEqual(receipts.where { $0.reason == "note-text-deleted" }.count, limit)
+        XCTAssertEqual(receipts.where { $0.reason == "note-text-deleted" }.count, limit + foreign.count)
+        XCTAssertNil(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: "historical-0"))
+        for owner in foreign {
+            XCTAssertNotNil(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: owner.namespace))
+        }
         XCTAssertEqual(receipts.where { $0.recordName == name }.first?.reason, "note-text-deleted")
 
         try realm.write {
@@ -170,11 +194,16 @@ extension SyncUndoCloseoutW1Tests {
 
     @BigSyncBackgroundActor
     func testOfflineDeleteRollsBackWhenEvidenceTablesAreMissing() async throws {
-        for missing in [BigSyncRecordSubmission.className(), BigSyncRecordConflict.className()] {
+        let required = BigSyncLocalRecordEvidence.objectTypes + [BigSyncPendingMutation.self]
+        for missing in required {
             var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
-            configuration.objectTypes = [W1VersionedNote.self, BigSyncPendingMutation.self]
-                + BigSyncLocalRecordEvidence.objectTypes.filter { $0.className() != missing }
-            BigSyncMutationPolicy(excludedClassNames: []).install(configurations: [configuration])
+            configuration.objectTypes = [W1VersionedNote.self]
+                + required.filter { $0.className() != missing.className() }
+            // The canonical policy requires the journal during installation.
+            // Exercise deletion's own preflight even for an incomplete schema.
+            if missing.className() != BigSyncPendingMutation.className() {
+                BigSyncMutationPolicy(excludedClassNames: []).install(configurations: [configuration])
+            }
             let realm = try await Realm.open(configuration: configuration)
             let note = W1VersionedNote()
             note.text = "still live"
@@ -184,7 +213,9 @@ extension SyncUndoCloseoutW1Tests {
             }
             XCTAssertFalse(note.isDeleted)
             XCTAssertEqual(note.text, "still live")
-            XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+            if missing.className() != BigSyncPendingMutation.className() {
+                XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+            }
         }
     }
 
@@ -212,7 +243,15 @@ extension SyncUndoCloseoutW1Tests {
             }
             XCTAssertThrowsError(try adapter.validateCurrentUploadTargets(live))
             let generation = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first?.generation)
-            // No import, preparation or network work between authoring and restart.
+            // Before restart the receipt still has the correct issuer. The
+            // revoked candidate itself must fence the late acknowledgement.
+            if !stageFirst {
+                try await adapter.didUpload(savedRecords: [lostReply], matchingPreparedUploads: live)
+                XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, generation)
+                XCTAssertEqual(realm.objects(BigSyncRecordBaseline.self).first?.revision, proof.revision)
+                XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+            }
+            // The other path restarts immediately after authoring.
             let (reopened, target) = try await restart(adapter)
             XCTAssertTrue(target.objects(BigSyncRecordSubmission.self).isEmpty)
             let marker = try XCTUnwrap(target.object(ofType: W1VersionedNote.self, forPrimaryKey: noteID))

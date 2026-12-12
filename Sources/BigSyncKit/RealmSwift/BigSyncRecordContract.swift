@@ -63,6 +63,14 @@ public extension ChangeMetadataRecordable where Self: Object {
             throw BigSyncRecordContractError.invalidDeclaration(objectSchema.className)
         }
         guard !isDeleted else { return }
+        // An explicit partial schema must not turn an offline deletion into
+        // an unjournaled write or strand a staged live payload. A journal-only
+        // Realm still has no comparison evidence to manage.
+        if realm.configuration.objectTypes != nil,
+           BigSyncLocalRecordEvidence.objectTypes.contains(where: { realm.schema[$0.className()] != nil }),
+           !BigSyncLocalRecordEvidence.classNames.allSatisfy({ realm.schema[$0] != nil }) {
+            throw BigSyncRecordContractError.missingEvidenceSchema(objectSchema.className)
+        }
         let digest = (self["text"] as? String)?.isEmpty == false
             ? try BigSyncRecordFingerprint.fields(of: self)["text"] : nil
         isDeleted = true
