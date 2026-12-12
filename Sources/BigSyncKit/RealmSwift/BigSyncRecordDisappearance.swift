@@ -156,6 +156,31 @@ extension RealmSwiftAdapter {
                     throw BigSyncRecordRebaseError.inconsistentReceipt(name)
                 }
             }
+            // A pending note deletion covers its accepted live ancestor even
+            // if a legacy client removes the record before marker preparation.
+            // Preserve only the text hash before clearing the comparison base.
+            if contract.declaration.deletion == .versionedNote,
+               let mutation = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
+               mutation.entityType == type.className(), pendingMutationIsEligibleForActiveTransport(mutation),
+               let id = getObjectIdentifier(recordName: name, entityType: type.className()),
+               let note = realm.object(ofType: type, forPrimaryKey: id),
+               (note as? SoftDeletable)?.isDeleted == true,
+               objectIsEligibleForActiveAccount(note, entityType: type.className()) {
+                let evidence = BigSyncRecordEvidenceStore(context: cut.context, realm: realm)
+                let record = CKRecord(recordType: type.className(), recordID: recordID)
+                let deleted = try BigSyncRecordFingerprint.fields(of: note)["isDeleted"]
+                if let base, !base.isComparisonInvalidated, contract.acceptsBaselineSignature(base.schemaSignature),
+                   let state = base.fields["isDeleted"], state != deleted, let text = base.fields["text"] {
+                    try evidence.rememberDeletedNoteText(text, record: record)
+                }
+                // Providers without offline record authority can still have a
+                // live submission here. Its archive was validated above.
+                if let submitted, submitted.comparisonRevision == expectedRevision,
+                   contract.acceptsBaselineSignature(submitted.schemaSignature),
+                   let state = submitted.fields["isDeleted"], state != deleted, let text = submitted.fields["text"] {
+                    try evidence.rememberDeletedNoteText(text, record: record)
+                }
+            }
             let isPriorNamespace = rawBase.map {
                 !$0.namespace.isEmpty && $0.namespace != cut.context.namespace
             } == true

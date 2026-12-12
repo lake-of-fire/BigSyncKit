@@ -565,17 +565,28 @@ struct BigSyncRecordEvidenceStore {
             let entry = try PropertyListDecoder().decode(SupersededNote.self, from: receipt.incomingPayload)
             if entry.namespace.utf8.elementsEqual(context.namespace.utf8),
                contract?.acceptsBaselineSignature(entry.schemaSignature) == true,
-               entry.comparisonRevision == revision {
+               entry.comparisonRevision == revision || hasDisappearanceFence(name: name, revision: revision) {
                 guard entry.textDigest.count == 32,
                       BigSyncCompiledRecordContract.isValidHexSignature(entry.recordDigest) else {
                     throw BigSyncRecordRebaseError.inconsistentReceipt(name)
                 }
+                // The local deletion still covers this text after physical disappearance.
+                // Treat the full prior payload as a comparison ancestor only at its original revision.
                 try rememberDeletedNoteText(entry.textDigest, record: record)
-                supersededNoteDigest = entry.recordDigest
+                if entry.comparisonRevision == revision {
+                    supersededNoteDigest = entry.recordDigest
+                }
             }
         }
         realm.delete(receipt)
         return supersededNoteDigest
+    }
+
+    private func hasDisappearanceFence(name: String, revision: String?) -> Bool {
+        guard let revision, !revision.isEmpty,
+              let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name) else { return false }
+        return base.isComparisonInvalidated && base.revision == revision
+            && base.namespace.utf8.elementsEqual(context.namespace.utf8)
     }
 
     /// Claim the recovery identity for known deleted text. A stale device
