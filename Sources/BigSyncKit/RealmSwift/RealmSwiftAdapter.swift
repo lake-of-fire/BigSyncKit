@@ -4293,7 +4293,8 @@ public final class RealmSwiftAdapter:
             //#if DEBUG
             //            logger.info("QSCloudKitSynchronizer >> Applying changes (no conflict), local object: \(object.debugDescription) – remote object: \(record.debugDescription)")
             //#endif
-            try applyTransportedFields(
+            try Self.applyTransportedFields(
+                adapter: self,
                 in: record,
                 to: object,
                 traversal: .incoming(skippedKeys: skippedKeys),
@@ -4465,7 +4466,8 @@ public final class RealmSwiftAdapter:
     /// Shares transport exclusions and released omission rules only. Conflict
     /// admission, capability checks and accepted-baseline transactions remain
     /// with the callers; every present/nil-or-empty field uses the same codec.
-    private func applyTransportedFields(
+    private static func applyTransportedFields(
+        adapter: RealmSwiftAdapter?,
         in record: CKRecord,
         to object: Object,
         traversal: TransportedFieldTraversal,
@@ -4486,7 +4488,7 @@ public final class RealmSwiftAdapter:
                 guard !skippedKeys.contains(property.name) else { continue }
                 try Task.checkCancellation()
             }
-            if shouldIgnore(key: property.name) {
+            if cloudKitSynchronizerMetadataKeys.contains(property.name) {
                 continue
             }
             if property.name == object.objectSchema.primaryKeyProperty?.name
@@ -4514,6 +4516,7 @@ public final class RealmSwiftAdapter:
                 }
             }
             try applyChange(
+                adapter: adapter,
                 property: property,
                 record: record,
                 object: object,
@@ -4546,12 +4549,23 @@ public final class RealmSwiftAdapter:
         syncedEntityIdentifier: String,
         pendingRelationships: inout [PendingRelationshipRequest]
     ) throws {
+        try Self.applyChange(adapter: self, property: property, record: record, object: object,
+            syncedEntityIdentifier: syncedEntityIdentifier, pendingRelationships: &pendingRelationships)
+    }
+
+    private static func applyChange(
+        adapter: RealmSwiftAdapter?,
+        property: Property, record: CKRecord, object: Object,
+        syncedEntityIdentifier: String,
+        pendingRelationships: inout [PendingRelationshipRequest]
+    ) throws {
+        let zoneID = adapter?.zoneID ?? record.recordID.zoneID
         let key = property.name
         if key == object.objectSchema.primaryKeyProperty!.name {
             return
         }
 
-        if let recordProcessingDelegate = recordProcessingDelegate,
+        if let recordProcessingDelegate = adapter?.recordProcessingDelegate,
            !recordProcessingDelegate.shouldProcessPropertyInDownload(propertyName: key, object: object, record: record) {
             return
         }
@@ -5020,7 +5034,7 @@ public final class RealmSwiftAdapter:
         }
     }
 
-    private func clearCollection(property: Property, on object: Object) {
+    private static func clearCollection(property: Property, on object: Object) {
         let key = property.name
         if property.isSet {
             switch property.type {
@@ -5073,7 +5087,7 @@ public final class RealmSwiftAdapter:
         }
     }
 
-    private func appendPendingRelationship(
+    private static func appendPendingRelationship(
         name: String,
         syncedEntityID: String,
         targetIdentifiers: [String],
@@ -11607,9 +11621,18 @@ extension RealmSwiftAdapter {
     /// Decode using the normal transport decoder into an unmanaged receiver.
     /// Object relationships are excluded by capability admission above.
     func decodedComparisonObject(_ record: CKRecord, type: Object.Type) throws -> Object {
+        try Self.decodeComparisonRecord(record, type: type, adapter: self)
+    }
+
+    /// Offline note deletion has the authored Realm and a staged archive,
+    /// but no running adapter. Use the same comparison codec in both paths.
+    static func decodeComparisonRecord(
+        _ record: CKRecord, type: Object.Type, adapter: RealmSwiftAdapter? = nil
+    ) throws -> Object {
         let object = type.init()
         var pendingRelationships = [PendingRelationshipRequest]()
         try applyTransportedFields(
+            adapter: adapter,
             in: record,
             to: object,
             traversal: .comparison,
@@ -11786,7 +11809,11 @@ extension RealmSwiftAdapter {
                 // superseded local save, even when the first server delivery
                 // changes only its attachment fields or precedes staging.
                 if localDeleted, let pending {
-                    try evidence.admitPendingDeletion(record: record, generation: pending.generation)
+                    if let superseded = try evidence.admitPendingDeletion(record: record,
+                        generation: pending.generation, contract: contract, revision: currentNamespaceBase?.revision),
+                       !remoteDeleted, superseded == BigSyncRecordPayload.noteDigest(remote) {
+                        base = remote
+                    }
                     if (object["text"] as? String)?.isEmpty == false, let text = local["text"] {
                         try evidence.rememberDeletedNoteText(text, record: record)
                     }
@@ -12136,6 +12163,14 @@ extension RealmSwiftAdapter {
                               !BigSyncRecordLifecycle.isPhysicalDeletion(object) else { continue }
                         let pending = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)
                         guard let pending, pendingMutationIsEligibleForActiveTransport(pending) else { continue }
+                        // An authored note deletion revoked this live candidate.
+                        // A late reply cannot invalidate a replacement marker
+                        // or re-establish a receipt for the retired submission.
+                        if BigSyncRecordLifecycle.usesVersionedNoteDeletion(item.type),
+                           (object as? SoftDeletable)?.isDeleted == true,
+                           saved["isDeleted"] as? Bool == false,
+                           matchingSubmission(recordName: name, context: proof.context, in: realm)?.candidateIdentity
+                                != proof.submissionIdentity { continue }
                         BigSyncRecordBaseline.install(recordName: name, namespace: proof.context.namespace,
                             fields: proof.fields, serverChangeTag: saved.recordChangeTag,
                             schemaSignature: item.installedSignature,
@@ -12848,8 +12883,10 @@ extension RealmSwiftAdapter {
             }
             let compiledContract = try BigSyncCompiledRecordContract.compile(object)
             let store = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
+            var supersededNoteDigest: String?
             if deletingNote {
-                try store.admitPendingDeletion(record: record, generation: generation)
+                supersededNoteDigest = try store.admitPendingDeletion(record: record, generation: generation,
+                    contract: compiledContract, revision: base?.revision)
             }
             if deletingNote, let base, !base.isComparisonInvalidated,
                compiledContract?.acceptsBaselineSignature(base.schemaSignature) == true,
@@ -12859,7 +12896,6 @@ extension RealmSwiftAdapter {
             if let deletedText {
                 try store.rememberDeletedNoteText(deletedText, record: record)
             }
-            var supersededNoteDigest: String?
             if let submitted = store.submission(recordName: name) {
                 let signatureMatches = compiledContract?.acceptsBaselineSignature(submitted.schemaSignature)
                     ?? (submitted.schemaSignature == proof.schemaSignature)

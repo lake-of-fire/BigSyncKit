@@ -95,11 +95,10 @@ extension RealmSwiftAdapter {
         }
         let record = try BigSyncRecordPayload.decode(submitted.payload,
             assetManager: materializeAssets ? persistentAssetManager : nil)
-        guard record.recordID == recordID, record.recordType == type.className(),
-              try BigSyncRecordFingerprint.fields(of: decodedComparisonObject(record, type: type))
-                == submitted.fields.reduce(into: [String: Data](), { $0[$1.key] = $1.value }) else {
+        guard record.recordID == recordID else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }
+        _ = try submitted.validatedFields(of: record, type: type, adapter: self)
         return record
     }
 

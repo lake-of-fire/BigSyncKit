@@ -68,10 +68,10 @@ public extension ChangeMetadataRecordable where Self: Object {
         isDeleted = true
         BigSyncRecordLifecycle.scrubDeletedNote(self)
         try refreshChangeMetadataThrowing(explicitlyModified: true, at: date)
-        if let digest, BigSyncRecordBaseline.isEnabled(in: realm),
+        if BigSyncRecordBaseline.isEnabled(in: realm),
            let name = BigSyncRecordIdentity.recordName(for: self),
            let mutation = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name) {
-            BigSyncRecordEvidenceStore.rememberPendingDeletion(digest, mutation: mutation, in: realm)
+            try BigSyncRecordEvidenceStore.recordNoteDeletion(self, digest: digest, mutation: mutation, in: realm)
         }
     }
 }

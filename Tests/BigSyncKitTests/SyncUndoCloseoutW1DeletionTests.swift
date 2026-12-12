@@ -149,7 +149,9 @@ extension SyncUndoCloseoutW1Tests {
         let generation = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation)
         try realm.write {
             let evidence = BigSyncRecordEvidenceStore(context: context, realm: realm)
-            try evidence.admitPendingDeletion(record: original, generation: generation)
+            try evidence.admitPendingDeletion(record: original, generation: generation,
+                contract: BigSyncCompiledRecordContract.compile(note),
+                revision: realm.objects(BigSyncRecordBaseline.self).first?.revision)
         }
         XCTAssertEqual(receipts.where { $0.reason == "note-pending-deletion" }.count, limit)
         XCTAssertEqual(receipts.where { $0.reason == "note-text-deleted" }.count, limit)
@@ -164,6 +166,167 @@ extension SyncUndoCloseoutW1Tests {
             try another.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
         XCTAssertEqual(receipts.where { $0.reason == "note-pending-deletion" }.count, limit)
+    }
+
+    @BigSyncBackgroundActor
+    func testOfflineDeleteRollsBackWhenEvidenceTablesAreMissing() async throws {
+        for missing in [BigSyncRecordSubmission.className(), BigSyncRecordConflict.className()] {
+            var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+            configuration.objectTypes = [W1VersionedNote.self, BigSyncPendingMutation.self]
+                + BigSyncLocalRecordEvidence.objectTypes.filter { $0.className() != missing }
+            BigSyncMutationPolicy(excludedClassNames: []).install(configurations: [configuration])
+            let realm = try Realm(configuration: configuration)
+            let note = W1VersionedNote()
+            note.text = "still live"
+            try realm.write { realm.add(note) }
+            XCTAssertThrowsError(try realm.write { try note.deleteVersionedNote() }) {
+                XCTAssertEqual($0 as? BigSyncRecordContractError, .missingEvidenceSchema(W1VersionedNote.className()))
+            }
+            XCTAssertFalse(note.isDeleted)
+            XCTAssertEqual(note.text, "still live")
+            XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testOfflineDeleteRemovesStagedDraftBeforeRestartAndRecognizesOnlyItsReplays() async throws {
+        for stageFirst in [false, true] {
+            let (adapter, realm, note, original) = try await versionedNoteFixture()
+            try realm.write {
+                note.text = "staged private draft"
+                note.attachment = "private attachment"
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            try await adapter.didFinishImport()
+            let live = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            let item = try XCTUnwrap(live.first)
+            let lostReply = try tagged(item.record, "lost-reply")
+            let proof = try XCTUnwrap(item.comparisonBase)
+            let archive = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first?.payload)
+            XCTAssertEqual(try BigSyncRecordPayload.decode(archive)["text"] as? String, "staged private draft")
+            try realm.write {
+                note.text = "newer local draft"
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+                try note.deleteVersionedNote()
+                XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+            }
+            XCTAssertThrowsError(try adapter.validateCurrentUploadTargets(live))
+            let generation = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first?.generation)
+            // No import, preparation or network work between authoring and restart.
+            let (reopened, target) = try await restart(adapter)
+            XCTAssertTrue(target.objects(BigSyncRecordSubmission.self).isEmpty)
+            let marker = try XCTUnwrap(target.object(ofType: W1VersionedNote.self, forPrimaryKey: noteID))
+            XCTAssertTrue(marker.isDeleted)
+            XCTAssertEqual(marker.text, "")
+            XCTAssertNil(marker.attachment)
+            XCTAssertNil(marker.privateURL)
+            let pending = try XCTUnwrap(target.objects(BigSyncRecordConflict.self).first)
+            XCTAssertEqual(pending.generation, generation)
+            XCTAssertEqual(pending.localPayload.count, 32)
+            XCTAssertFalse(pending.incomingPayload.isEmpty)
+            for secret in ["staged private draft", "private attachment", "newer local draft", "https://example.org/private"] {
+                XCTAssertNil(pending.incomingPayload.range(of: Data(secret.utf8)))
+            }
+            if stageFirst {
+                try await reopened.didFinishImport()
+                let staged = try await reopened.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+                XCTAssertEqual(staged.first?.record["text"] as? String, "")
+                XCTAssertEqual(staged.first?.requiresAcceptanceCheck, false)
+                let payload = try XCTUnwrap(target.objects(BigSyncRecordSubmission.self).first?.payload)
+                let evidence = try PropertyListDecoder().decode(BigSyncRecordPayload.self, from: payload)
+                XCTAssertEqual(evidence.supersededNoteDigest, BigSyncRecordPayload.noteDigest(proof.fields))
+            }
+            try await reopened.didUpload(savedRecords: [lostReply], matchingPreparedUploads: live)
+            XCTAssertEqual(target.objects(BigSyncPendingMutation.self).first?.generation, generation)
+            XCTAssertEqual(target.objects(BigSyncRecordBaseline.self).first?.revision, proof.revision)
+            _ = try await deliver([lostReply], to: reopened)
+            let attachmentOnly = try tagged(lostReply, "attachment-change")
+            attachmentOnly["attachment"] = "changed context" as CKRecordValue
+            _ = try await deliver([attachmentOnly], to: reopened)
+            let working = try tagged(lostReply, "working-draft")
+            working["text"] = "newer local draft" as CKRecordValue
+            _ = try await deliver([working], to: reopened)
+            let copies = target.objects(W1VersionedNote.self).where { !$0.isDeleted }
+            XCTAssertTrue(copies.isEmpty)
+            let peer = try tagged(lostReply, "peer-edit")
+            peer["text"] = "distinct peer edit" as CKRecordValue
+            _ = try await deliver([peer], to: reopened)
+            _ = try await deliver([peer], to: reopened)
+            XCTAssertEqual(Array(copies.map(\.text)), ["distinct peer edit"])
+            let saved = try await drain(reopened, realm: target)
+            XCTAssertEqual(saved.count, 2)
+            XCTAssertEqual(saved.first { $0.recordID == original.recordID }?.recordChangeTag, "peer-edit")
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testOfflineDeleteValidatesUnbasedDraftAndRollsBackItsRevocationWithTheWrite() async throws {
+        let (adapter, realm) = try await fixture()
+        let note = W1VersionedNote()
+        try realm.write {
+            note.text = "unbased private draft"
+            realm.add(note)
+            try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let live = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        let item = try XCTUnwrap(live.first)
+        let candidate = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first)
+        let id = candidate.id, identity = candidate.candidateIdentity
+        let digest = try XCTUnwrap(candidate.fields["text"])
+        try realm.write { candidate.fields["text"] = Data(repeating: 0, count: 32) }
+        XCTAssertThrowsError(try realm.write { try note.deleteVersionedNote() })
+        XCTAssertFalse(note.isDeleted)
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, item.generation)
+        try realm.write { candidate.fields["text"] = digest }
+        realm.beginWrite()
+        defer { if realm.isInWriteTransaction { realm.cancelWrite() } }
+        try note.deleteVersionedNote()
+        XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+        realm.cancelWrite()
+        XCTAssertEqual(realm.object(ofType: BigSyncRecordSubmission.self, forPrimaryKey: id)?.candidateIdentity, identity)
+        XCTAssertTrue(realm.objects(BigSyncRecordConflict.self).isEmpty)
+        XCTAssertFalse(note.isDeleted)
+        XCTAssertEqual(note.text, "unbased private draft")
+        try realm.write {
+            note.text = ""
+            try note.deleteVersionedNote()
+        }
+        XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+        let server = try tagged(item.record, "attachment-edit")
+        server["attachment"] = "updated alone" as CKRecordValue
+        _ = try await deliver([server], to: adapter)
+        XCTAssertTrue(realm.objects(W1VersionedNote.self).where { !$0.isDeleted }.isEmpty)
+        _ = try await drain(adapter, realm: realm)
+    }
+
+    @BigSyncBackgroundActor
+    func testOfflineDeleteLeavesForeignSubmissionWithSameRecordNameAndGenerationUntouched() async throws {
+        let (adapter, realm, note, _) = try await versionedNoteFixture()
+        try realm.write {
+            note.text = "current draft"
+            try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let live = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        let item = try XCTUnwrap(live.first)
+        let proof = try XCTUnwrap(item.comparisonBase)
+        let context = proof.context
+        let foreignAccount = "another-account"
+        let namespace = context.namespace.replacingOccurrences(of: "\(context.account.utf8.count):\(context.account)",
+            with: "\(foreignAccount.utf8.count):\(foreignAccount)", options: .anchored)
+        let foreign = BigSyncRecordRebaseContext(namespace: namespace, account: foreignAccount, binding: context.binding)
+        let store = BigSyncRecordEvidenceStore(context: foreign, realm: realm)
+        try realm.write {
+            try store.stage(record: item.record, generation: XCTUnwrap(item.generation), proof: proof)
+        }
+        let name = item.record.recordID.recordName
+        let identity = try XCTUnwrap(store.submission(recordName: name)?.candidateIdentity)
+        try realm.write { try note.deleteVersionedNote() }
+        XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).count, 1)
+        XCTAssertEqual(store.submission(recordName: name)?.candidateIdentity, identity)
+        _ = try await drain(adapter, realm: realm)
+        XCTAssertEqual(store.submission(recordName: name)?.candidateIdentity, identity)
     }
 
     @BigSyncBackgroundActor
