@@ -6729,10 +6729,12 @@ public final class RealmSwiftAdapter:
         } else {
             results = allResults.where { $0.state == state.rawValue }
         }
-        // Keep the selected identifiers at the same committed tracking version
-        // while missing-target recovery or contract preparation may suspend.
-        let candidateIdentifiers = results.compactMap { entity in
-            quarantinedNames.contains(entity.identifier) ? nil : entity.identifier
+        // Realm Results.compactMap is lazy. Finish native enumeration before
+        // the first await, even for frozen results. An Objective-C fast
+        // enumerator cannot outlive its autorelease pool during staging.
+        let candidateIdentifiers = results.reduce(into: [String]()) { identifiers, entity in
+            let name = entity.identifier
+            if !quarantinedNames.contains(name) { identifiers.append(name) }
         }
         var resultArray = [PreparedRecordUpload]()
         var includedEntityIDs = Set<String>()

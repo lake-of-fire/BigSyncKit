@@ -207,6 +207,30 @@ final class SyncUndoCloseoutW1Tests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testUploadSelectionSurvivesSuspendingStagingAcrossRealmEnumerationBatches() async throws {
+        let (adapter, realm) = try await fixture()
+        let texts = (0..<35).map { "offline note \($0)" }
+        try realm.write {
+            for text in texts {
+                let note = W1VersionedNote()
+                note.text = text
+                realm.add(note)
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        // Each first-time submission acquires its own asynchronous target
+        // write. Reading the rest of a lazy Realm sequence after that wait
+        // would resume a native enumerator whose autorelease pool has drained.
+        let staged = try await adapter.preparedRecordsToUpload(limit: 50, restrictedToEntityType: nil)
+        XCTAssertEqual(staged.count, texts.count)
+        XCTAssertEqual(Set(staged.compactMap { $0.record["text"] as? String }), Set(texts))
+        XCTAssertEqual(Set(staged.map { $0.record.recordID }).count, texts.count)
+        try await adapter.didUpload(savedRecords: staged.map(\.record), matchingPreparedUploads: staged)
+        try await quiet(adapter, realm: realm)
+    }
+
+    @BigSyncBackgroundActor
     func testTerminalBoundaryIgnoresBusyIdleRealmAndFindsNewGeneration()
     async throws {
         let (adapter, realm) = try await fixture()
