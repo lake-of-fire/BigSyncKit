@@ -172,6 +172,10 @@ public extension ChangeMetadataRecordable {
         if let accountScopeIdentifier {
             mutation.accountScopeIdentifier = accountScopeIdentifier
         }
+        if BigSyncRecordLifecycle.usesVersionedNoteDeletion(type(of: object)), mutation.realm != nil,
+           realm.schema.objectSchema.contains(where: { $0.className == BigSyncRecordConflict.className() }) {
+            BigSyncRecordEvidenceStore.discardPendingDeletion(for: mutation, in: realm)
+        }
         mutation.replicaBindingGenerationIdentifier =
             replicaBindingGenerationIdentifier
         mutation.generation = mutationGeneration.generation

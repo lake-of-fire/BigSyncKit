@@ -118,6 +118,55 @@ extension SyncUndoCloseoutW1Tests {
     }
 
     @BigSyncBackgroundActor
+    func testBulkOfflineDeletesKeepActiveProofsUntilAdmissionOrSupersession() async throws {
+        let (adapter, realm, note, original) = try await versionedNoteFixture()
+        let limit = BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount
+        let context = try XCTUnwrap(adapter.recordRebaseContext)
+        let name = original.recordID.recordName
+        try realm.write {
+            try note.deleteVersionedNote()
+            let oldest = try XCTUnwrap(realm.objects(BigSyncRecordConflict.self).first)
+            oldest.createdAt = .distantPast
+            for index in 0..<limit {
+                let id = UUID().uuidString
+                let mutation = BigSyncPendingMutation(recordName: original.recordType + "." + id,
+                    entityType: original.recordType, objectIdentifier: id,
+                    replicaBindingGenerationIdentifier: context.binding)
+                realm.add(mutation)
+                BigSyncRecordEvidenceStore.rememberPendingDeletion(Data(repeating: 1, count: 32),
+                    mutation: mutation, in: realm)
+                let resolved = BigSyncRecordConflict()
+                resolved.id = "historical-\(index)"
+                resolved.namespace = context.namespace
+                resolved.reason = "note-text-deleted"
+                resolved.isResolved = true
+                resolved.isPreservationReceipt = true
+                realm.add(resolved)
+            }
+        }
+        let receipts = realm.objects(BigSyncRecordConflict.self)
+        XCTAssertEqual(receipts.where { $0.reason == "note-pending-deletion" }.count, limit + 1)
+        let generation = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation)
+        try realm.write {
+            let evidence = BigSyncRecordEvidenceStore(context: context, realm: realm)
+            try evidence.admitPendingDeletion(record: original, generation: generation)
+        }
+        XCTAssertEqual(receipts.where { $0.reason == "note-pending-deletion" }.count, limit)
+        XCTAssertEqual(receipts.where { $0.reason == "note-text-deleted" }.count, limit)
+        XCTAssertEqual(receipts.where { $0.recordName == name }.first?.reason, "note-text-deleted")
+
+        try realm.write {
+            let another = W1VersionedNote()
+            another.text = "superseded"
+            realm.add(another)
+            try another.deleteVersionedNote()
+            XCTAssertEqual(receipts.where { $0.reason == "note-pending-deletion" }.count, limit + 1)
+            try another.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        XCTAssertEqual(receipts.where { $0.reason == "note-pending-deletion" }.count, limit)
+    }
+
+    @BigSyncBackgroundActor
     func testLegacyOfflineDeletionDoesNotRecoverItsOwnBodyWithAnInvalidatedBase() async throws {
         for stageFirst in [false, true] {
             let (adapter, realm, note, original) = try await versionedNoteFixture()

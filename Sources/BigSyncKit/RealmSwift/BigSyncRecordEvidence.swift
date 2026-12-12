@@ -449,8 +449,19 @@ struct BigSyncRecordEvidenceStore {
         receipt.localPayload = digest
         receipt.isResolved = true
         receipt.isPreservationReceipt = true
-        makeRoomForReceipt(reason: pendingReason, in: realm)
+        // This is live deletion evidence, not historical deduplication.
+        // The primary key bounds it to one proof per pending note.
         realm.add(receipt, update: .modified)
+    }
+
+    static func discardPendingDeletion(for mutation: BigSyncPendingMutation, in realm: Realm) {
+        precondition(realm.isInWriteTransaction)
+        let key = pendingReason + ":" + mutation.recordName
+        guard let receipt = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: key),
+              receipt.isResolved, receipt.isPreservationReceipt, receipt.reason == pendingReason,
+              receipt.generation == mutation.generation, receipt.entityType == mutation.entityType,
+              receipt.recordName == mutation.recordName else { return }
+        realm.delete(receipt)
     }
 
     func admitPendingDeletion(record: CKRecord, generation: String) throws {
@@ -549,7 +560,7 @@ struct BigSyncRecordEvidenceStore {
             }
             return false
         }
-        Self.makeRoomForReceipt(reason: reason, in: realm)
+        Self.makeRoomForResolvedReceipt(reason: reason, in: realm)
         let receipt = BigSyncRecordConflict()
         receipt.id = receiptID
         receipt.namespace = context.namespace
@@ -562,11 +573,11 @@ struct BigSyncRecordEvidenceStore {
         return true
     }
 
-    private static func makeRoomForReceipt(reason: String, in realm: Realm) {
+    private static func makeRoomForResolvedReceipt(reason: String, in realm: Realm) {
         // Separate caps keep bulk note deletion from evicting the receipts
         // which prevent already deleted recovery copies from reappearing.
         let existingReceipts = realm.objects(BigSyncRecordConflict.self).where {
-            $0.isPreservationReceipt && $0.reason == reason
+            $0.isPreservationReceipt && $0.isResolved && $0.reason == reason
         }
         if existingReceipts.count >= BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount {
             let overflow = existingReceipts.count - BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount + 1
