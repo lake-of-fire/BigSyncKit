@@ -193,6 +193,39 @@ extension SyncUndoCloseoutW1Tests {
     }
 
     @BigSyncBackgroundActor
+    func testOfflineDeleteRequiresAnActiveJournalBeforeScrubbing() async throws {
+        for mode in ["note-only", "unregistered", "excluded", "tracked"] {
+            var configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString)
+            configuration.objectTypes = [W1VersionedNote.self]
+            if mode != "note-only" { configuration.objectTypes?.append(BigSyncPendingMutation.self) }
+            if mode == "excluded" || mode == "tracked" {
+                BigSyncMutationPolicy(excludedClassNames: mode == "excluded" ? [W1VersionedNote.className()] : [])
+                    .install(configurations: [configuration])
+            }
+            let realm = try await Realm.open(configuration: configuration)
+            let note = W1VersionedNote()
+            note.text = "keep until journaled"
+            note.attachment = "context"
+            try realm.write { realm.add(note) }
+            try realm.write {
+                if mode == "tracked" {
+                    try note.deleteVersionedNote()
+                    XCTAssertTrue(note.isDeleted)
+                    XCTAssertEqual(note.text, "")
+                    XCTAssertNil(note.attachment)
+                    XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
+                } else {
+                    // Catch inside the transaction so rollback cannot hide an early scrub.
+                    XCTAssertThrowsError(try note.deleteVersionedNote())
+                    XCTAssertFalse(note.isDeleted)
+                    XCTAssertEqual(note.text, "keep until journaled")
+                    XCTAssertEqual(note.attachment, "context")
+                }
+            }
+        }
+    }
+
+    @BigSyncBackgroundActor
     func testOfflineDeleteRollsBackWhenEvidenceTablesAreMissing() async throws {
         let required = BigSyncLocalRecordEvidence.objectTypes + [BigSyncPendingMutation.self]
         for missing in required {

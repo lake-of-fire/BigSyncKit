@@ -66,6 +66,14 @@ public extension ChangeMetadataRecordable where Self: Object {
         // An explicit partial schema must not turn an offline deletion into
         // an unjournaled write or strand a staged live payload. A journal-only
         // Realm still has no comparison evidence to manage.
+        guard realm.schema[BigSyncPendingMutation.className()] != nil else {
+            throw BigSyncRecordContractError.missingEvidenceSchema(objectSchema.className)
+        }
+        guard case .tracked = BigSyncMutationTrackingRegistry.mutationContext(
+            className: objectSchema.className, in: realm
+        ).trackingStatus else {
+            throw BigSyncRecordContractError.invalidDeclaration(objectSchema.className)
+        }
         if realm.configuration.objectTypes != nil,
            BigSyncLocalRecordEvidence.objectTypes.contains(where: { realm.schema[$0.className()] != nil }),
            !BigSyncLocalRecordEvidence.classNames.allSatisfy({ realm.schema[$0] != nil }) {
