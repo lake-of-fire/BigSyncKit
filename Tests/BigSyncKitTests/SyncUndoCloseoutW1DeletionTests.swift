@@ -236,7 +236,15 @@ extension SyncUndoCloseoutW1Tests {
                 let evidence = try PropertyListDecoder().decode(BigSyncRecordPayload.self, from: payload)
                 XCTAssertEqual(evidence.supersededNoteDigest, BigSyncRecordPayload.noteDigest(proof.fields))
             }
-            try await reopened.didUpload(savedRecords: [lostReply], matchingPreparedUploads: live)
+            // The original upload carries the old adapter's quarantine cleanup
+            // authority. Restart must reject it before touching the new marker.
+            XCTAssertNotNil(item.retainedDeletionQuarantineEvidence)
+            do {
+                try await reopened.didUpload(savedRecords: [lostReply], matchingPreparedUploads: live)
+                XCTFail("A restarted adapter must reject a previous issuer's receipt")
+            } catch is CancellationError {
+                try Task.checkCancellation()
+            }
             XCTAssertEqual(target.objects(BigSyncPendingMutation.self).first?.generation, generation)
             XCTAssertEqual(target.objects(BigSyncRecordBaseline.self).first?.revision, proof.revision)
             _ = try await deliver([lostReply], to: reopened)

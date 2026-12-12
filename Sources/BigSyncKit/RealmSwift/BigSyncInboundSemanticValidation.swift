@@ -78,7 +78,15 @@ public extension BigSyncInboundSemanticReplacementValidating {
 /// Quarantining an inbound record also blocks outgoing mutations of that name
 /// in the same transport namespace until inbound reconciliation resolves it.
 public protocol BigSyncInboundSemanticIdentityValidating:
-    BigSyncInboundSemanticRecordValidating, BigSyncInboundSemanticReplacementValidating {}
+    BigSyncInboundSemanticRecordValidating, BigSyncInboundSemanticReplacementValidating {
+    /// Fields outside the validated identity and its lifetime bundle that can
+    /// safely be reconciled separately. All fields are protected by default.
+    static var independentlyMergeableIdentityMetadata: Set<String> { get }
+}
+
+public extension BigSyncInboundSemanticIdentityValidating {
+    static var independentlyMergeableIdentityMetadata: Set<String> { [] }
+}
 
 struct BigSyncPendingDeletionIdentityUnavailable: BigSyncInboundSemanticValidationFailure {
     let bigSyncValidationCode = "pending-deletion-identity-unavailable"

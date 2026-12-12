@@ -11592,7 +11592,9 @@ extension RealmSwiftAdapter {
             // not only after a pending local mutation happens to exercise it.
             if object is BigSyncInboundSemanticRecordValidating
                 || object is BigSyncInboundSemanticReplacementValidating {
-                guard case let .lifetimeBundle(_, fields) = policy, fields.isEmpty else {
+                let identity = type(of: object) as? BigSyncInboundSemanticIdentityValidating.Type
+                let allowed = identity?.independentlyMergeableIdentityMetadata ?? []
+                guard case let .lifetimeBundle(_, fields) = policy, fields.isSubset(of: allowed) else {
                     throw BigSyncRecordRebaseError.invalidPolicy
                 }
             }
