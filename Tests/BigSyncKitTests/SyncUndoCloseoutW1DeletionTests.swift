@@ -175,7 +175,7 @@ extension SyncUndoCloseoutW1Tests {
             configuration.objectTypes = [W1VersionedNote.self, BigSyncPendingMutation.self]
                 + BigSyncLocalRecordEvidence.objectTypes.filter { $0.className() != missing }
             BigSyncMutationPolicy(excludedClassNames: []).install(configurations: [configuration])
-            let realm = try Realm(configuration: configuration)
+            let realm = try await Realm.open(configuration: configuration)
             let note = W1VersionedNote()
             note.text = "still live"
             try realm.write { realm.add(note) }
