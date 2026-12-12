@@ -17,7 +17,7 @@ private enum ResponsePreparationAlteration: Sendable {
     case none, duplicateIdentity, conflictingGeneration, zone, owner
 }
 private enum ResponseAlteration: Sendable {
-    case none, name, zone, owner, type, siblingIdentity, missingResult, missingConflictRecord
+    case none, name, zone, owner, type, siblingIdentity, missingResult, missingConflictRecord, versionTwo
 }
 
 /// Intentional protocol fixture: these tests verify dispatch before it reaches
@@ -220,6 +220,9 @@ private actor ResponseIdentityTransport: CloudKitRecordStore, CloudKitRecordFetc
         default: returnedID = id
         }
         let record = CKRecord(recordType: alteration == .type ? "OtherFixture" : type, recordID: returnedID)
+        if alteration == .versionTwo {
+            record[cloudKitSynchronizerModelCompatibilityVersionKey] = 2
+        }
         record["text"] = "server-response" as CKRecordValue
         return record
     }
@@ -331,6 +334,7 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
                      quarantineImportedRecords: Bool = false,
                      sizeLimit: ResponseSizeLimit? = nil,
                      respectsPreparationLimit: Bool = false,
+                     compatibilityVersion: Int = 0,
                      inspectionProbe: ResponseErrorInspectionProbe? = nil) async throws -> (ResponseIdentityAdapter, ResponseIdentityTransport, ResponseAccountProbe, Error?) {
         let adapter = ResponseIdentityAdapter(route: route, siblingFailure: sibling != nil)
         adapter.acknowledgeFailure = acknowledgeFailure
@@ -355,6 +359,7 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
             accountIdentifierProvider: { try await account.identity() }, accountStatusProvider: { .available },
             changeFeed: transport, subscriptionStore: transport, zoneStore: transport, recordStore: transport,
             backupDetectionBaseURL: dir, logger: Logger(label: "ResponseIdentity"))
+        sync.compatibilityVersion = compatibilityVersion
         sync.accountScopeAuthorityFence.clear() // Controlled fixture starts with validated authority.
         sync.activeRunContext = .init(attemptID: sync.synchronizationAttemptID,
             runID: sync.synchronizationRunID, accountIdentifier: "identity-account",
@@ -464,6 +469,40 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
     func testMissingUploadConflictRecordKeepsOriginalFailure() async throws { try await reject(.saveConflict, .missingConflictRecord) }
     @BigSyncBackgroundActor
     func testMissingDeleteConflictRecordKeepsOriginalFailure() async throws { try await reject(.deleteConflict, .missingConflictRecord) }
+    @BigSyncBackgroundActor
+    func testNewerModelStopsLookupImportAndConflictRepairBeforeRetry() async throws {
+        for route in [ResponseRoute.lookup, .saveConflict, .deleteConflict] {
+            let (adapter, transport, _, error) = try await run(route, .versionTwo, compatibilityVersion: 1)
+            XCTAssertEqual(error as? CloudKitSynchronizer.SyncError, .higherModelVersionFound)
+            XCTAssertTrue(adapter.pending.contains("target"))
+            XCTAssertEqual(adapter.pending.contains("success"), route.looksUp)
+            XCTAssertTrue(adapter.imported.isEmpty)
+            XCTAssertTrue(adapter.rebased.isEmpty)
+            let count = await transport.mutationCount
+            XCTAssertEqual(count, route.looksUp ? 0 : 1)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testCompatibleAndUnversionedClientsCanStillRepairConflicts() async throws {
+        for version in [0, 2, 3] {
+            let (adapter, _, _, error) = try await run(.deleteConflict, .versionTwo, compatibilityVersion: version)
+            XCTAssertNil(error)
+            XCTAssertTrue(adapter.pending.isEmpty)
+            XCTAssertEqual(adapter.rebased.count, 1)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testNewerModelPreservesSiblingRetryDeadline() async throws {
+        let sibling = CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 137])
+        let (adapter, _, _, error) = try await run(.saveConflict, .versionTwo, sibling: sibling, compatibilityVersion: 1)
+        let failure = try XCTUnwrap(error)
+        XCTAssertEqual(CloudKitRetryConstraints(failure).serverMinimum, 137)
+        XCTAssertTrue(adapter.imported.isEmpty)
+        XCTAssertEqual(adapter.pending, ["target", "other"])
+    }
+
     @BigSyncBackgroundActor
     func testMatchingSaveStillAcknowledgesBothRecords() async throws {
         let (adapter, transport, _, error) = try await run(.save, .none)

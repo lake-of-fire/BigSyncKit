@@ -249,6 +249,19 @@ func bigSyncMutationDrainShouldContinue(
 
 @available(iOS 15.0, macOS 12.0, watchOS 8.0, *)
 extension CloudKitSynchronizer {
+    /// Apply the change-feed version fence to server records received during
+    /// repair as well, including records used only to rebase a deletion.
+    @BigSyncBackgroundActor
+    func validateModelCompatibility(of records: [CKRecord]) throws {
+        guard compatibilityVersion > 0 else { return }
+        for record in records {
+            if let version = record[cloudKitSynchronizerModelCompatibilityVersionKey] as? Int,
+               version > compatibilityVersion {
+                throw SyncError.higherModelVersionFound
+            }
+        }
+    }
+
     @BigSyncBackgroundActor
     func validateInboundLiveResults(
         _ results: [InboundLiveResult],
@@ -419,6 +432,13 @@ extension CloudKitSynchronizer {
                             throw preservingSiblingMutationFailures(
                                 BigSyncRecordRebaseError.inconsistentReceipt(id.recordName),
                                 failedRecordIDs: [id], otherFailures: returnedFailures
+                            )
+                        }
+                        do {
+                            try validateModelCompatibility(of: [record])
+                        } catch {
+                            throw preservingSiblingMutationFailures(
+                                error, failedRecordIDs: [id], otherFailures: returnedFailures
                             )
                         }
                         observations.append(record)
@@ -654,6 +674,7 @@ extension CloudKitSynchronizer {
                     }
                 let results: [InboundLiveResult]
                 do {
+                    try validateModelCompatibility(of: conflictedRecords)
                     results = try await adapter.saveChanges(
                         in: conflictedRecords,
                         forceSave: true
@@ -929,8 +950,10 @@ extension CloudKitSynchronizer {
                 // overwrite the local delete or be (correctly) ignored by a
                 // local-wins importer, leaving stale conflict metadata.
                 do {
+                    let records = Array(conflictedRecordsByID.values)
+                    try validateModelCompatibility(of: records)
                     try await adapter.rebasePendingDeletionMetadata(
-                        using: Array(conflictedRecordsByID.values),
+                        using: records,
                         matchingPreparedGenerations: generations
                     )
                 } catch {

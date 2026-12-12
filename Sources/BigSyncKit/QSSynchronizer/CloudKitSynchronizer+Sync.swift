@@ -1565,17 +1565,7 @@ extension CloudKitSynchronizer {
                     "zone-page \(zoneID.zoneName) \(pageIndex) \(page.records.count)"
                 )
 
-                if page.records.contains(where: { record in
-                    guard let version = record[
-                        cloudKitSynchronizerModelCompatibilityVersionKey
-                    ] as? Int else {
-                        return false
-                    }
-                    return self.compatibilityVersion > 0
-                        && version > self.compatibilityVersion
-                }) {
-                    throw SyncError.higherModelVersionFound
-                }
+                try validateModelCompatibility(of: page.records)
                 let currentDeviceIdentifier = self.deviceIdentifier
                 func isAuthoritativeOwnUpload(_ record: CKRecord) -> Bool {
                     !isServerBootstrap
