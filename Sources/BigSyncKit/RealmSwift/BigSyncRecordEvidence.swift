@@ -600,7 +600,7 @@ struct BigSyncRecordEvidenceStore {
             .replacingOccurrences(of: "-", with: "").lowercased()
         let entity = record.recordType
         let receipts = realm.objects(BigSyncRecordConflict.self).where {
-            $0.id.hasPrefix(prefix) && $0.entityType == entity && $0.isResolved && $0.isPreservationReceipt
+            $0.id.starts(with: prefix) && $0.entityType == entity && $0.isResolved && $0.isPreservationReceipt
                 && $0.reason == "note-copy-preserved"
         }
         for receipt in receipts {
