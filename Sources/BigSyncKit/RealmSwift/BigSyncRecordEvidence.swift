@@ -420,18 +420,36 @@ struct BigSyncRecordEvidenceStore {
         return id
     }
 
-    func preserveNoteCopy(
-        losingObject: Object, record: CKRecord, fieldNames: Set<String>
-    ) throws {
-        precondition(realm.isInWriteTransaction)
-        try context.validate(in: realm)
-        let fields = try BigSyncRecordFingerprint.fields(of: losingObject)
+    private func notePreservationHash(
+        record: CKRecord, fields: [String: Data], fieldNames: Set<String>
+    ) -> String {
         let parts = ["bigsync-note-conflict-copy-v1", context.preservationNamespace,
                      record.recordID.zoneID.ownerName, record.recordID.zoneID.zoneName,
                      record.recordID.recordName] + fieldNames.sorted().map {
             $0 + ":" + (fields[$0]?.base64EncodedString() ?? "")
         }
-        let hash = BigSyncRecordPayload.identity(parts)
+        return BigSyncRecordPayload.identity(parts)
+    }
+
+    /// A legacy device can publish an attachment-only change after the
+    /// accepted baseline has become blank. Consume the same deduplication
+    /// identity as a recovery copy, without ever storing that copy or its text.
+    func rememberDeletedNoteText(_ textDigest: Data, record: CKRecord) throws {
+        let hash = notePreservationHash(record: record, fields: ["text": textDigest], fieldNames: ["text"])
+        _ = try claimNoteReceipt(hash: hash, record: record, reason: "note-text-deleted")
+    }
+
+    func preserveNoteCopy(
+        losingObject: Object, record: CKRecord, fieldNames: Set<String>
+    ) throws {
+        let type = type(of: losingObject)
+        guard let key = losingObject.objectSchema.primaryKeyProperty, key.type == .UUID,
+              type.className() == record.recordType else {
+            throw BigSyncRecordContractError.invalidDeclaration(type.className())
+        }
+        let fields = try BigSyncRecordFingerprint.fields(of: losingObject)
+        let hash = notePreservationHash(record: record, fields: fields, fieldNames: fieldNames)
+        guard try claimNoteReceipt(hash: hash, record: record, reason: "note-copy-preserved") else { return }
         var bytes = stride(from: 0, to: 32, by: 2).map { offset -> UInt8 in
             let start = hash.index(hash.startIndex, offsetBy: offset)
             return UInt8(hash[start..<hash.index(start, offsetBy: 2)], radix: 16)!
@@ -443,21 +461,36 @@ struct BigSyncRecordEvidenceStore {
         let uuid = UUID(uuidString: zip(cuts, cuts.dropFirst()).map { a, b in
             String(hex[hex.index(hex.startIndex, offsetBy: a)..<hex.index(hex.startIndex, offsetBy: b)])
         }.joined(separator: "-"))!
-        let type = type(of: losingObject)
-        guard let key = losingObject.objectSchema.primaryKeyProperty, key.type == .UUID else {
-            throw BigSyncRecordContractError.invalidDeclaration(type.className())
+        if realm.object(ofType: type, forPrimaryKey: uuid) != nil {
+            // Preserve the user's edits or deletion of an existing recovery copy.
+            return
         }
+        var values = [String: Any]()
+        for property in losingObject.objectSchema.properties where property.type != .linkingObjects {
+            values[property.name] = losingObject[property.name] ?? NSNull()
+        }
+        values[key.name] = uuid
+        values["isDeleted"] = false
+        let copy = realm.create(type, value: values)
+        try (copy as? ChangeMetadataRecordable)?.journalCurrentValuePreservingChangeMetadata(at: Date())
+    }
+
+    private func claimNoteReceipt(hash: String, record: CKRecord, reason: String) throws -> Bool {
+        precondition(realm.isInWriteTransaction)
+        try context.validate(in: realm)
         let receiptID = "note-preservation:" + hash
         if let receipt = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: receiptID) {
             guard receipt.isPreservationReceipt, receipt.isResolved,
                   receipt.recordName == record.recordID.recordName,
-                  receipt.entityType == type.className() else {
+                  receipt.entityType == record.recordType else {
                 throw BigSyncRecordContractError.staleConflict
             }
-            return
+            return false
         }
+        // Separate caps keep bulk note deletion from evicting the receipts
+        // which prevent already deleted recovery copies from reappearing.
         let existingReceipts = realm.objects(BigSyncRecordConflict.self).where {
-            $0.isPreservationReceipt
+            $0.isPreservationReceipt && $0.reason == reason
         }
         if existingReceipts.count >= BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount {
             let overflow = existingReceipts.count - BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount + 1
@@ -470,24 +503,12 @@ struct BigSyncRecordEvidenceStore {
         receipt.id = receiptID
         receipt.namespace = context.namespace
         receipt.recordName = record.recordID.recordName
-        receipt.entityType = type.className()
-        receipt.reason = "note-copy-preserved"
+        receipt.entityType = record.recordType
+        receipt.reason = reason
         receipt.isResolved = true
         receipt.isPreservationReceipt = true
         realm.add(receipt)
-        if realm.object(ofType: type, forPrimaryKey: uuid) != nil {
-            // Keep an existing edited/deleted copy and backfill its durable
-            // receipt. Normal physical cleanup may remove that copy later.
-            return
-        }
-        var values = [String: Any]()
-        for property in losingObject.objectSchema.properties where property.type != .linkingObjects {
-            values[property.name] = losingObject[property.name] ?? NSNull()
-        }
-        values[key.name] = uuid
-        values["isDeleted"] = false
-        let copy = realm.create(type, value: values)
-        try (copy as? ChangeMetadataRecordable)?.journalCurrentValuePreservingChangeMetadata(at: Date())
+        return true
     }
 }
 

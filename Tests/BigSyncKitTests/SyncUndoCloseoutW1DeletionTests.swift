@@ -100,6 +100,40 @@ extension SyncUndoCloseoutW1Tests {
     }
 
     @BigSyncBackgroundActor
+    func testAcknowledgedNoteDeletionDoesNotRecoverAnAttachmentOnlyReplayAfterRestart() async throws {
+        for localDeletion in [true, false] {
+            let (adapter, realm, note, original) = try await versionedNoteFixture()
+            if localDeletion {
+                try realm.write {
+                    note.isDeleted = true
+                    try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+                }
+                _ = try await drain(adapter, realm: realm)
+            } else {
+                let marker = try tagged(original, "peer-deletion")
+                marker["isDeleted"] = true as CKRecordValue
+                marker["text"] = "" as CKRecordValue
+                _ = try await deliver([marker], to: adapter)
+                try await quiet(adapter, realm: realm)
+            }
+            let (reopened, target) = try await restart(adapter)
+            let receipt = try XCTUnwrap(target.objects(BigSyncRecordConflict.self).first)
+            XCTAssertTrue(receipt.isResolved && receipt.isPreservationReceipt)
+            XCTAssertTrue(receipt.localPayload.isEmpty && receipt.incomingPayload.isEmpty)
+            let late = try tagged(original, "late-attachment")
+            late["attachment"] = "updated context" as CKRecordValue
+            _ = try await deliver([late], to: reopened)
+            _ = try await deliver([late], to: reopened)
+            let saved = try await drain(reopened, realm: target)
+            XCTAssertEqual(saved.map(\.recordID), [original.recordID])
+            XCTAssertEqual(saved.first?.recordChangeTag, "late-attachment")
+            XCTAssertEqual(saved.first?["text"] as? String, "")
+            XCTAssertEqual(saved.first?["isDeleted"] as? Bool, true)
+            XCTAssertTrue(target.objects(W1VersionedNote.self).where { !$0.isDeleted }.isEmpty)
+        }
+    }
+
+    @BigSyncBackgroundActor
     func testVersionedNoteDeletionSupersedesAnInterruptedLiveSaveWithoutResendingText() async throws {
         let (adapter, realm, note, _) = try await versionedNoteFixture()
         try realm.write {

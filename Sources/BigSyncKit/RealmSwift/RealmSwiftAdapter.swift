@@ -11688,12 +11688,13 @@ extension RealmSwiftAdapter {
             ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
                 ? $0 : nil
         }
-        var base = currentNamespaceBase?.isComparisonInvalidated == false
+        let acceptedBase = currentNamespaceBase?.isComparisonInvalidated == false
             && currentNamespaceBase.map({ base in
                 contract.map { $0.acceptsBaselineSignature(base.schemaSignature) }
                     ?? base.schemaSignature.isEmpty
             }) == true
             ? currentNamespaceBase?.fieldDigests : nil
+        var base = acceptedBase
         if let contract, let submitted = matchingSubmission(recordName: name, context: context, in: realm),
            contract.acceptsBaselineSignature(submitted.schemaSignature),
            submitted.comparisonRevision == currentNamespaceBase?.revision {
@@ -11776,6 +11777,15 @@ extension RealmSwiftAdapter {
             return .unresolved(conflict)
         case let .commit(transition):
             if contract?.declaration.deletion == .versionedNote, localDeleted || remoteDeleted {
+                let evidence = BigSyncRecordEvidenceStore(context: context, realm: realm)
+                // A marker can arrive before upload preparation, or through a
+                // peer. Remember only an accepted live ancestor, never the
+                // unconfirmed local or remote edit under consideration.
+                if remoteDeleted || pending != nil, let acceptedBase,
+                   acceptedBase["isDeleted"] != (remoteDeleted ? remote : local)["isDeleted"],
+                   let text = acceptedBase["text"] {
+                    try evidence.rememberDeletedNoteText(text, record: record)
+                }
                 // Compare the live side with the accepted ancestor, never the
                 // blank tombstone. An unbased edit cannot be proven redundant.
                 // The same transaction journals the copy and accepts the new
@@ -11783,7 +11793,7 @@ extension RealmSwiftAdapter {
                 if pending != nil || (localDeleted && base == local),
                    localDeleted != remoteDeleted,
                    (localDeleted ? remote : local)["text"] != base?["text"] {
-                    try BigSyncRecordEvidenceStore(context: context, realm: realm).preserveNoteCopy(
+                    try evidence.preserveNoteCopy(
                         losingObject: localDeleted ? remoteObject : object,
                         record: record, fieldNames: ["text"])
                 }
@@ -12815,6 +12825,11 @@ extension RealmSwiftAdapter {
             }
             let compiledContract = try BigSyncCompiledRecordContract.compile(object)
             let store = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
+            if deletingNote, let base, !base.isComparisonInvalidated,
+               compiledContract?.acceptsBaselineSignature(base.schemaSignature) == true,
+               base.fields["isDeleted"] != proof.fields["isDeleted"], let text = base.fields["text"] {
+                try store.rememberDeletedNoteText(text, record: record)
+            }
             var supersededNoteDigest: String?
             if let submitted = store.submission(recordName: name) {
                 let signatureMatches = compiledContract?.acceptsBaselineSignature(submitted.schemaSignature)
