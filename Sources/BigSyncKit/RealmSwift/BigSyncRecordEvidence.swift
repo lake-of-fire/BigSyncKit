@@ -136,8 +136,18 @@ enum BigSyncRecordEvidenceLimits {
 struct BigSyncRecordPayload: Codable {
     let recordArchive: Data
     let assets: [String: Data]
+    // Local-only evidence carried by a replacement note tombstone. Older
+    // archives omit it. Never retain the superseded live text or send this
+    // digest to CloudKit. The submission identity also covers these bytes.
+    let supersededNoteDigest: String?
 
-    static func encode(_ record: CKRecord) throws -> Data {
+    static func noteDigest(_ fields: [String: Data]) -> String {
+        identity(["superseded-note-v1"] + fields.keys.sorted().flatMap {
+            [$0, fields[$0]!.base64EncodedString()]
+        })
+    }
+
+    static func encode(_ record: CKRecord, supersededNoteDigest: String? = nil) throws -> Data {
         guard let snapshot = record.copy() as? CKRecord else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(record.recordID.recordName)
         }
@@ -163,7 +173,8 @@ struct BigSyncRecordPayload: Codable {
                                                       requiringSecureCoding: true)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        let encoded = try encoder.encode(Self(recordArchive: archive, assets: assets))
+        let encoded = try encoder.encode(Self(recordArchive: archive, assets: assets,
+                                              supersededNoteDigest: supersededNoteDigest))
         guard encoded.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes else {
             throw BigSyncRecordContractError.evidenceCapacityExceeded
         }
@@ -247,6 +258,12 @@ extension BigSyncRecordPayload {
             guard key != object.objectSchema.primaryKeyProperty?.name,
                   property.type != .linkingObjects else { continue }
             guard !skipped.contains(key) else { record[key] = nil; continue }
+            // Also covers pre-upgrade deletes and full zone replacement.
+            if key == "text", (object as? SoftDeletable)?.isDeleted == true,
+               BigSyncRecordLifecycle.usesVersionedNoteDeletion(type(of: object)) {
+                record[key] = "" as CKRecordValue
+                continue
+            }
             let value = object[key]
             if property.isMap {
                 let map: [String: Any]
@@ -320,11 +337,12 @@ struct BigSyncRecordEvidenceStore {
             forPrimaryKey: BigSyncRecordPayload.identity([context.namespace, recordName]))
     }
 
-    func stage(record: CKRecord, generation: String, proof: BigSyncPreparedRecordBase) throws {
+    func stage(record: CKRecord, generation: String, proof: BigSyncPreparedRecordBase,
+               supersededNoteDigest: String? = nil) throws {
         precondition(realm.isInWriteTransaction)
         try context.validate(in: realm)
         guard submission(recordName: record.recordID.recordName) == nil else { return }
-        let payload = try BigSyncRecordPayload.encode(record)
+        let payload = try BigSyncRecordPayload.encode(record, supersededNoteDigest: supersededNoteDigest)
         try BigSyncRecordEvidenceLimits.admit(
             additionalBytes: payload.count,
             namespace: context.namespace,

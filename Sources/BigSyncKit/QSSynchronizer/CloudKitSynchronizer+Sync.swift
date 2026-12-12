@@ -1757,16 +1757,16 @@ extension CloudKitSynchronizer {
                 var authoritativeOwnUploadResultIndex = 0
                 let normalizedLiveResults = page.records.enumerated().map {
                     ordinal, record in
-                    let disposition: InboundLiveDisposition
+                    let result: InboundLiveResult
                     if isAuthoritativeOwnUpload(record) {
-                        disposition = authoritativeOwnUploadResults[
+                        result = authoritativeOwnUploadResults[
                             authoritativeOwnUploadResultIndex
-                        ].disposition
+                        ]
                         authoritativeOwnUploadResultIndex += 1
                     } else {
-                        disposition = pageOutcomes.liveResults[
+                        result = pageOutcomes.liveResults[
                             acceptedResultIndex
-                        ].disposition
+                        ]
                         acceptedResultIndex += 1
                     }
                     return InboundLiveResult(
@@ -1775,7 +1775,8 @@ extension CloudKitSynchronizer {
                             entityType: record.recordType,
                             recordID: record.recordID
                         ),
-                        disposition: disposition
+                        disposition: result.disposition,
+                        identityQuarantineEvidence: result.identityQuarantineEvidence
                     )
                 }
                 let normalizedDeletionResults = zip(
@@ -1788,7 +1789,8 @@ extension CloudKitSynchronizer {
                             entityType: pair.1.event.entityType,
                             recordID: pair.0
                         ),
-                        disposition: pair.1.disposition
+                        disposition: pair.1.disposition,
+                        identityQuarantineEvidence: pair.1.identityQuarantineEvidence
                     )
                 }
                 // Establishment proof is durable before the zone cursor. If

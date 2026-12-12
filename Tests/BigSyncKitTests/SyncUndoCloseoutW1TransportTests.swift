@@ -5,7 +5,123 @@ import RealmSwift
 import XCTest
 @testable import BigSyncKit
 
+@objc(W1AddressRow)
+final class W1AddressRow: Object, ChangeMetadataRecordable, BigSyncInboundSemanticIdentityValidating {
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+    @Persisted(primaryKey: true) var id = "short-key"
+    @Persisted var address = "local"
+    @Persisted var createdAt = Date()
+    @Persisted var modifiedAt = Date()
+    @Persisted var explicitlyModifiedAt: Date?
+    @Persisted var isDeleted = false
+
+    static func validateInboundSemanticRecord(_ record: CKRecord) throws {
+        guard record["address"] is String else { throw BigSyncPendingDeletionIdentityUnavailable() }
+    }
+
+    static func validateInboundSemanticReplacement(_ record: CKRecord, existingObject: Object?) throws {
+        if let row = existingObject as? W1AddressRow, row.address != record["address"] as? String {
+            throw BigSyncPendingDeletionIdentityUnavailable()
+        }
+    }
+}
+
 extension SyncUndoCloseoutW1Tests {
+    @BigSyncBackgroundActor
+    func testLegacyDeletionWithoutIdentityQuarantinesOnlyThatRecord() async throws {
+        let (adapter, realm) = try await fixture()
+        let transport = W1ScriptedTransport()
+        let sync = synchronizer(adapter, transport: transport)
+        let wakeups = W1ExplicitWakeups()
+        adapter.modelAdapterDelegate = wakeups
+        let lost = W1AddressRow()
+        lost.id = "lost"
+        let sibling = W1AddressRow()
+        sibling.id = "sibling"
+        let server = try [lost, sibling].map { row in
+            try BigSyncRecordPayload.record(from: row, recordID: .init(
+                recordName: W1AddressRow.className() + "." + row.id, zoneID: adapter.recordZoneID))
+        }
+        _ = try await transport.modifyRecords(saving: server, deleting: [],
+            savePolicy: .ifServerRecordUnchanged, atomically: false)
+        try realm.write {
+            for row in [lost, sibling] {
+                realm.add(row)
+                row.isDeleted = true
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        let name = server[0].recordID.recordName
+        try realm.write {
+            realm.delete(lost)
+            realm.delete(try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)))
+        }
+        do {
+            try await sync.synchronizeAdapter(adapter)
+            XCTFail("The missing identity must stay unresolved")
+        } catch let error as BigSyncSemanticUploadConflictError {
+            XCTAssertEqual(error.recordNames, [name])
+        }
+        let inventory = try await transport.inventory()
+        XCTAssertEqual(inventory.map(\.recordID), [server[0].recordID])
+        let remaining = try await adapter.preparedRecordDeletions(limit: 10, restrictedToEntityType: nil)
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+        _ = wakeups
+    }
+
+    @BigSyncBackgroundActor
+    func testShortKeyDeletionVerifiesUnseenServerRecordAndNeverDeletesAnEmptySlot() async throws {
+        for address in ["peer", "local", nil] {
+            let (adapter, realm) = try await fixture()
+            let row = W1AddressRow()
+            try realm.write {
+                realm.add(row)
+                row.isDeleted = true
+                try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            try await adapter.didFinishImport()
+            let generation = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first?.generation)
+            let transport = W1ScriptedTransport()
+            let sync = synchronizer(adapter, transport: transport)
+            let wakeups = W1ExplicitWakeups()
+            adapter.modelAdapterDelegate = wakeups
+            if let address {
+                let server = W1AddressRow()
+                server.address = address
+                let record = try BigSyncRecordPayload.record(from: server, recordID: .init(
+                    recordName: W1AddressRow.className() + "." + row.id, zoneID: adapter.recordZoneID))
+                _ = try await transport.modifyRecords(saving: [record], deleting: [],
+                    savePolicy: .ifServerRecordUnchanged, atomically: false)
+            }
+            do {
+                try await sync.synchronizeAdapter(adapter)
+                XCTAssertNotEqual(address, "peer")
+            } catch let error as BigSyncSemanticUploadConflictError {
+                XCTAssertEqual(address, "peer")
+                XCTAssertEqual(error.recordNames, [W1AddressRow.className() + ".short-key"])
+            }
+            let inventory = try await transport.inventory()
+            let calls = await transport.history()
+            let lookups = await transport.lookups()
+            XCTAssertEqual(lookups, 1)
+            realm.refresh()
+            if address == "peer" {
+                XCTAssertEqual(calls.count, 1, "Only the remote seed write is permitted")
+                XCTAssertEqual(inventory.first?["address"] as? String, "peer")
+                XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, generation)
+                let blocked = try await adapter.preparedRecordDeletions(limit: 10, restrictedToEntityType: nil)
+                XCTAssertTrue(blocked.isEmpty)
+            } else {
+                XCTAssertTrue(inventory.isEmpty)
+                XCTAssertEqual(calls.count, address == nil ? 0 : 2)
+                XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+            }
+            _ = wakeups
+        }
+    }
+
     @BigSyncBackgroundActor
     func synchronizer(_ adapter: RealmSwiftAdapter, transport: W1ScriptedTransport) -> CloudKitSynchronizer {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("w1-dispatch-" + UUID().uuidString)

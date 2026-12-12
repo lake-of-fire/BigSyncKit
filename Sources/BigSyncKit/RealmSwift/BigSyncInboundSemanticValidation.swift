@@ -71,6 +71,24 @@ public extension BigSyncInboundSemanticReplacementValidating {
     }
 }
 
+/// Opt in when a record name can identify distinct semantic values. The model
+/// must reject a replacement whenever the existing and incoming identities
+/// differ. The adapter runs that check even for pending physical deletions and
+/// rechecks the live target before applying fields or accepting a change tag.
+/// Quarantining an inbound record also blocks outgoing mutations of that name
+/// in the same transport namespace until inbound reconciliation resolves it.
+public protocol BigSyncInboundSemanticIdentityValidating:
+    BigSyncInboundSemanticRecordValidating, BigSyncInboundSemanticReplacementValidating {}
+
+struct BigSyncPendingDeletionIdentityUnavailable: BigSyncInboundSemanticValidationFailure {
+    let bigSyncValidationCode = "pending-deletion-identity-unavailable"
+}
+
+struct BigSyncAmbiguousIdentityDeletion: BigSyncInboundSemanticValidationFailure {
+    static let validationCode = "ambiguous-physical-deletion-identity"
+    var bigSyncValidationCode: String { Self.validationCode }
+}
+
 /// Missing local authority is retryable, not proof of corrupt remote data.
 public struct BigSyncSemanticAdmissionUnavailable: Error, Equatable, Sendable {
     public let entityType: String

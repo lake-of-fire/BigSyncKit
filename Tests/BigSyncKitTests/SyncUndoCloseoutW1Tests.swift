@@ -141,7 +141,7 @@ final class SyncUndoCloseoutW1Tests: XCTestCase {
         realmFixtureOwner.ownDirectory(directory)
         var target = Realm.Configuration()
         target.fileURL = directory.appendingPathComponent("target.realm")
-        target.objectTypes = [W1ContractNote.self, W1RetainedArticle.self,
+        target.objectTypes = [W1ContractNote.self, W1VersionedNote.self, W1AddressRow.self, W1RetainedArticle.self,
             W1LegacyRetainedArticle.self, W1UploadSnapshotRow.self, BigSyncPendingMutation.self]
         if enableRecordRebasing {
             BigSyncMutationPolicy.enableRecordRebasing(in: &target)

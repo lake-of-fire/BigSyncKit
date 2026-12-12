@@ -536,6 +536,12 @@ extension CloudKitSynchronizer {
 
             addMetadata(to: records)
             try await revalidateActiveRunContext(for: attemptID)
+            // An acceptance lookup or account check may have outlived the
+            // user's permission to transmit this particular note.
+            if let verifier = adapter as? any CurrentMutationValidatingAdapter {
+                try verifier.validateCurrentUploadTargets(prepared)
+                try checkSynchronizationAttempt(attemptID)
+            }
             let mutationContext = activeRunContext
             let mutationResults: CloudKitRecordMutationResults
             do {
@@ -811,6 +817,100 @@ extension CloudKitSynchronizer {
         try await completion(operationError)
     }
 
+    private struct CheckedDeletions {
+        let prepared: [PreparedRecordDeletion]
+        var admittedRecords = [CKRecord.ID: CKRecord]()
+        var quarantined = [String]()
+
+        func reportQuarantines() throws {
+            if !quarantined.isEmpty {
+                throw BigSyncSemanticUploadConflictError(recordNames: quarantined.sorted())
+            }
+        }
+    }
+
+    @BigSyncBackgroundActor
+    private func checkDeletionIdentities(
+        _ prepared: [PreparedRecordDeletion], adapter: ModelAdapter, attemptID: UUID
+    ) async throws -> CheckedDeletions {
+        let guarded = prepared.filter { $0.identityRecordType != nil }
+        guard !guarded.isEmpty else { return .init(prepared: prepared) }
+        guard let lookup = recordStore as? any CloudKitRecordFetching,
+              let verifier = adapter as? any CurrentMutationValidatingAdapter else {
+            throw BigSyncSemanticAdmissionUnavailable(entityType: guarded[0].identityRecordType ?? "")
+        }
+        // An offline create followed by a local delete may have never seen
+        // the record occupying its shortened key. Check the actual payload
+        // before sending an ID. CloudKit does not offer a conditional delete.
+        let ids = guarded.map(\.recordID)
+        try await revalidateActiveRunContext(for: attemptID)
+        let fetched = try await lookup.fetchRecords(with: ids)
+        try checkSynchronizationAttempt(attemptID)
+        let results = validatedMutationResults(fetched,
+            expected: guarded.map { ($0.recordID, $0.identityRecordType) }, successRecord: { $0 })
+        let failures = returnedMutationFailures(in: results, for: ids)
+        try await revalidateMutationResultContext(for: attemptID, preserving: failures)
+        var missing = Set<CKRecord.ID>()
+        var live = [CKRecord]()
+        var unresolved = [CKRecord.ID: NSError]()
+        for id in ids {
+            guard let result = results[id] else { throw CocoaError(.coderValueNotFound) }
+            switch result {
+            case .success(let record):
+                if compatibilityVersion > 0,
+                   let version = record[cloudKitSynchronizerModelCompatibilityVersionKey] as? Int,
+                   version > compatibilityVersion {
+                    unresolved[id] = SyncError.higherModelVersionFound as NSError
+                } else {
+                    live.append(record)
+                }
+            case .failure(let error):
+                let ns = error as NSError
+                if ns.domain == CKErrorDomain, ns.code == CKError.unknownItem.rawValue,
+                   mutationFailureAllowsImmediateRepair(ns) {
+                    missing.insert(id)
+                } else {
+                    unresolved[id] = ns
+                }
+            }
+        }
+        try checkSynchronizationAttempt(attemptID)
+        guard unresolved.isEmpty else { throw partialMutationError(unresolved) }
+        var quarantined = Set<CKRecord.ID>()
+        var admittedRecords = [CKRecord.ID: CKRecord]()
+        if !live.isEmpty {
+            // The deleted-locally branch performs semantic admission and
+            // persists collisions in the usual account-scoped quarantine.
+            let matches = guarded.filter { !missing.contains($0.recordID) }
+            try verifier.validateCurrentDeletionTargets(matches, admittedRecords: nil)
+            try checkSynchronizationAttempt(attemptID)
+            let outcomes = try await adapter.saveChanges(in: live, forceSave: false)
+            try checkSynchronizationAttempt(attemptID)
+            try validateInboundLiveResults(outcomes, records: live)
+            for (index, outcome) in outcomes.enumerated() {
+                let item = matches[index]
+                if case .quarantined = outcome.disposition {
+                    quarantined.insert(item.recordID)
+                    continue
+                }
+                guard case let .preservedPendingLocal(generation) = outcome.disposition,
+                      generation == item.generation else {
+                    throw RealmSwiftInboundTargetChangedError(recordName: item.recordID.recordName)
+                }
+                admittedRecords[item.recordID] = live[index]
+            }
+        }
+        if !missing.isEmpty {
+            // A miss settles only the prepared generation. Sending an ID for
+            // an empty slot could erase a peer created after the lookup.
+            try await revalidateActiveRunContext(for: attemptID)
+            try await adapter.didDelete(recordIDs: ids.filter(missing.contains), matchingPreparedDeletions: prepared)
+            try checkSynchronizationAttempt(attemptID)
+        }
+        return .init(prepared: prepared.filter { !missing.contains($0.recordID) && !quarantined.contains($0.recordID) },
+                     admittedRecords: admittedRecords, quarantined: quarantined.map(\.recordName))
+    }
+
     @BigSyncBackgroundActor
     private func drainRecordDeletionsUsingAsyncStore(
         adapter: ModelAdapter,
@@ -822,22 +922,45 @@ extension CloudKitSynchronizer {
         while true {
             try checkSynchronizationAttempt(attemptID)
             let requestedBatchSize = min(batchSize, sizeLimitCeiling ?? batchSize)
-            let prepared = try await adapter.preparedRecordDeletions(
+            let selected = try await adapter.preparedRecordDeletions(
                 limit: requestedBatchSize,
                 restrictedToEntityType: restrictedToEntityType
             )
             try checkSynchronizationAttempt(attemptID)
-            guard !prepared.isEmpty else { return }
+            guard !selected.isEmpty else { return }
             lastUploadPerformedMutations = true
 
-            let recordIDs = prepared.map(\.recordID)
-            try validatePreparedMutationRecordIDs(recordIDs, in: adapter.recordZoneID)
+            try validatePreparedMutationRecordIDs(selected.map(\.recordID), in: adapter.recordZoneID)
             try checkSynchronizationAttempt(attemptID)
+            let checked: CheckedDeletions
+            do {
+                checked = try await checkDeletionIdentities(selected, adapter: adapter, attemptID: attemptID)
+            } catch {
+                try checkSynchronizationAttempt(attemptID)
+                guard try retrySmallerMutationBatch(
+                    after: error, attemptedCount: selected.count, requestedBatchSize: requestedBatchSize,
+                    ceiling: &sizeLimitCeiling, for: attemptID
+                ) else { throw error }
+                try await revalidateActiveRunContext(for: attemptID, preserving: error)
+                continue
+            }
+            try checkSynchronizationAttempt(attemptID)
+            let prepared = checked.prepared
+            guard !prepared.isEmpty else {
+                try checked.reportQuarantines()
+                continue
+            }
+            let recordIDs = prepared.map(\.recordID)
             let generations = prepared.reduce(into: [String: String]()) {
                 guard let generation = $1.generation else { return }
                 $0[$1.recordID.recordName] = generation
             }
             try await revalidateActiveRunContext(for: attemptID)
+            if prepared.contains(where: { $0.identityRecordType != nil }),
+               let verifier = adapter as? any CurrentMutationValidatingAdapter {
+                try verifier.validateCurrentDeletionTargets(prepared, admittedRecords: checked.admittedRecords)
+                try checkSynchronizationAttempt(attemptID)
+            }
             let mutationContext = activeRunContext
             let mutationResults: CloudKitRecordMutationResults
             do {
@@ -1033,6 +1156,7 @@ extension CloudKitSynchronizer {
                 }
                 throw error
             }
+            try checked.reportQuarantines()
             let handledFailures = conflictedRecordsByID.count
             if sizeLimitCeiling == nil, handledFailures == 0,
                recordIDs.count >= requestedBatchSize {

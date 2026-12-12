@@ -756,7 +756,8 @@ final class HotfixCollectionSafetyTests: XCTestCase {
             for object: Object,
             prefix: String,
             includeSkippedProperties: Bool,
-            includeSkippedFlag: Bool
+            includeSkippedFlag: Bool,
+            preservedFields: [String] = []
         ) -> String {
             let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
             var parts = [
@@ -769,7 +770,7 @@ final class HotfixCollectionSafetyTests: XCTestCase {
                 "independent",
                 "semantic-metadata",
                 "preserve",
-            ]
+            ] + preservedFields
             for property in object.objectSchema.properties
                 .filter({ includeSkippedProperties || !skipped.contains($0.name) })
                 .sorted(by: { $0.name < $1.name }) {
@@ -815,6 +816,17 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         XCTAssertTrue(noSkipCompiled.acceptsBaselineSignature(noSkipV1))
         XCTAssertFalse(noSkipCompiled.acceptsBaselineSignature(String(repeating: "a", count: 64)))
         XCTAssertFalse(noSkipCompiled.acceptsBaselineSignature("old-codec"))
+
+        let note = W1VersionedNote()
+        let versioned = try XCTUnwrap(try BigSyncCompiledRecordContract.compile(note))
+        let previous = referenceHash(for: note, prefix: "bigsync-record-contract-v2",
+                                     includeSkippedProperties: false, includeSkippedFlag: true,
+                                     preservedFields: ["text"])
+        XCTAssertNotEqual(versioned.signature, previous)
+        XCTAssertTrue(versioned.acceptsBaselineSignature(previous))
+        XCTAssertFalse(versioned.acceptsBaselineSignature(referenceHash(
+            for: note, prefix: "bigsync-record-contract-v2",
+            includeSkippedProperties: false, includeSkippedFlag: true)))
 
         let skippedObject = HotfixContractSkippedModel()
         let skippedCompiled = try XCTUnwrap(try BigSyncCompiledRecordContract.compile(skippedObject))

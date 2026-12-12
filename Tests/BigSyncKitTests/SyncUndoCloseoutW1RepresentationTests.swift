@@ -677,6 +677,7 @@ actor W1ScriptedTransport: CloudKitRecordStore, CloudKitRecordFetching,
     let servesZonePages: Bool
     var missingFirstSave: Bool
     var afterFirstSave: (@Sendable () async throws -> Void)?
+    var onFirstLookup: (@Sendable () async throws -> Void)?
     var calls = [Call]()
     var lookupCount = 0
     var storage = [CKRecord.ID: Data]()
@@ -684,9 +685,11 @@ actor W1ScriptedTransport: CloudKitRecordStore, CloudKitRecordFetching,
     var fetchedZoneCursorBytes = [Data?]()
 
     init(missingFirstSave: Bool = false, servesZonePages: Bool = false,
+         onFirstLookup: (@Sendable () async throws -> Void)? = nil,
          afterFirstSave: (@Sendable () async throws -> Void)? = nil) {
         self.missingFirstSave = missingFirstSave
         self.servesZonePages = servesZonePages
+        self.onFirstLookup = onFirstLookup
         self.afterFirstSave = afterFirstSave
     }
     func history() -> [Call] { calls }
@@ -700,6 +703,7 @@ actor W1ScriptedTransport: CloudKitRecordStore, CloudKitRecordFetching,
     }
     func fetchRecords(with recordIDs: [CKRecord.ID]) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
         lookupCount += 1
+        if lookupCount == 1 { try await onFirstLookup?() }
         return try Dictionary(uniqueKeysWithValues: recordIDs.map { id in
             if let bytes = storage[id] { return (id, .success(try BigSyncRecordPayload.decode(bytes))) }
             return (id, .failure(CKError(.unknownItem)))

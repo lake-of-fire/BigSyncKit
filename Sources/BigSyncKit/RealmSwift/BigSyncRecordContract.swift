@@ -8,6 +8,9 @@ import RealmSwift
 public enum BigSyncRecordDeletionBehavior: String, Sendable {
     case physical
     case retained
+    /// Single-use UUID notes save a blank-text tombstone under the accepted
+    /// change tag. Older clients may still physically remove the record.
+    case versionedNote
 }
 
 /// One immutable description shared by authoring, inbound comparison, upload
@@ -77,9 +80,13 @@ public enum BigSyncRecordContractError: Error, Equatable {
 /// These predicates do not inspect a tracking state or a mutation generation.
 /// Queue transitions cannot change a model's deletion representation.
 enum BigSyncRecordLifecycle {
+    static func usesVersionedNoteDeletion(_ type: Object.Type) -> Bool {
+        (type as? BigSyncRecordContractProviding.Type)?.bigSyncRecordContract.deletion == .versionedNote
+    }
+
     static func retainsTombstone(_ type: Object.Type) -> Bool {
-        if (type as? BigSyncRecordContractProviding.Type)?
-            .bigSyncRecordContract.deletion == .retained { return true }
+        if let contract = (type as? BigSyncRecordContractProviding.Type)?.bigSyncRecordContract,
+           contract.deletion != .physical { return true }
         guard type is BigSyncRetainsSyncedTombstone.Type else { return false }
         return (type.init() as? BigSyncRetainsSyncedTombstone)?.retainsSyncedTombstone == true
     }
@@ -186,15 +193,22 @@ struct BigSyncCompiledRecordContract: Sendable {
             // Reusable retained identities require an explicit lifetime order.
             throw BigSyncRecordContractError.invalidDeclaration(name)
         }
-        if !contract.preserveConflictingFields.isEmpty {
-            guard object.objectSchema.primaryKeyProperty?.type == .UUID,
-                  contract.policy == .independentFields,
-                  contract.deletion == .physical else {
+        if contract.deletion == .versionedNote {
+            guard object is ChangeMetadataRecordable, fields.contains("isDeleted"),
+                  contract.preserveConflictingFields == ["text"],
+                  let text = object.objectSchema.properties.first(where: { $0.name == "text" }),
+                  text.type == .string, !text.isOptional, !text.isArray, !text.isMap, !text.isSet else {
                 throw BigSyncRecordContractError.invalidDeclaration(name)
             }
         }
-        var contractBodyParts = [name, contract.deletion.rawValue]
-        contractBodyParts += contract.incomingRepresentation.signatureParts
+        if !contract.preserveConflictingFields.isEmpty {
+            guard object.objectSchema.primaryKeyProperty?.type == .UUID,
+                  contract.policy == .independentFields,
+                  contract.deletion != .retained else {
+                throw BigSyncRecordContractError.invalidDeclaration(name)
+            }
+        }
+        var contractBodyParts = contract.incomingRepresentation.signatureParts
         switch contract.policy {
         case .disabled: contractBodyParts.append("disabled")
         case .atomicRecord: contractBodyParts.append("atomic")
@@ -219,9 +233,10 @@ struct BigSyncCompiledRecordContract: Sendable {
         func hashSignature(
             versionPrefix: String,
             includeSkippedProperties: Bool,
-            includeSkippedFlag: Bool
+            includeSkippedFlag: Bool,
+            deletion: BigSyncRecordDeletionBehavior
         ) -> String {
-            var allParts = [versionPrefix] + contractBodyParts
+            var allParts = [versionPrefix, name, deletion.rawValue] + contractBodyParts
             for property in object.objectSchema.properties
                 .filter({ includeSkippedProperties || !skipped.contains($0.name) })
                 .sorted(by: { $0.name < $1.name }) {
@@ -242,35 +257,26 @@ struct BigSyncCompiledRecordContract: Sendable {
             }
             return hash.finalize().map { String(format: "%02x", $0) }.joined()
         }
-        let filteredSignature = hashSignature(
-            versionPrefix: "bigsync-record-contract-v2",
-            includeSkippedProperties: false,
-            includeSkippedFlag: true
-        )
-        var legacySignatures = Set<String>()
-        // Exact pre-08694fc `v2` signature (all properties + skipped flag).
-        legacySignatures.insert(hashSignature(
-            versionPrefix: "bigsync-record-contract-v2",
-            includeSkippedProperties: true,
-            includeSkippedFlag: true
-        ))
-        // `v2` filtered signature without the per-property skipped flag.
-        legacySignatures.insert(hashSignature(
-            versionPrefix: "bigsync-record-contract-v2",
-            includeSkippedProperties: false,
-            includeSkippedFlag: false
-        ))
-        // Transitional `v1` signatures emitted by `08694fc` (filtered & unfiltered).
-        legacySignatures.insert(hashSignature(
-            versionPrefix: "bigsync-record-contract-v1",
-            includeSkippedProperties: false,
-            includeSkippedFlag: false
-        ))
-        legacySignatures.insert(hashSignature(
-            versionPrefix: "bigsync-record-contract-v1",
-            includeSkippedProperties: true,
-            includeSkippedFlag: false
-        ))
+        func signatures(_ deletion: BigSyncRecordDeletionBehavior) -> [String] {
+            func hash(_ version: String, skipped: Bool, flag: Bool) -> String {
+                hashSignature(versionPrefix: "bigsync-record-contract-" + version,
+                              includeSkippedProperties: skipped, includeSkippedFlag: flag,
+                              deletion: deletion)
+            }
+            return [hash("v2", skipped: false, flag: true),
+                    hash("v2", skipped: true, flag: true),
+                    hash("v2", skipped: false, flag: false),
+                    hash("v1", skipped: false, flag: false),
+                    hash("v1", skipped: true, flag: false)]
+        }
+        let current = signatures(contract.deletion)
+        let filteredSignature = current[0]
+        var legacySignatures = Set(current.dropFirst())
+        // Only the lifecycle changed. Released live notes and their staged
+        // saves have exactly the same representation and comparison fields.
+        if contract.deletion == .versionedNote {
+            legacySignatures.formUnion(signatures(.physical))
+        }
         legacySignatures.remove(filteredSignature)
         return Self(
             declaration: contract,

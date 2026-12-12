@@ -190,29 +190,60 @@ public enum InboundDeletionDisposition: Sendable, Equatable {
     case ignoredExplicitAuthority
 }
 
+struct InboundIdentityQuarantineEvidence: Sendable, Equatable {
+    struct Observation: Sendable, Equatable {
+        let lineageID: String
+        let importRunIdentifier: String
+    }
+
+    let cancellationGeneration: UInt64
+    let currentObservationIdentifier: String?
+    let priorUnreceiptedObservations: [Observation]
+}
+
 public struct InboundLiveResult: Sendable, Equatable {
     public let event: InboundEventIdentity
     public let disposition: InboundLiveDisposition
+    let identityQuarantineEvidence: InboundIdentityQuarantineEvidence?
 
     public init(
         event: InboundEventIdentity,
         disposition: InboundLiveDisposition
     ) {
+        self.init(event: event, disposition: disposition, identityQuarantineEvidence: nil)
+    }
+
+    init(
+        event: InboundEventIdentity,
+        disposition: InboundLiveDisposition,
+        identityQuarantineEvidence: InboundIdentityQuarantineEvidence?
+    ) {
         self.event = event
         self.disposition = disposition
+        self.identityQuarantineEvidence = identityQuarantineEvidence
     }
 }
 
 public struct InboundDeletionResult: Sendable, Equatable {
     public let event: InboundEventIdentity
     public let disposition: InboundDeletionDisposition
+    let identityQuarantineEvidence: InboundIdentityQuarantineEvidence?
 
     public init(
         event: InboundEventIdentity,
         disposition: InboundDeletionDisposition
     ) {
+        self.init(event: event, disposition: disposition, identityQuarantineEvidence: nil)
+    }
+
+    init(
+        event: InboundEventIdentity,
+        disposition: InboundDeletionDisposition,
+        identityQuarantineEvidence: InboundIdentityQuarantineEvidence?
+    ) {
         self.event = event
         self.disposition = disposition
+        self.identityQuarantineEvidence = identityQuarantineEvidence
     }
 }
 
@@ -680,11 +711,20 @@ public struct PreparedRecordDeletion: Sendable {
     public let recordID: CKRecord.ID
     public let generation: String?
     let evidence: BigSyncPreparedDeletionEvidence?
+    let identityRecordType: String?
 
     public init(recordID: CKRecord.ID, generation: String?) {
         self.recordID = recordID
         self.generation = generation
         self.evidence = nil
+        self.identityRecordType = nil
+    }
+
+    init(recordID: CKRecord.ID, generation: String, identityRecordType: String) {
+        self.recordID = recordID
+        self.generation = generation
+        self.evidence = nil
+        self.identityRecordType = identityRecordType
     }
 
     init(recordID: CKRecord.ID, generation: String,
@@ -692,7 +732,19 @@ public struct PreparedRecordDeletion: Sendable {
         self.recordID = recordID
         self.generation = generation
         self.evidence = evidence
+        self.identityRecordType = nil
     }
+}
+
+/// A lookup can outlive a tombstone. Only the original, still-deleted local
+/// object may authorize a physical deletion after the full identity check.
+protocol CurrentMutationValidatingAdapter: ModelAdapter {
+    @BigSyncBackgroundActor
+    func validateCurrentUploadTargets(_ prepared: [PreparedRecordUpload]) throws
+
+    @BigSyncBackgroundActor
+    func validateCurrentDeletionTargets(_ prepared: [PreparedRecordDeletion],
+                                        admittedRecords: [CKRecord.ID: CKRecord]?) throws
 }
 
 // Terminal receipts need a synchronous view of adapter-owned durable work after

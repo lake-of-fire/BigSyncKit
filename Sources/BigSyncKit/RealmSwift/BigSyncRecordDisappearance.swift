@@ -120,7 +120,7 @@ extension RealmSwiftAdapter {
             guard recordID.zoneID == recordZoneID,
                   recordID.recordName.hasPrefix(type.className() + "."),
                   let contract = try BigSyncCompiledRecordContract.compile(type.init()),
-                  contract.declaration.deletion == .physical else {
+                  contract.declaration.deletion != .retained else {
                 throw BigSyncRecordContractError.unexpectedPhysicalDeletion(recordID.recordName)
             }
             let name = recordID.recordName
@@ -207,7 +207,7 @@ extension RealmSwiftAdapter {
                 } else {
                     // This path committed an admitted remote tombstone, not a
                     // successful acknowledgement of some unobserved local edit.
-                    guard object == nil || object.map(BigSyncRecordLifecycle.isPhysicalDeletion) == true else {
+                    guard object == nil || (object as? SoftDeletable)?.isDeleted == true else {
                         throw BigSyncRecordRebaseError.inconsistentReceipt(name)
                     }
                     entity.entityState = .deletedRemotely

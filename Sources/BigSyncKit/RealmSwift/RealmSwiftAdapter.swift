@@ -120,6 +120,7 @@ enum RealmSwiftInboundPageCommitError: Error, Equatable {
     case receiptCursorMismatch
     case missingQuarantineBacking(lineageID: String)
     case quarantineEventMismatch(lineageID: String)
+    case quarantineObservationChanged(lineageID: String)
     case deferredRelationshipBackingMismatch(
         recordName: String,
         expectedCount: Int,
@@ -1174,6 +1175,80 @@ public final class RealmSwiftAdapter:
                     == replicaActivationIdentifier
                 && $0.changeFeedEpoch == changeFeedEpoch
         }
+    }
+
+    @BigSyncBackgroundActor
+    private func activeIdentityQuarantines(in tracking: Realm) -> Results<BigSyncInboundSemanticQuarantine> {
+        let ambiguousDeletion = BigSyncAmbiguousIdentityDeletion.validationCode
+        return activeInboundSemanticQuarantines(
+            accountScopeIdentifier: activeAccountScopeIdentifier,
+            in: tracking
+        ).where { $0.eventKind == "live" || $0.validationCode == ambiguousDeletion }
+    }
+
+    @BigSyncBackgroundActor
+    private func identityQuarantinedRecordNames(in tracking: Realm) -> Set<String> {
+        Set(activeIdentityQuarantines(in: tracking).lazy.filter {
+            self.realmObjectClass(name: $0.entityType) is BigSyncInboundSemanticIdentityValidating.Type
+        }.map(\.recordName))
+    }
+
+    @BigSyncBackgroundActor
+    private func unreceiptedIdentityObservations(
+        for recordNames: [String], in tracking: Realm
+    ) -> [String: [InboundIdentityQuarantineEvidence.Observation]] {
+        guard !recordNames.isEmpty else { return [:] }
+        var observations = [String: [InboundIdentityQuarantineEvidence.Observation]]()
+        for row in activeIdentityQuarantines(in: tracking).where({
+            $0.recordName.in(recordNames) && $0.committedPageSequence == 0
+        }) where !row.importRunIdentifier.isEmpty
+            && row.committedPageReceiptID.isEmpty && row.committedPageOutcomeDigestHex.isEmpty {
+            guard realmObjectClass(name: row.entityType) is BigSyncInboundSemanticIdentityValidating.Type else { continue }
+            observations[row.recordName, default: []].append(.init(
+                lineageID: row.lineageID, importRunIdentifier: row.importRunIdentifier
+            ))
+        }
+        return observations
+    }
+
+    @BigSyncBackgroundActor
+    private func identityQuarantineEvidence(
+        entityType: String,
+        currentObservationIdentifier: String?,
+        priorObservations: [InboundIdentityQuarantineEvidence.Observation]
+    ) -> InboundIdentityQuarantineEvidence? {
+        guard currentObservationIdentifier != nil || !priorObservations.isEmpty,
+              realmObjectClass(name: entityType) is BigSyncInboundSemanticIdentityValidating.Type else { return nil }
+        return .init(
+            cancellationGeneration: cancellationGeneration,
+            currentObservationIdentifier: currentObservationIdentifier,
+            priorUnreceiptedObservations: priorObservations
+        )
+    }
+
+    @BigSyncBackgroundActor
+    private func inboundLiveResult(
+        for record: CKRecord,
+        ordinal: Int,
+        disposition: InboundLiveDisposition,
+        importRunIdentifier: String,
+        priorObservations: [InboundIdentityQuarantineEvidence.Observation]
+    ) -> InboundLiveResult {
+        let currentObservation: String?
+        if case .quarantined = disposition {
+            currentObservation = importRunIdentifier
+        } else {
+            currentObservation = nil
+        }
+        return .init(
+            event: .init(ordinal: ordinal, entityType: record.recordType, recordID: record.recordID),
+            disposition: disposition,
+            identityQuarantineEvidence: identityQuarantineEvidence(
+                entityType: record.recordType,
+                currentObservationIdentifier: currentObservation,
+                priorObservations: priorObservations
+            )
+        )
     }
 
     @BigSyncBackgroundActor
@@ -3363,7 +3438,7 @@ public final class RealmSwiftAdapter:
             SyncedEntityState.deletedLocally.rawValue,
         ]
         let ownedEntityTypes = ownedEntityTypeNames.sorted()
-        let results = transportEligiblePendingEntities(
+        let pending = transportEligiblePendingEntities(
             realm.objects(SyncedEntity.self).where {
                 $0.state.in(pendingStates)
                     && $0.entityType.in(ownedEntityTypes)
@@ -3372,10 +3447,12 @@ public final class RealmSwiftAdapter:
         // The common idle path only needs to prove that the indexed result is
         // still empty. Avoid recomputing its exact cardinality at every no-op
         // import, acknowledgement, and terminal callback.
-        if hasChangesCount == 0, results.first == nil {
+        if hasChangesCount == 0, pending.first == nil {
             hasChanges = false
             return
         }
+        let quarantinedNames = Array(identityQuarantinedRecordNames(in: realm))
+        let results = quarantinedNames.isEmpty ? pending : pending.where { !$0.identifier.in(quarantinedNames) }
         let count: Int
         if accountScopePropertyByClassName.isEmpty {
             count = results.count
@@ -6604,9 +6681,9 @@ public final class RealmSwiftAdapter:
             SyncedEntityState.changed.rawValue,
             SyncedEntityState.deletedLocally.rawValue,
         ]
-        let pendingEntities = transportEligiblePendingEntities(
-            committedRealmReadSnapshot(in: persistenceRealm).objects(SyncedEntity.self)
-        )
+        let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
+        let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
+        let pendingEntities = transportEligiblePendingEntities(trackingSnapshot.objects(SyncedEntity.self))
         for entityType in priorityEntityTypeNames {
             guard isOwnedEntityType(entityType) else { continue }
             let targetSnapshot = realmProvider?.targetReaderRealmPerSchemaName[entityType]
@@ -6614,7 +6691,8 @@ public final class RealmSwiftAdapter:
             if pendingEntities.where({
                 $0.state.in(pendingStates) && $0.entityType == entityType
             }).contains(where: { entity in
-                !recordIsBlocked(entity.identifier, entityType: entity.entityType,
+                !quarantinedNames.contains(entity.identifier)
+                    && !recordIsBlocked(entity.identifier, entityType: entity.entityType,
                     targetReadSnapshot: targetSnapshot)
             }) {
                 return entityType
@@ -6639,6 +6717,7 @@ public final class RealmSwiftAdapter:
         // A reentrant owner may hold a provisional write on the shared
         // tracking handle. Selection and generation capture share one durable cut.
         let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
+        let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
         let allResults = transportEligiblePendingEntities(
             trackingSnapshot.objects(SyncedEntity.self)
         )
@@ -6652,7 +6731,9 @@ public final class RealmSwiftAdapter:
         }
         // Keep the selected identifiers at the same committed tracking version
         // while missing-target recovery or contract preparation may suspend.
-        let candidateIdentifiers = Array(results.map(\.identifier))
+        let candidateIdentifiers = results.compactMap { entity in
+            quarantinedNames.contains(entity.identifier) ? nil : entity.identifier
+        }
         var resultArray = [PreparedRecordUpload]()
         var includedEntityIDs = Set<String>()
 
@@ -7388,7 +7469,10 @@ public final class RealmSwiftAdapter:
                        syncable.needsSyncToAppServer {
                         continue
                     }
-                    guard !BigSyncRecordLifecycle.retainsTombstone(objectClass) else { continue }
+                    // A legacy device can still physically delete a note. Only
+                    // that confirmed disappearance reaches deletedRemotely.
+                    guard !BigSyncRecordLifecycle.retainsTombstone(objectClass)
+                            || BigSyncRecordLifecycle.usesVersionedNoteDeletion(objectClass) else { continue }
                     targetRealm.delete(object)
                     committedRecordNames.insert(deletion.recordName)
                 }
@@ -7471,6 +7555,7 @@ public final class RealmSwiftAdapter:
         let importRunIdentifier = UUID().uuidString
         var dispositionsByRecordName = [String: InboundLiveDisposition]()
         var semanticQuarantines = [BigSyncInboundSemanticQuarantine]()
+        var priorIdentityObservations = [String: [InboundIdentityQuarantineEvidence.Observation]]()
 
         for chunk in records.chunks(ofCount: 200) {
             var readerRealmsForChunk = [String: Realm]()
@@ -7486,6 +7571,17 @@ public final class RealmSwiftAdapter:
             for targetReaderRealm in readerRealmsForChunk.values {
                 await refreshTargetRealmPreservingEvidenceCache(targetReaderRealm)
                 try validateOwner()
+            }
+
+            let identityRecordNames = chunk.compactMap { record in
+                realmObjectClass(name: record.recordType) is BigSyncInboundSemanticIdentityValidating.Type
+                    ? record.recordID.recordName : nil
+            }
+            if !identityRecordNames.isEmpty {
+                let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
+                priorIdentityObservations.merge(
+                    unreceiptedIdentityObservations(for: identityRecordNames, in: trackingSnapshot)
+                ) { current, _ in current }
             }
 
             for record in chunk {
@@ -7508,6 +7604,10 @@ public final class RealmSwiftAdapter:
                     BigSyncInboundSemanticRecordValidating.Type
                 let replacementValidatingType = objectClass as?
                     BigSyncInboundSemanticReplacementValidating.Type
+                if objectClass is BigSyncInboundSemanticIdentityValidating.Type,
+                   record.recordID.zoneID != recordZoneID {
+                    throw BigSyncRecordRebaseError.inconsistentReceipt(record.recordID.recordName)
+                }
                 guard recordValidatingType != nil
                         || replacementValidatingType != nil else {
                     dispositionsByRecordName[record.recordID.recordName] =
@@ -7586,15 +7686,11 @@ public final class RealmSwiftAdapter:
         }
         try validateOwner()
         return records.enumerated().map { ordinal, record in
-            InboundLiveResult(
-                event: InboundEventIdentity(
-                    ordinal: ordinal,
-                    entityType: record.recordType,
-                    recordID: record.recordID
-                ),
-                disposition: dispositionsByRecordName[
-                    record.recordID.recordName
-                ] ?? .ignoredExplicitAuthority
+            inboundLiveResult(
+                for: record, ordinal: ordinal,
+                disposition: dispositionsByRecordName[record.recordID.recordName] ?? .ignoredExplicitAuthority,
+                importRunIdentifier: importRunIdentifier,
+                priorObservations: priorIdentityObservations[record.recordID.recordName] ?? []
             )
         }
     }
@@ -7615,7 +7711,8 @@ public final class RealmSwiftAdapter:
             )
         } catch {
             try BigSyncInboundValidationErrors.rethrowNonSemantic(error)
-            guard pendingGeneration != nil, let existingObject,
+            guard !(objectClass is BigSyncInboundSemanticIdentityValidating.Type),
+                  pendingGeneration != nil, let existingObject,
                   let predecessorType = objectClass as?
                     BigSyncInboundPendingSemanticReplacementValidating.Type
             else { throw error }
@@ -7686,6 +7783,7 @@ public final class RealmSwiftAdapter:
         var semanticQuarantines = [BigSyncInboundSemanticQuarantine]()
         var dispositionsByRecordName = [String: InboundLiveDisposition]()
         var recordsWithDeferredRelationships = Set<String>()
+        var priorIdentityObservations = [String: [InboundIdentityQuarantineEvidence.Observation]]()
         let importRunIdentifier = UUID().uuidString
         try validateOwner()
 
@@ -7711,6 +7809,13 @@ public final class RealmSwiftAdapter:
             // one committed snapshot per chunk rather than refreshing/freezing
             // on every single record in the read-only loop.
             let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
+            let identityRecordNames = chunk.compactMap { record in
+                realmObjectClass(name: record.recordType) is BigSyncInboundSemanticIdentityValidating.Type
+                    ? record.recordID.recordName : nil
+            }
+            priorIdentityObservations.merge(
+                unreceiptedIdentityObservations(for: identityRecordNames, in: trackingSnapshot)
+            ) { current, _ in current }
             var remoteRecreationClaims = Set<String>()
             for record in chunk {
                 try validateOwner()
@@ -7730,6 +7835,10 @@ public final class RealmSwiftAdapter:
                     dispositionsByRecordName[record.recordID.recordName] =
                         .ignoredExplicitAuthority
                     continue
+                }
+                let validatesIdentity = objectClass is BigSyncInboundSemanticIdentityValidating.Type
+                if validatesIdentity, record.recordID.zoneID != recordZoneID {
+                    throw BigSyncRecordRebaseError.inconsistentReceipt(record.recordID.recordName)
                 }
                 if objectClass is BigSyncRecordContractProviding.Type {
                     guard recordRebaseContext != nil,
@@ -7799,7 +7908,8 @@ public final class RealmSwiftAdapter:
                     // Declared lifetime models must reach the same final target-
                     // transaction comparison before and after deletion forwarding.
                     let reconsidersDeletion = try shouldRebaseTrackedDeletion(syncedEntity)
-                    if (syncedEntity.entityState != .deletedLocally || reconsidersDeletion)
+                    let preservesTrackedDeletion = syncedEntity.entityState == .deletedLocally && !reconsidersDeletion
+                    if (!preservesTrackedDeletion || validatesIdentity)
                         && syncedEntity.entityType != "CKShare" {
                         if syncedEntity.entityState == .deletedRemotely {
                             // Claim this identity durably before the next
@@ -7847,6 +7957,10 @@ public final class RealmSwiftAdapter:
                         if objectClass is
                             BigSyncInboundSemanticReplacementValidating.Type {
                             do {
+                                if validatesIdentity, preservesTrackedDeletion,
+                                   existingObject == nil || expectedMutationGeneration == nil {
+                                    throw BigSyncPendingDeletionIdentityUnavailable()
+                                }
                                 semanticReplacementDisposition =
                                     try self.semanticReplacementDisposition(
                                         for: record,
@@ -7881,6 +7995,12 @@ public final class RealmSwiftAdapter:
                         } else {
                             semanticReplacementDisposition =
                                 .applyIncomingRecord
+                        }
+                        if preservesTrackedDeletion {
+                            dispositionsByRecordName[syncedEntity.identifier] = .preservedPendingLocal(
+                                generation: syncedEntity.pendingGeneration ?? ""
+                            )
+                            continue
                         }
                         let expectedModifiedAt =
                             (existingObject as? ChangeMetadataRecordable)?
@@ -8036,7 +8156,8 @@ public final class RealmSwiftAdapter:
                                 appliedRecordNames: Set<String>,
                                 preservedDispositionsByRecordName:
                                     [String: InboundLiveDisposition],
-                                retiredPendingGenerations: [String: String]
+                                retiredPendingGenerations: [String: String],
+                                identityQuarantines: [BigSyncInboundSemanticQuarantine]
                             ) in
                             try validateOwner()
                             var relationshipRequests =
@@ -8045,8 +8166,9 @@ public final class RealmSwiftAdapter:
                             var preservedDispositionsByRecordName =
                                 [String: InboundLiveDisposition]()
                             var retiredPendingGenerations = [String: String]()
+                            var identityQuarantines = [BigSyncInboundSemanticQuarantine]()
                             guard realmProvider.targetReaderRealms != nil else {
-                                return ([], [], [:], [:])
+                                return ([], [], [:], [:], [])
                             }
                             var candidatesByRealm = [
                                 String: (
@@ -8124,7 +8246,24 @@ public final class RealmSwiftAdapter:
                                         // committed after selection. No field merge or clock
                                         // is involved in these model-owned dispositions.
                                         let replacementDisposition: BigSyncInboundSemanticReplacementDisposition
-                                        if candidate.semanticReplacementDisposition == .preferIncomingRecord
+                                        if let identityType = candidate.objectType as? BigSyncInboundSemanticIdentityValidating.Type {
+                                            do {
+                                                replacementDisposition = try identityType.inboundSemanticReplacementDisposition(
+                                                    candidate.record, existingObject: object
+                                                )
+                                            } catch {
+                                                try BigSyncInboundValidationErrors.rethrowNonSemantic(error)
+                                                let quarantine = try self.inboundSemanticQuarantine(
+                                                    for: candidate.record,
+                                                    error: error,
+                                                    semanticScopeIdentifier: identityType.inboundSemanticQuarantineScopeIdentifier(candidate.record),
+                                                    importRunIdentifier: importRunIdentifier
+                                                )
+                                                identityQuarantines.append(quarantine)
+                                                preservedDispositionsByRecordName[candidate.syncedEntityID] = .quarantined(lineageID: quarantine.lineageID)
+                                                continue
+                                            }
+                                        } else if candidate.semanticReplacementDisposition == .preferIncomingRecord
                                             || candidate.semanticReplacementDisposition == .preferExistingObject {
                                             replacementDisposition = try self.semanticReplacementDisposition(
                                                 for: candidate.record,
@@ -8451,13 +8590,16 @@ public final class RealmSwiftAdapter:
                                 relationshipRequests,
                                 appliedRecordNames,
                                 preservedDispositionsByRecordName,
-                                retiredPendingGenerations
+                                retiredPendingGenerations,
+                                identityQuarantines
                             )
                     }()
                     try validateOwner()
                     let relationshipRequests = importResult.relationships
                     let appliedRecordNames = importResult.appliedRecordNames
                     let retiredPendingGenerations = importResult.retiredPendingGenerations
+                    let identityQuarantines = importResult.identityQuarantines
+                    let quarantinedNames = Set(identityQuarantines.map(\.recordName))
                     for (recordName, disposition) in importResult
                         .preservedDispositionsByRecordName {
                         dispositionsByRecordName[recordName] = disposition
@@ -8477,12 +8619,15 @@ public final class RealmSwiftAdapter:
                     try await _testBeforeImportedRecordPersistenceWrite?()
 #endif
                     let newEntitiesForChunk = chunk.compactMap {
-                        syncedEntitiesToCreate[$0.syncedEntityID]
+                        quarantinedNames.contains($0.syncedEntityID) ? nil : syncedEntitiesToCreate[$0.syncedEntityID]
                     }
                     try await persistenceRealm.asyncWritePreservingOwnership { [weak self] in
                         try validateOwner()
                         guard let self else { return }
                         try validateOwner()
+                        for quarantine in identityQuarantines {
+                            persistenceRealm.add(quarantine, update: .modified)
+                        }
                         for entity in newEntitiesForChunk {
                             // A journal forwarder can create or update this
                             // record after selection but before this write.
@@ -8498,6 +8643,7 @@ public final class RealmSwiftAdapter:
                         }
                         for (item, encodedFields) in zip(chunk, encodedSystemFields) {
                             try validateOwner()
+                            guard !quarantinedNames.contains(item.syncedEntityID) else { continue }
                             let syncedEntity: SyncedEntity
                             if let existing = persistenceRealm.object(
                                 ofType: SyncedEntity.self,
@@ -8562,9 +8708,9 @@ public final class RealmSwiftAdapter:
                         try validateOwner()
                     }
                     try validateOwner()
-                    for entity in newEntitiesForChunk {
+                    for item in chunk {
                         syncedEntitiesToCreate.removeValue(
-                            forKey: entity.identifier
+                            forKey: item.syncedEntityID
                         )
                     }
                     // Journal-enabled Realms never use the pre-journal
@@ -8573,14 +8719,13 @@ public final class RealmSwiftAdapter:
                     // entry can be released immediately. Failed publication
                     // deliberately retains the marker until redelivery.
                     for item in chunk {
-                        guard let targetRealm = realmProvider
-                            .targetReaderRealmPerSchemaName[item.entityType],
-                              targetRealm.schema.objectSchema.contains(where: {
-                                  $0.className == BigSyncPendingMutation.className()
-                              }) else { continue }
-                        recentlyFetchedRecordModifiedAts.removeValue(
-                            forKey: item.syncedEntityID
-                        )
+                        let targetRealm = realmProvider.targetReaderRealmPerSchemaName[item.entityType]
+                        if quarantinedNames.contains(item.syncedEntityID)
+                            || targetRealm?.schema.objectSchema.contains(where: {
+                                $0.className == BigSyncPendingMutation.className()
+                            }) == true {
+                            recentlyFetchedRecordModifiedAts.removeValue(forKey: item.syncedEntityID)
+                        }
                     }
                 }
 
@@ -8690,9 +8835,11 @@ public final class RealmSwiftAdapter:
         }
         try validateOwner()
         return records.enumerated().map { ordinal, record in
-            InboundLiveResult(
-                event: InboundEventIdentity(ordinal: ordinal, entityType: record.recordType, recordID: record.recordID),
-                disposition: dispositionsByRecordName[record.recordID.recordName] ?? .unchanged
+            inboundLiveResult(
+                for: record, ordinal: ordinal,
+                disposition: dispositionsByRecordName[record.recordID.recordName] ?? .unchanged,
+                importRunIdentifier: importRunIdentifier,
+                priorObservations: priorIdentityObservations[record.recordID.recordName] ?? []
             )
         }
     }
@@ -8721,6 +8868,9 @@ public final class RealmSwiftAdapter:
         var semanticQuarantines = [BigSyncInboundSemanticQuarantine]()
         var dispositionsByRecordName = [String: InboundDeletionDisposition]()
         var entityTypesByRecordName = [String: String]()
+        var preservedIdentityObservations = [String: [InboundIdentityQuarantineEvidence.Observation]]()
+        var requeuesAfterIdentityCollision = Set<String>()
+        var emptyIdentityDeletions = [(deletion: RemoteDeletionSnapshot, generation: String?)]()
         let importRunIdentifier = UUID().uuidString
         var localWins = [
             (
@@ -8730,6 +8880,16 @@ public final class RealmSwiftAdapter:
                 preservesLocalTombstone: Bool
             )
         ]()
+        func quarantineAmbiguousDeletion(_ recordID: CKRecord.ID, entityType: String) {
+            let quarantine = inboundSemanticDeletionQuarantine(
+                for: recordID, entityType: entityType,
+                error: BigSyncAmbiguousIdentityDeletion(),
+                semanticScopeIdentifier: nil,
+                importRunIdentifier: importRunIdentifier
+            )
+            semanticQuarantines.append(quarantine)
+            dispositionsByRecordName[recordID.recordName] = .quarantined(lineageID: quarantine.lineageID)
+        }
         func targetHasSoftTombstone(_ deletion: RemoteDeletionSnapshot) -> Bool {
             guard let targetRealm = realmProvider
                 .targetReaderRealmPerSchemaName[deletion.entityType],
@@ -8748,6 +8908,13 @@ public final class RealmSwiftAdapter:
         }
         deletions.reserveCapacity(recordIDs.count)
         let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
+        let changeFeedEpoch = trackingSnapshot.object(
+            ofType: RebuildProvenanceState.self, forPrimaryKey: RebuildProvenanceState.primaryKeyValue
+        )?.epoch ?? 0
+        let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
+        let observedQuarantines = unreceiptedIdentityObservations(
+            for: recordIDs.map(\.recordName).filter { quarantinedNames.contains($0) }, in: trackingSnapshot
+        )
         for recordID in recordIDs {
             try validateOwner()
             guard recordID.zoneID == recordZoneID else {
@@ -8832,7 +8999,8 @@ public final class RealmSwiftAdapter:
                     continue
                 }
             }
-            if BigSyncRecordLifecycle.retainsTombstone(objectClass) {
+            if BigSyncRecordLifecycle.retainsTombstone(objectClass),
+               !BigSyncRecordLifecycle.usesVersionedNoteDeletion(objectClass) {
                 let quarantine = inboundSemanticDeletionQuarantine(for: recordID,
                     entityType: entityType,
                     error: BigSyncRecordContractError.unexpectedPhysicalDeletion(recordID.recordName),
@@ -8873,6 +9041,29 @@ public final class RealmSwiftAdapter:
                     continue
                 }
             }
+            let pendingMutation = targetSnapshot?.object(
+                ofType: BigSyncPendingMutation.self,
+                forPrimaryKey: recordID.recordName
+            )
+            if quarantinedNames.contains(recordID.recordName) {
+                // An empty local slot can accept this absence. Preserve a
+                // populated slot unless the active journal can requeue it.
+                if targetSnapshot != nil, localObject == nil, pendingMutation == nil,
+                   syncedEntity.map({ entity in
+                       entity.entityState == .deletedLocally && entity.pendingGeneration != nil
+                           && accountScopePropertyByClassName[entityType] == nil
+                           && trackingMutationIsEligibleForActiveTransport(entity)
+                   }) ?? true {
+                    emptyIdentityDeletions.append((deletion, syncedEntity?.pendingGeneration))
+                    continue
+                }
+                guard let pendingMutation, pendingMutationIsEligibleForActiveTransport(pendingMutation) else {
+                    quarantineAmbiguousDeletion(recordID, entityType: entityType)
+                    continue
+                }
+                requeuesAfterIdentityCollision.insert(recordID.recordName)
+                preservedIdentityObservations[recordID.recordName] = observedQuarantines[recordID.recordName]
+            }
             if objectClass is BigSyncRecordContractProviding.Type,
                let targetRealm, BigSyncRecordBaseline.isEnabled(in: targetRealm) {
                 dispositionsByRecordName[recordID.recordName] = try await reconcilePhysicalDeletion(
@@ -8880,10 +9071,6 @@ public final class RealmSwiftAdapter:
                 try validateOwner()
                 continue
             }
-            let pendingMutation = targetSnapshot?.object(
-                ofType: BigSyncPendingMutation.self,
-                forPrimaryKey: recordID.recordName
-            )
             if let pendingMutation,
                !pendingMutationIsEligibleForActiveTransport(
                    pendingMutation
@@ -8934,14 +9121,32 @@ public final class RealmSwiftAdapter:
 #endif
             try await writeTargetRealmPreservingEvidenceCache(targetRealm) {
                 try validateOwner()
+                let newlyQuarantinedNames: Set<String>
+                if objectClass is BigSyncInboundSemanticIdentityValidating.Type {
+                    let currentTracking = committedRealmReadSnapshot(in: persistenceRealm)
+                    newlyQuarantinedNames = identityQuarantinedRecordNames(in: currentTracking)
+                    try validateOwner()
+                } else {
+                    newlyQuarantinedNames = []
+                }
                 for deletion in entityDeletions {
                     try validateOwner()
-                    if targetRealm.schema.objectSchema.contains(where: {
+                    let mutation = targetRealm.schema.objectSchema.contains(where: {
                         $0.className == BigSyncPendingMutation.className()
-                    }), let mutation = targetRealm.object(
+                    }) ? targetRealm.object(
                         ofType: BigSyncPendingMutation.self,
                         forPrimaryKey: deletion.recordName
-                    ) {
+                    ) : nil
+                    if newlyQuarantinedNames.contains(deletion.recordName) {
+                        guard let mutation, pendingMutationIsEligibleForActiveTransport(mutation) else {
+                            quarantineAmbiguousDeletion(
+                                .init(recordName: deletion.recordName, zoneID: recordZoneID), entityType: entityType
+                            )
+                            continue
+                        }
+                        requeuesAfterIdentityCollision.insert(deletion.recordName)
+                    }
+                    if let mutation {
                         localWins.append((
                             deletion,
                             mutation.generation,
@@ -9022,8 +9227,39 @@ public final class RealmSwiftAdapter:
 
         try await persistenceRealm.asyncWritePreservingOwnership {
             try validateOwner()
-            for quarantine in semanticQuarantines {
-                persistenceRealm.add(quarantine, update: .modified)
+            for (deletion, generation) in emptyIdentityDeletions {
+                let recordID = CKRecord.ID(recordName: deletion.recordName, zoneID: recordZoneID)
+                guard let type = realmObjectClass(name: deletion.entityType),
+                      let target = realmProvider.targetReaderRealmPerSchemaName[deletion.entityType],
+                      let objectID = getObjectIdentifier(stringObjectId: deletion.objectIdentifier,
+                                                         entityType: deletion.entityType) else {
+                    throw RealmSwiftAdapterError.setupUnavailable
+                }
+                let committedTarget = committedRealmReadSnapshot(in: target)
+                try validateOwner()
+                guard (persistenceRealm.object(ofType: RebuildProvenanceState.self,
+                    forPrimaryKey: RebuildProvenanceState.primaryKeyValue)?.epoch ?? 0) == changeFeedEpoch else {
+                    throw CancellationError()
+                }
+                let entity = persistenceRealm.object(ofType: SyncedEntity.self, forPrimaryKey: deletion.recordName)
+                guard committedTarget.object(ofType: type, forPrimaryKey: objectID) == nil,
+                      committedTarget.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: deletion.recordName) == nil,
+                      entity.map({ row in
+                          row.entityType == deletion.entityType && row.entityState == .deletedLocally
+                              && generation != nil && row.pendingGeneration == generation
+                              && trackingMutationIsEligibleForActiveTransport(row)
+                      }) ?? (generation == nil) else {
+                    quarantineAmbiguousDeletion(recordID, entityType: deletion.entityType)
+                    continue
+                }
+                if let entity {
+                    let relationships = persistenceRealm.objects(PendingRelationship.self)
+                        .filter("forSyncedEntity.identifier == %@", deletion.recordName)
+                    persistenceRealm.delete(relationships)
+                    persistenceRealm.delete(entity)
+                }
+                dispositionsByRecordName[deletion.recordName] = .alreadyDeleted
+                preservedIdentityObservations[deletion.recordName] = observedQuarantines[deletion.recordName]
             }
             for localWin in localWins {
                 try validateOwner()
@@ -9057,6 +9293,18 @@ public final class RealmSwiftAdapter:
                         ofType: BigSyncPendingMutation.self,
                         forPrimaryKey: localWin.deletion.recordName
                     )
+                if requeuesAfterIdentityCollision.contains(localWin.deletion.recordName) {
+                    guard let liveTargetMutation, pendingMutationIsEligibleForActiveTransport(liveTargetMutation) else {
+                        quarantineAmbiguousDeletion(
+                            .init(recordName: localWin.deletion.recordName, zoneID: recordZoneID),
+                            entityType: localWin.deletion.entityType
+                        )
+                        preservedIdentityObservations[localWin.deletion.recordName] = nil
+                        continue
+                    }
+                    dispositionsByRecordName[localWin.deletion.recordName] =
+                        .preservedNewerLive(generation: liveTargetMutation.generation)
+                }
                 if let liveTargetMutation,
                    !pendingMutationIsEligibleForActiveTransport(
                         liveTargetMutation
@@ -9120,6 +9368,9 @@ public final class RealmSwiftAdapter:
                     )
                 }
             }
+            for quarantine in semanticQuarantines {
+                persistenceRealm.add(quarantine, update: .modified)
+            }
             for deletion in committedRemoteDeletions {
                 try validateOwner()
                 let syncedEntity = Self.getSyncedEntity(
@@ -9166,15 +9417,25 @@ public final class RealmSwiftAdapter:
                     entityType: "unknown"
                 )
             }
+            let disposition = dispositionsByRecordName[recordID.recordName] ?? .alreadyDeleted
+            let currentObservation: String?
+            if case .quarantined = disposition {
+                currentObservation = importRunIdentifier
+            } else {
+                currentObservation = nil
+            }
             return InboundDeletionResult(
                 event: InboundEventIdentity(
                     ordinal: ordinal,
                     entityType: entityType,
                     recordID: recordID
                 ),
-                disposition: dispositionsByRecordName[
-                    recordID.recordName
-                ] ?? .alreadyDeleted
+                disposition: disposition,
+                identityQuarantineEvidence: identityQuarantineEvidence(
+                    entityType: entityType,
+                    currentObservationIdentifier: currentObservation,
+                    priorObservations: preservedIdentityObservations[recordID.recordName] ?? []
+                )
             )
         }
     }
@@ -9260,11 +9521,15 @@ public final class RealmSwiftAdapter:
         try validatePreparationOwner()
         guard let tracking = realmProvider?.persistenceRealm else { return [] }
         let trackingSnapshot = committedRealmReadSnapshot(in: tracking)
+        let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
         var targetSnapshots = [String: Realm]()
         let eligibleRecords = recordsArray.filter { item in
+            guard !quarantinedNames.contains(item.record.recordID.recordName) else { return false }
             // A staged comparison proof may be needed to reconcile an
             // uncertain server result even if the local journal advanced.
-            if item.comparisonBase?.submissionIdentity != nil { return true }
+            if item.comparisonBase?.submissionIdentity != nil {
+                return stagedNoteIsCurrent(item, snapshots: &targetSnapshots)
+            }
             return preparedMutationIsCurrentForPreparation(
                 recordName: item.record.recordID.recordName, entityType: item.record.recordType,
                 generation: item.generation, trackingReadSnapshot: trackingSnapshot,
@@ -9587,10 +9852,12 @@ public final class RealmSwiftAdapter:
         // admission, and no frozen Realm/managed row crosses an ownership wait.
         let candidates: [DeletionCandidate] = try {
             let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
+            let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
             let entities = transportEligiblePendingEntities(trackingSnapshot.objects(SyncedEntity.self))
             return try entities.compactMap { entity in
                 guard entity.entityState == .deletedLocally,
                       isOwnedEntityType(entity.entityType),
+                      !quarantinedNames.contains(entity.identifier),
                       targetEntityType == nil || entity.entityType == targetEntityType else { return nil }
                 let type = realmObjectClass(name: entity.entityType)
                 if let type, BigSyncRecordLifecycle.retainsTombstone(type) {
@@ -9629,6 +9896,10 @@ public final class RealmSwiftAdapter:
                         in: target, notifyDelegate: false)
                     try validatePreparationOwner()
                 }
+            } else if let type = realmObjectClass(name: candidate.entityType),
+                      type is BigSyncInboundSemanticIdentityValidating.Type {
+                deletions.append(.init(recordID: recordID, generation: candidate.generation,
+                                       identityRecordType: candidate.entityType))
             } else {
                 // A committed legacy disappearance needs no surviving target.
                 deletions.append(.init(recordID: recordID, generation: candidate.generation))
@@ -9639,9 +9910,11 @@ public final class RealmSwiftAdapter:
 #endif
         try validatePreparationOwner()
         let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
+        let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
         var targetSnapshots = [String: Realm]()
         let eligibleDeletions = deletions.filter { item in
-            guard let entity = trackingSnapshot.object(ofType: SyncedEntity.self,
+            guard !quarantinedNames.contains(item.recordID.recordName),
+                let entity = trackingSnapshot.object(ofType: SyncedEntity.self,
                 forPrimaryKey: item.recordID.recordName),
                 entity.entityState == .deletedLocally else { return false }
             return preparedMutationIsCurrentForPreparation(
@@ -9890,6 +10163,8 @@ public final class RealmSwiftAdapter:
               let targetReaderRealms = realmProvider.targetReaderRealms else {
             throw RealmSwiftAdapterError.setupUnavailable
         }
+        let committedPersistence = committedRealmReadSnapshot(in: persistenceRealm)
+        let quarantinedNames = identityQuarantinedRecordNames(in: committedPersistence)
 
         if let context = recordRebaseContext {
             var conflicts = Set<String>()
@@ -9907,8 +10182,13 @@ public final class RealmSwiftAdapter:
                         issues: inspection.issues.sorted()
                     )
                 }
-                hasSubmissionDebt = hasSubmissionDebt
-                    || inspection.hasSubmissionDebt
+                if inspection.hasSubmissionDebt {
+                    hasSubmissionDebt = hasSubmissionDebt || quarantinedNames.isEmpty
+                        || committedRealm.objects(BigSyncRecordSubmission.self).contains { submission in
+                            submission.namespace == context.namespace
+                                && !quarantinedNames.contains(submission.recordName)
+                        }
+                }
                 conflicts.formUnion(
                     committedRealm.objects(BigSyncRecordConflict.self).where {
                         $0.namespace == context.namespace && !$0.isResolved
@@ -9929,17 +10209,13 @@ public final class RealmSwiftAdapter:
                 committedTarget.objects(BigSyncPendingMutation.self)
             )
                 .contains(where: {
-                    pendingMutationIsEligibleForActiveTransport(
-                        $0
-                    )
+                    !quarantinedNames.contains($0.recordName)
+                        && pendingMutationIsEligibleForActiveTransport($0)
                 }) {
                 return true
             }
         }
 
-        let committedPersistence = committedRealmReadSnapshot(
-            in: persistenceRealm
-        )
         updateHasChanges(realm: committedPersistence)
         return hasChanges
     }
@@ -9962,12 +10238,14 @@ public final class RealmSwiftAdapter:
 #endif
             try await persistenceRealm.asyncWritePreservingOwnership {
                 try validateOwner()
+                let quarantinedNames = identityQuarantinedRecordNames(in: persistenceRealm)
                 for recordID in chunk {
                     try validateOwner()
                     let recordName = recordID.recordName
                     guard recordID.zoneID == recordZoneID else {
                         throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
                     }
+                    guard !quarantinedNames.contains(recordName) else { continue }
                     if let entityType = recordName.split(separator: ".", maxSplits: 1).first.map(String.init),
                        let type = realmObjectClass(name: entityType),
                        type is BigSyncRecordContractProviding.Type {
@@ -10033,6 +10311,7 @@ public final class RealmSwiftAdapter:
             }
         }
         try validateMetadataAuthority()
+        let importRunIdentifier = UUID().uuidString
         for chunk in serverRecords.chunks(ofCount: 500) {
             try validateMetadataAuthority()
             for record in chunk {
@@ -10086,6 +10365,29 @@ public final class RealmSwiftAdapter:
                           ) else { continue }
                     try validateMetadataAuthority()
                     try validateInboundAccountScope(record)
+                    if let objectClass = realmObjectClass(name: syncedEntity.entityType),
+                       let identityType = objectClass as? BigSyncInboundSemanticIdentityValidating.Type {
+                        do {
+                            try identityType.validateInboundSemanticRecord(record)
+                            guard let objectIdentifier = getObjectIdentifier(for: syncedEntity),
+                                  let existing = snapshot.object(ofType: objectClass, forPrimaryKey: objectIdentifier) else {
+                                throw BigSyncPendingDeletionIdentityUnavailable()
+                            }
+                            try identityType.validateInboundSemanticReplacement(record, existingObject: existing)
+                        } catch {
+                            try BigSyncInboundValidationErrors.rethrowNonSemantic(error)
+                            let quarantine = try inboundSemanticQuarantine(
+                                for: record,
+                                error: error,
+                                semanticScopeIdentifier: identityType.inboundSemanticQuarantineScopeIdentifier(record),
+                                importRunIdentifier: importRunIdentifier
+                            )
+                            try validateMetadataAuthority()
+                            persistenceRealm.add(quarantine, update: .modified)
+                            continue
+                        }
+                    }
+                    try validateMetadataAuthority()
                     try save(record: record, for: syncedEntity)
                     // `save` changes only the opaque system-field archive.
                     // Restate these invariants to make future edits fail safe.
@@ -10298,6 +10600,7 @@ public final class RealmSwiftAdapter:
                 namespace: namespace,
                 expectedPreviousCursor: expectedPreviousCursor,
                 nextCursor: nextCursor,
+                cancellationGeneration: expectedCancellationGeneration,
                 collectsCommittedInboundIdentities:
                     committedInboundIdentityDeliveryEnabled,
                 in: persistenceRealm
@@ -10512,6 +10815,7 @@ public final class RealmSwiftAdapter:
         namespace: InboundPageNamespace,
         expectedPreviousCursor: Data?,
         nextCursor: Data,
+        cancellationGeneration: UInt64,
         collectsCommittedInboundIdentities: Bool,
         in realm: Realm
     ) throws {
@@ -10546,6 +10850,7 @@ public final class RealmSwiftAdapter:
             for: page,
             namespace: namespace,
             pageSequence: pageSequence,
+            cancellationGeneration: cancellationGeneration,
             in: realm
         )
         let outcomeDigestHex = inboundPageOutcomeDigestHex(
@@ -10712,20 +11017,26 @@ public final class RealmSwiftAdapter:
         for page: InboundPageCommit,
         namespace: InboundPageNamespace,
         pageSequence: Int64,
+        cancellationGeneration: UInt64,
         in realm: Realm
     ) throws -> InboundQuarantineTransition {
+        let evidence = page.liveResults.compactMap(\.identityQuarantineEvidence)
+            + page.deletionResults.compactMap(\.identityQuarantineEvidence)
+        guard evidence.allSatisfy({ $0.cancellationGeneration == cancellationGeneration }) else {
+            throw CancellationError()
+        }
         let quarantinedEvents = page.liveResults.compactMap { result in
             if case let .quarantined(lineageID) = result.disposition {
-                return (lineageID, result.event, "live")
+                return (lineageID, result.event, "live", result.identityQuarantineEvidence?.currentObservationIdentifier)
             }
             return nil
         } + page.deletionResults.compactMap { result in
             if case let .quarantined(lineageID) = result.disposition {
-                return (lineageID, result.event, "deletion")
+                return (lineageID, result.event, "deletion", result.identityQuarantineEvidence?.currentObservationIdentifier)
             }
             return nil
         }
-        for (lineageID, event, eventKind) in quarantinedEvents {
+        for (lineageID, event, eventKind, observedImportRun) in quarantinedEvents {
             guard let quarantine = realm.object(
                 ofType: BigSyncInboundSemanticQuarantine.self,
                 forPrimaryKey: lineageID
@@ -10738,6 +11049,9 @@ public final class RealmSwiftAdapter:
                   quarantine.eventKind == eventKind else {
                 throw RealmSwiftInboundPageCommitError
                     .quarantineEventMismatch(lineageID: lineageID)
+            }
+            if let observedImportRun, observedImportRun != quarantine.importRunIdentifier {
+                throw RealmSwiftInboundPageCommitError.quarantineObservationChanged(lineageID: lineageID)
             }
         }
         let quarantinedLineageIDs = Set(quarantinedEvents.map(\.0))
@@ -10767,6 +11081,26 @@ public final class RealmSwiftAdapter:
                 }
             }
         )
+        var priorObservations = [InboundRecordIdentity: [InboundIdentityQuarantineEvidence.Observation]]()
+        for result in page.liveResults {
+            guard let evidence = result.identityQuarantineEvidence else { continue }
+            switch result.disposition {
+            case .applied, .unchanged, .validatedAuthoritativeOwnUpload,
+                 .preservedPendingLocal, .preservedImmutable, .deferred:
+                priorObservations[InboundRecordIdentity(result.event)] = evidence.priorUnreceiptedObservations
+            case .ignoredExplicitAuthority, .quarantined:
+                break
+            }
+        }
+        for result in page.deletionResults {
+            guard let evidence = result.identityQuarantineEvidence else { continue }
+            switch result.disposition {
+            case .alreadyDeleted, .preservedNewerLive:
+                priorObservations[InboundRecordIdentity(result.event)] = evidence.priorUnreceiptedObservations
+            case .appliedTombstone, .quarantined, .ignoredExplicitAuthority:
+                break
+            }
+        }
         let supersededLineageIDs: [String]
         if supersedingRecords.isEmpty {
             supersededLineageIDs = []
@@ -10780,12 +11114,21 @@ public final class RealmSwiftAdapter:
                 "recordName IN %@",
                 Array(Set(supersedingRecords.map(\.recordName)))
             ).filter { quarantine in
-                !quarantinedLineageIDs.contains(quarantine.lineageID)
-                    && namespace.matches(quarantine)
-                    && supersedingRecords.contains(
-                        InboundRecordIdentity(quarantine)
-                    )
-                    && quarantine.committedPageSequence > 0
+                let identity = InboundRecordIdentity(quarantine)
+                guard !quarantinedLineageIDs.contains(quarantine.lineageID),
+                      namespace.matches(quarantine), supersedingRecords.contains(identity) else { return false }
+                if quarantine.committedPageSequence == 0 {
+                    // A coalesced feed can skip a revision seen by a direct lookup.
+                    // Only a validated outcome that witnessed this exact observation
+                    // before admission can retire it. A new observation keeps its block.
+                    return quarantine.committedPageReceiptID.isEmpty
+                        && quarantine.committedPageOutcomeDigestHex.isEmpty
+                        && priorObservations[identity]?.contains(.init(
+                            lineageID: quarantine.lineageID,
+                            importRunIdentifier: quarantine.importRunIdentifier
+                        )) == true
+                }
+                return quarantine.committedPageSequence > 0
                     && quarantine.committedPageSequence < pageSequence
                     && hasValidCommitProof(
                         for: quarantine,
@@ -11197,8 +11540,10 @@ extension RealmSwiftAdapter {
               pendingMutationIsEligibleForActiveTransport(mutation),
               let type = realmObjectClass(name: entity.entityType),
               let identifier = getObjectIdentifier(for: entity),
-              let object = snapshot.object(ofType: type, forPrimaryKey: identifier),
-              case .lifetimeBundle = try recordRebasePolicy(for: object) else { return false }
+              let object = snapshot.object(ofType: type, forPrimaryKey: identifier) else { return false }
+        // A pre-upgrade journal may still be in the physical deletion lane.
+        if BigSyncRecordLifecycle.usesVersionedNoteDeletion(type) { return true }
+        guard case .lifetimeBundle = try recordRebasePolicy(for: object) else { return false }
         // Admission does not choose the winner. applyRecordRebase re-resolves
         // current values, binding and generation inside the target transaction.
         // Non-lifetime and disabled models keep the established deletion fence.
@@ -11349,11 +11694,20 @@ extension RealmSwiftAdapter {
             ? currentNamespaceBase?.fieldDigests : nil
         if let contract, let submitted = matchingSubmission(recordName: name, context: context, in: realm),
            contract.acceptsBaselineSignature(submitted.schemaSignature),
-           submitted.comparisonRevision == currentNamespaceBase?.revision,
-           Dictionary(uniqueKeysWithValues: submitted.fields.map { ($0.key, $0.value) }) == remote {
-            // This is an observed server representation of the exact unresolved
-            // candidate, not an assumption that transmission succeeded.
-            base = remote
+           submitted.comparisonRevision == currentNamespaceBase?.revision {
+            if Dictionary(uniqueKeysWithValues: submitted.fields.map { ($0.key, $0.value) }) == remote {
+                base = remote
+            } else if contract.declaration.deletion == .versionedNote,
+                      (object as? SoftDeletable)?.isDeleted == true,
+                      (remoteObject as? SoftDeletable)?.isDeleted == false,
+                      submitted.fields["isDeleted"] == local["isDeleted"],
+                      submitted.payload.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes,
+                      try PropertyListDecoder().decode(BigSyncRecordPayload.self, from: submitted.payload)
+                        .supersededNoteDigest == BigSyncRecordPayload.noteDigest(remote) {
+                // The missing reply belonged to our exact former live value.
+                // Observing it before or after staging deletion must agree.
+                base = remote
+            }
         }
         func lifetime(_ value: Object) -> String? {
             guard case let .lifetimeBundle(field, _) = policy else { return nil }
@@ -11384,12 +11738,13 @@ extension RealmSwiftAdapter {
             }
             return .preservedPendingLocal(generation: pending.generation)
         }
+        let localDeleted = (object as? SoftDeletable)?.isDeleted == true
+        let remoteDeleted = (remoteObject as? SoftDeletable)?.isDeleted == true
         let decision = try BigSyncRecordReconciliationPlanner.plan(
             base: base, local: local, remote: remote, policy: policy,
             contract: contract?.declaration, pending: pending != nil,
             existing: existingObject != nil,
-            localDeleted: (object as? SoftDeletable)?.isDeleted == true,
-            remoteDeleted: (remoteObject as? SoftDeletable)?.isDeleted == true,
+            localDeleted: localDeleted, remoteDeleted: remoteDeleted,
             localLifetime: lifetime(object), remoteLifetime: lifetime(remoteObject),
             preferRemote: prefersIncomingComparison(local: object, remote: remoteObject,
                                                      localFields: local, remoteFields: remote))
@@ -11418,7 +11773,19 @@ extension RealmSwiftAdapter {
                 signature: contract.signature, context: context, in: realm)
             return .unresolved(conflict)
         case let .commit(transition):
-            if let contract, let base {
+            if contract?.declaration.deletion == .versionedNote, localDeleted || remoteDeleted {
+                // Compare the live side with the accepted ancestor, never the
+                // blank tombstone. An unbased edit cannot be proven redundant.
+                // The same transaction journals the copy and accepts the new
+                // tag. Redelivery and other devices derive the same copy UUID.
+                if pending != nil || (localDeleted && base == local),
+                   localDeleted != remoteDeleted,
+                   (localDeleted ? remote : local)["text"] != base?["text"] {
+                    try BigSyncRecordEvidenceStore(context: context, realm: realm).preserveNoteCopy(
+                        losingObject: localDeleted ? remoteObject : object,
+                        record: record, fieldNames: ["text"])
+                }
+            } else if let contract, let base {
                 try preserveConflictingTextIfNeeded(object: object, remoteObject: remoteObject,
                     record: record, base: base, local: local, remote: remote,
                     selected: transition.incomingFields, contract: contract, context: context, in: realm)
@@ -12302,6 +12669,89 @@ extension RealmSwiftAdapter {
     }
 }
 
+extension RealmSwiftAdapter: CurrentMutationValidatingAdapter {
+    /// A newer live edit can still require reconciliation with an earlier
+    /// uncertain save. A deletion revokes permission to transmit live text.
+    @BigSyncBackgroundActor
+    private func stagedNoteIsCurrent(_ item: PreparedRecordUpload, snapshots: inout [String: Realm]) -> Bool {
+        let entity = item.record.recordType
+        guard let type = realmObjectClass(name: entity),
+              BigSyncRecordLifecycle.usesVersionedNoteDeletion(type) else { return true }
+        let name = item.record.recordID.recordName
+        guard let context = recordRebaseContext, context == item.comparisonBase?.context,
+              let target = realmProvider?.targetReaderRealmPerSchemaName[entity],
+              let key = getObjectIdentifier(recordName: name, entityType: entity) else { return false }
+        let snapshot = snapshots[entity] ?? committedRealmReadSnapshot(in: target)
+        snapshots[entity] = snapshot
+        guard let note = snapshot.object(ofType: type, forPrimaryKey: key) as? SoftDeletable,
+              let mutation = snapshot.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
+              pendingMutationIsEligibleForActiveTransport(mutation),
+              let submitted = matchingSubmission(recordName: name, context: context, in: snapshot),
+              submitted.candidateIdentity == item.comparisonBase?.submissionIdentity else { return false }
+        return note.isDeleted == (item.record["isDeleted"] as? Bool)
+    }
+
+    @BigSyncBackgroundActor
+    func validateCurrentUploadTargets(_ prepared: [PreparedRecordUpload]) throws {
+        let validateOwner = operationOwnerValidator()
+        try validateOwner()
+        var snapshots = [String: Realm]()
+        var blocked: Set<String>?
+        for item in prepared {
+            let name = item.record.recordID.recordName
+            if item.comparisonBase?.submissionIdentity != nil, !stagedNoteIsCurrent(item, snapshots: &snapshots) {
+                throw RealmSwiftInboundTargetChangedError(recordName: name)
+            }
+            if realmObjectClass(name: item.record.recordType) is BigSyncInboundSemanticIdentityValidating.Type {
+                guard let tracking = realmProvider?.persistenceRealm else { throw CancellationError() }
+                if blocked == nil { blocked = identityQuarantinedRecordNames(in: committedRealmReadSnapshot(in: tracking)) }
+                if blocked?.contains(name) == true { throw RealmSwiftInboundTargetChangedError(recordName: name) }
+            }
+        }
+        try validateOwner()
+    }
+
+    @BigSyncBackgroundActor
+    func validateCurrentDeletionTargets(_ prepared: [PreparedRecordDeletion],
+                                        admittedRecords: [CKRecord.ID: CKRecord]?) throws {
+        let validateOwner = operationOwnerValidator()
+        try validateOwner()
+        guard let provider = realmProvider, let tracking = provider.persistenceRealm else {
+            throw CancellationError()
+        }
+        let snapshot = committedRealmReadSnapshot(in: tracking)
+        let blocked = identityQuarantinedRecordNames(in: snapshot)
+        var targets = [String: Realm]()
+        for item in prepared {
+            guard let type = item.identityRecordType else { continue }
+            let name = item.recordID.recordName
+            guard !blocked.contains(name), item.recordID.zoneID == recordZoneID,
+                  snapshot.object(ofType: SyncedEntity.self, forPrimaryKey: name)?.entityState == .deletedLocally,
+                  preparedMutationIsCurrentForPreparation(recordName: name, entityType: type,
+                      generation: item.generation, trackingReadSnapshot: snapshot, targetReadSnapshots: &targets) else {
+                throw RealmSwiftInboundTargetChangedError(recordName: name)
+            }
+            // Legacy tracking-only deletions have no target identity. Let
+            // saveChanges quarantine those rows individually before requiring
+            // a surviving target at the final transport boundary.
+            guard let admittedRecords else { continue }
+            guard let target = targets[type],
+                  let mutation = target.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
+                  mutation.generation == item.generation, pendingMutationIsEligibleForActiveTransport(mutation),
+                  pendingMutationTargetsDeletedObject(mutation, in: target),
+                  let record = admittedRecords[item.recordID], record.recordType == type,
+                  let model = realmObjectClass(name: type),
+                  let validator = model as? BigSyncInboundSemanticIdentityValidating.Type,
+                  let key = getObjectIdentifier(recordName: name, entityType: type),
+                  let existing = target.object(ofType: model, forPrimaryKey: key) else {
+                throw RealmSwiftInboundTargetChangedError(recordName: name)
+            }
+            try validator.validateInboundSemanticReplacement(record, existingObject: existing)
+        }
+        try validateOwner()
+    }
+}
+
 extension RealmSwiftAdapter {
     /// Preparation persists the candidate before the caller can submit it.
     /// Repeated preparation replays that exact candidate, even after V2 typing.
@@ -12339,8 +12789,18 @@ extension RealmSwiftAdapter {
                   pendingMutationIsEligibleForActiveTransport(pending),
                   pending.generation == generation,
                   let object = realm.object(ofType: type, forPrimaryKey: objectID),
-                  !BigSyncRecordLifecycle.isPhysicalDeletion(object),
-                  try BigSyncRecordFingerprint.fields(of: object) == proof.fields else {
+                  !BigSyncRecordLifecycle.isPhysicalDeletion(object) else {
+                throw RealmSwiftInboundTargetChangedError(recordName: name)
+            }
+            // Keep an offline deletion's text available to its local editor
+            // until admission. Scrub it atomically with staging the blank
+            // representation, including deletes journaled by older clients.
+            let deletingNote = (object as? SoftDeletable)?.isDeleted == true
+                && BigSyncRecordLifecycle.usesVersionedNoteDeletion(type)
+            if deletingNote, (object["text"] as? String)?.isEmpty == false {
+                object.setValue("", forKey: "text")
+            }
+            guard try BigSyncRecordFingerprint.fields(of: object) == proof.fields else {
                 throw RealmSwiftInboundTargetChangedError(recordName: name)
             }
             let rawBase = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
@@ -12353,10 +12813,20 @@ extension RealmSwiftAdapter {
             }
             let compiledContract = try BigSyncCompiledRecordContract.compile(object)
             let store = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
+            var supersededNoteDigest: String?
             if let submitted = store.submission(recordName: name) {
                 let signatureMatches = compiledContract?.acceptsBaselineSignature(submitted.schemaSignature)
                     ?? (submitted.schemaSignature == proof.schemaSignature)
-                if signatureMatches,
+                // A prior live save may have reached the server. Retain just
+                // enough evidence to recognize it if its reply was lost.
+                let supersededLiveNote = deletingNote && submitted.fields["isDeleted"] != proof.fields["isDeleted"]
+                if supersededLiveNote, signatureMatches, submitted.comparisonRevision == base?.revision {
+                    _ = try validatedSubmissionRecord(submitted, recordID: record.recordID,
+                        type: type, context: proof.context)
+                    supersededNoteDigest = BigSyncRecordPayload.noteDigest(
+                        Dictionary(uniqueKeysWithValues: submitted.fields.map { ($0.key, $0.value) }))
+                }
+                if !supersededLiveNote, signatureMatches,
                    submitted.comparisonRevision == base?.revision {
                     let candidate = try validatedSubmissionRecord(submitted, recordID: record.recordID,
                         type: type, context: proof.context, materializeAssets: true)
@@ -12373,7 +12843,8 @@ extension RealmSwiftAdapter {
                 // upgrades, namespace rotations, and invalidated baselines.
                 realm.delete(submitted)
             }
-            try store.stage(record: record, generation: generation, proof: proof)
+            try store.stage(record: record, generation: generation, proof: proof,
+                            supersededNoteDigest: supersededNoteDigest)
             guard let submitted = store.submission(recordName: name) else {
                 throw BigSyncRecordRebaseError.inconsistentReceipt(name)
             }
