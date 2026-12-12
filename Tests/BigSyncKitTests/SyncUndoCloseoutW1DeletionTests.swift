@@ -307,6 +307,109 @@ extension SyncUndoCloseoutW1Tests {
     }
 
     @BigSyncBackgroundActor
+    func testLegacyPhysicalDeletionKeepsRevokedDraftTextSuppressed() async throws {
+        enum MarkerPreparation: CaseIterable {
+            case beforeDisappearance, afterDisappearance, afterReplay
+        }
+        for preparation in MarkerPreparation.allCases {
+            let (adapter, realm, note, original) = try await versionedNoteFixture()
+            try realm.write {
+                note.text = "revoked staged draft"
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            try await adapter.didFinishImport()
+            let live = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            let item = try XCTUnwrap(live.first)
+            let proof = try XCTUnwrap(item.comparisonBase)
+            let recreated = try tagged(item.record, "legacy-recreation")
+            try realm.write {
+                note.text = "working draft at deletion"
+                try note.deleteVersionedNote()
+            }
+            XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+            let pending = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first)
+            let deletionGeneration = pending.generation
+            if preparation == .beforeDisappearance {
+                try await adapter.didFinishImport()
+                let staged = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+                XCTAssertEqual(staged.first?.generation, deletionGeneration)
+                let archive = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first?.payload)
+                let marker = try PropertyListDecoder().decode(BigSyncRecordPayload.self, from: archive)
+                XCTAssertEqual(marker.supersededNoteDigest, BigSyncRecordPayload.noteDigest(proof.fields))
+            }
+
+            let deletions = try await adapter.deleteRecords(with: [original.recordID])
+            XCTAssertEqual(deletions.first?.disposition, .preservedNewerLive(generation: deletionGeneration))
+            let base = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
+            XCTAssertTrue(base.isComparisonInvalidated)
+            XCTAssertNotEqual(base.revision, proof.revision)
+            XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+            if preparation == .afterDisappearance {
+                try await adapter.didFinishImport()
+                let staged = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+                XCTAssertEqual(staged.first?.generation, deletionGeneration)
+                XCTAssertEqual(staged.first?.record["text"] as? String, "")
+                let archive = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first?.payload)
+                let marker = try PropertyListDecoder().decode(BigSyncRecordPayload.self, from: archive)
+                XCTAssertNil(marker.supersededNoteDigest)
+            }
+
+            _ = try await deliver([recreated], to: adapter)
+            _ = try await deliver([recreated], to: adapter)
+            XCTAssertTrue(note.isDeleted)
+            let copies = realm.objects(W1VersionedNote.self).where { !$0.isDeleted }
+            XCTAssertTrue(copies.isEmpty)
+            let acceptedReplay = try tagged(original, "accepted-text-recreated")
+            _ = try await deliver([acceptedReplay], to: adapter)
+            XCTAssertTrue(copies.isEmpty, "The accepted text was also covered by the deletion")
+            let firstSaved = try await drain(adapter, realm: realm)
+            XCTAssertEqual(firstSaved.map(\.recordID), [original.recordID])
+            XCTAssertEqual(firstSaved.first?["text"] as? String, "")
+
+            let peer = try tagged(recreated, "distinct-peer-edit")
+            peer["text"] = "distinct peer draft" as CKRecordValue
+            _ = try await deliver([peer], to: adapter)
+            _ = try await deliver([peer], to: adapter)
+            XCTAssertEqual(Array(copies.map(\.text)), ["distinct peer draft"])
+            let finalSaved = try await drain(adapter, realm: realm)
+            XCTAssertEqual(finalSaved.count, 2)
+            XCTAssertEqual(finalSaved.first { $0.recordID == original.recordID }?["text"] as? String, "")
+            XCTAssertEqual(finalSaved.first { $0.recordID != original.recordID }?["text"] as? String,
+                           "distinct peer draft")
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testUnrelatedBaselineAdvanceDoesNotGrantRevokedSubmissionReplayRights() async throws {
+        let (adapter, realm, note, original) = try await versionedNoteFixture()
+        try realm.write {
+            note.text = "staged"
+            try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let staged = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        XCTAssertEqual(staged.count, 1)
+        let context = try XCTUnwrap(adapter.recordRebaseContext)
+        try realm.write {
+            note.text = "deleted"
+            try note.deleteVersionedNote()
+            let pending = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first)
+            let receipt = try XCTUnwrap(realm.objects(BigSyncRecordConflict.self).first)
+            XCTAssertFalse(receipt.incomingPayload.isEmpty)
+            // An ordinary change of comparison ancestor is not disappearance.
+            let base = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
+            base.revision = UUID().uuidString
+            XCTAssertFalse(base.isComparisonInvalidated)
+            let evidence = BigSyncRecordEvidenceStore(context: context, realm: realm)
+            let superseded = try evidence.admitPendingDeletion(record: original, generation: pending.generation,
+                contract: BigSyncCompiledRecordContract.compile(note), revision: base.revision)
+            XCTAssertNil(superseded)
+            let suppressed = realm.objects(BigSyncRecordConflict.self).where { $0.reason == "note-text-deleted" }
+            XCTAssertEqual(suppressed.count, 1, "Only the text at deletion is covered")
+        }
+    }
+
+    @BigSyncBackgroundActor
     func testOfflineDeleteValidatesUnbasedDraftAndRollsBackItsRevocationWithTheWrite() async throws {
         let (adapter, realm) = try await fixture()
         let note = W1VersionedNote()
