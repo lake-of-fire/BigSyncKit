@@ -9,10 +9,13 @@ import XCTest
 // The fixture hook is nil by default and does not alter preceding tests.
 extension CloudKitSynchronizerAccountFencingTests {
     @BigSyncBackgroundActor
-    private func publicationTailFixture() async throws -> (CloudKitSynchronizer, AccountFencingModelAdapter) {
+    private func publicationTailFixture(
+        accountIdentifierProvider: @escaping CloudKitSynchronizer.AccountIdentifierProvider = { "account-a" }
+    ) async throws -> (CloudKitSynchronizer, AccountFencingModelAdapter) {
         let sync = makeSynchronizer(
             transport: AccountFencingTransport(), store: AccountFencingStore(),
             identifier: "publication-tail-\(UUID().uuidString)", recordZoneID: makeZoneID(),
+            accountIdentifierProvider: accountIdentifierProvider,
             accountReplacementPolicy: .localDatasetRebootstrap,
             initialReplicaBindingAdmissionHandler: { _ in })
         let adapter = AccountFencingModelAdapter(zoneID: sync.recordZoneID)
@@ -2524,6 +2527,9 @@ final class CloudKitSynchronizerAccountFencingTests: XCTestCase {
             synchronizer.databaseSubscriptionID,
             "old-account-subscription"
         )
+        // Restore durable reads after the injected write failure so we can
+        // inspect what the aborted account replacement left behind.
+        store.undurableKeySubstring = nil
         XCTAssertNotNil(synchronizer._test_persistedTransientRetryNotBefore(
             accountScopeIdentifier: oldScope
         ))
@@ -2551,7 +2557,9 @@ final class CloudKitSynchronizerAccountFencingTests: XCTestCase {
             zoneID,
             accountScopeIdentifier: scope
         ))
-        XCTAssertFalse(synchronizer.configuredZoneIsEstablished(zoneID))
+        XCTAssertThrowsError(try synchronizer.configuredZoneIsEstablished(zoneID))
+        store.synchronizesDurably = true
+        XCTAssertFalse(try synchronizer.configuredZoneIsEstablished(zoneID))
         XCTAssertNil(store.value(forKey: synchronizer.durableStateKey(
             "ZoneLifecycle.v3.\(scope).\(zoneID.ownerName).\(zoneID.zoneName)"
         )))
@@ -2956,7 +2964,8 @@ extension CloudKitSynchronizerAccountFencingTests {
         XCTAssertNotNil(newer.receipt)
         XCTAssertNotEqual(original.receipt?.runID, newer.receipt?.runID)
         await account.release.open()
-        try await inspection.value
+        let delivered = try await inspection.value
+        XCTAssertFalse(delivered)
         let count = await delivery.count
         XCTAssertEqual(count, 0, "Obsolete nil evidence must not discard a newer live completion")
         XCTAssertFalse(sync.synchronizationDrainIsActive)
@@ -2993,7 +3002,8 @@ extension CloudKitSynchronizerAccountFencingTests {
         XCTAssertNil(sync.activeRunContext)
         XCTAssertEqual(transport.databaseChangeFetchCount, before)
         await release.open()
-        try await restoration.value
+        let delivered = try await restoration.value
+        XCTAssertTrue(delivered)
         await fulfillment(of: [finished], timeout: 5)
         if sync.synchronizationDrainIsActive { sync.cancelSynchronization() }
         await replacement.value
@@ -3002,6 +3012,88 @@ extension CloudKitSynchronizerAccountFencingTests {
         XCTAssertEqual(count, 1)
         XCTAssertTrue(sawNil)
         await sync.cancelSynchronizationAndWait()
+    }
+
+    @BigSyncBackgroundActor
+    func testWorkerRetriesRestorationSupersededDuringAccountInspection() async throws {
+        let entered = expectation(description: "worker restoration account inspection held")
+        let account = ClosureRestorationAccount(entered: entered)
+        let (sync, _) = try await publicationTailFixture(
+            accountIdentifierProvider: { await account.current() }
+        )
+        let worker = publicationRestorationWorker(for: sync)
+        let delivery = ClosureRestorationDelivery()
+        await account.arm()
+        worker._test_installPublicationRestorationHandler { evidence in
+            await delivery.receive(evidence)
+        }
+        addTeardownBlock { await account.release.open() }
+        await fulfillment(of: [entered], timeout: 5)
+        await worker.cancelSynchronization()
+        await account.release.open()
+        let interrupted = await worker.awaitCloudKitE2EPublicationRestoration()
+        XCTAssertNil(interrupted)
+        let beforeRetry = await delivery.count
+        XCTAssertEqual(beforeRetry, 0)
+
+        _ = await worker.synchronizeCloudKit()
+        let restored = await worker.awaitCloudKitE2EPublicationRestoration()
+        XCTAssertEqual(restored?.consumedServerBoundaryIdentifier, "publication-tail-boundary")
+        let afterRetry = await delivery.count
+        let sawNil = await delivery.sawNil
+        XCTAssertEqual(afterRetry, 1)
+        XCTAssertFalse(sawNil)
+
+        _ = await worker.synchronizeCloudKit()
+        let afterSuccess = await delivery.count
+        XCTAssertEqual(afterSuccess, 1, "Accepted restoration must not replay")
+    }
+
+    @BigSyncBackgroundActor
+    func testWorkerPublishesRestorationEvidenceOnlyAfterHandlerAcceptsIt() async throws {
+        let (sync, _) = try await publicationTailFixture()
+        let worker = publicationRestorationWorker(for: sync)
+        let acceptance = ClosureRestorationAcceptance()
+        worker._test_installPublicationRestorationHandler { evidence in
+            try await acceptance.receive(evidence)
+        }
+
+        let rejected = await worker.awaitCloudKitE2EPublicationRestoration()
+        XCTAssertNil(rejected, "Rejected evidence must not appear as restored success")
+        let rejectedAttempts = await acceptance.count
+        XCTAssertEqual(rejectedAttempts, 1)
+
+        _ = await worker.synchronizeCloudKit()
+        let accepted = await worker.awaitCloudKitE2EPublicationRestoration()
+        XCTAssertEqual(accepted?.consumedServerBoundaryIdentifier, "publication-tail-boundary")
+        let acceptedAttempts = await acceptance.count
+        XCTAssertEqual(acceptedAttempts, 2)
+
+        _ = await worker.synchronizeCloudKit()
+        let finalAttempts = await acceptance.count
+        XCTAssertEqual(finalAttempts, 2)
+    }
+
+    @BigSyncBackgroundActor
+    private func publicationRestorationWorker(for sync: CloudKitSynchronizer) -> BigSyncBackgroundActor {
+        let worker = BigSyncBackgroundActor(accountAvailabilityGate: CloudKitAccountAvailabilityGate(
+            statusProvider: { _ in .failed },
+            deadlineNanoseconds: 5_000_000_000
+        ))
+        worker._test_installSynchronizer(sync)
+        addTeardownBlock { @BigSyncBackgroundActor in
+            await worker.cancelSynchronization()
+        }
+        return worker
+    }
+}
+
+private actor ClosureRestorationAcceptance {
+    private(set) var count = 0
+    func receive(_ evidence: BigSyncDurablePublicationEvidence?) throws {
+        count += 1
+        XCTAssertNotNil(evidence)
+        if count == 1 { throw CancellationError() }
     }
 }
 
@@ -3341,7 +3433,7 @@ private final class AccountChangeObserverInterleaving {
     let entered: [XCTestExpectation]
     let finished: [XCTestExpectation]
     let gates = [ClosureRestorationGate(), ClosureRestorationGate()]
-    private var nextIndex = 0
+    private(set) var enteredCount = 0
     private var exitedInvalidation = Set<Int>()
     private(set) var completions = [Int]()
 
@@ -3351,8 +3443,8 @@ private final class AccountChangeObserverInterleaving {
     }
 
     func invalidate() async {
-        let index = nextIndex
-        nextIndex += 1
+        let index = enteredCount
+        enteredCount += 1
         guard gates.indices.contains(index) else {
             XCTFail("Unexpected additional account-change invalidation")
             return
@@ -3376,17 +3468,36 @@ extension CloudKitSynchronizerAccountFencingTests {
     @BigSyncBackgroundActor
     func testAccountChangeObserverCompletionKeepsRegistrationOrder()
     async throws {
-        try await assertOverlappingAccountChangeCompletions(order: [0, 1])
+        try await assertOverlappingAccountChangeCompletions(openSecondGateFirst: false)
     }
 
     @BigSyncBackgroundActor
     func testAccountChangeObserverCompletionAllowsReverseFinishOrder()
     async throws {
-        try await assertOverlappingAccountChangeCompletions(order: [1, 0])
+        try await assertOverlappingAccountChangeCompletions(openSecondGateFirst: true)
     }
 
     @BigSyncBackgroundActor
-    private func assertOverlappingAccountChangeCompletions(order: [Int])
+    private func waitForAccountChangeObserverRegistrationToConsume(
+        _ synchronizer: CloudKitSynchronizer,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let deadline = Date().addingTimeInterval(2)
+        while synchronizer._testAccountChangeObserverDidFinishHandler != nil,
+              Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertNil(
+            synchronizer._testAccountChangeObserverDidFinishHandler,
+            "Posted observer task did not capture its completion handler",
+            file: file,
+            line: line
+        )
+    }
+
+    @BigSyncBackgroundActor
+    private func assertOverlappingAccountChangeCompletions(openSecondGateFirst: Bool)
     async throws {
         let interleaving = AccountChangeObserverInterleaving(
             entered: [
@@ -3413,21 +3524,47 @@ extension CloudKitSynchronizerAccountFencingTests {
             await synchronizer.cancelSynchronizationAndWait()
         }
 
-        for index in 0..<2 {
-            synchronizer._testAccountChangeObserverDidFinishHandler = {
-                interleaving.complete(index)
-            }
-            NotificationCenter.default.post(name: .CKAccountChanged, object: nil)
-            await fulfillment(of: [interleaving.entered[index]], timeout: 2)
+        synchronizer._testAccountChangeObserverDidFinishHandler = {
+            interleaving.complete(0)
+        }
+        NotificationCenter.default.post(name: .CKAccountChanged, object: nil)
+        await fulfillment(of: [interleaving.entered[0]], timeout: 2)
+
+        synchronizer._testAccountChangeObserverDidFinishHandler = {
+            interleaving.complete(1)
+        }
+        NotificationCenter.default.post(name: .CKAccountChanged, object: nil)
+        try await waitForAccountChangeObserverRegistrationToConsume(synchronizer)
+
+        // Single-flight serialization keeps the second invalidation queued
+        // until the first gate opens.
+        XCTAssertEqual(interleaving.enteredCount, 1)
+        XCTAssertTrue(interleaving.completions.isEmpty)
+
+        if openSecondGateFirst {
+            // Opening the second gate before the first must not bypass
+            // single-flight serialization.
+            await interleaving.gates[1].open()
+            await Task.yield()
+            XCTAssertEqual(interleaving.enteredCount, 1)
+            XCTAssertTrue(interleaving.completions.isEmpty)
+            await interleaving.gates[0].open()
+            await fulfillment(
+                of: [interleaving.entered[1], interleaving.finished[0], interleaving.finished[1]],
+                timeout: 2
+            )
+        } else {
+            await interleaving.gates[0].open()
+            await fulfillment(of: [interleaving.entered[1]], timeout: 2)
+            XCTAssertEqual(interleaving.enteredCount, 2)
+            XCTAssertTrue(interleaving.completions.isEmpty)
+            await interleaving.gates[1].open()
+            await fulfillment(of: [interleaving.finished[0], interleaving.finished[1]], timeout: 2)
         }
 
-        // Both tasks are now suspended. Finishing either must not consume
-        // the other task's completion registration, regardless of order.
-        for (position, index) in order.enumerated() {
-            await interleaving.gates[index].open()
-            await fulfillment(of: [interleaving.finished[index]], timeout: 2)
-            XCTAssertEqual(interleaving.completions, Array(order.prefix(position + 1)))
-        }
+        XCTAssertEqual(interleaving.enteredCount, 2)
+        XCTAssertEqual(interleaving.completions.count, 2)
+        XCTAssertEqual(Set(interleaving.completions), [0, 1])
         XCTAssertNil(synchronizer._testAccountChangeObserverDidFinishHandler)
         XCTAssertTrue(synchronizer.accountValidationRequired)
         XCTAssertNil(try synchronizer.accountScopeLease())
@@ -3676,11 +3813,18 @@ extension CloudKitSynchronizerAccountFencingTests {
         }
         schedule.postedObservers.append(secondExit)
         NotificationCenter.default.post(name: .CKAccountChanged, object: nil)
-        guard await accountChangeExpectationCompleted(secondFinished) else { return }
-        XCTAssertEqual(schedule.reasons, [.accountChanged, .accountChanged])
+        try await waitForAccountChangeObserverRegistrationToConsume(synchronizer)
+        // Single-flight serialization holds the queued second invalidation
+        // until the first invalidation exits its suspension point.
+        XCTAssertEqual(schedule.reasons, [.accountChanged])
 
         await schedule.releaseFirst.open()
         guard await accountChangeExpectationCompleted(firstFinished) else { return }
+        guard await accountChangeExpectationCompleted(secondFinished) else { return }
+        XCTAssertEqual(
+            schedule.reasons,
+            Array(repeating: .accountChanged, count: firstFails ? 1 : 2)
+        )
         let identityRequestsBeforeRetry = await identity.requests()
         XCTAssertEqual(identityRequestsBeforeRetry, initialIdentityRequests)
         XCTAssertEqual(transport.operationCount, 0)
@@ -3695,8 +3839,8 @@ extension CloudKitSynchronizerAccountFencingTests {
             schedule.reasons,
             Array(repeating: .accountChanged, count: firstFails ? 2 : 3),
             firstFails
-                ? "An older failure must not resurrect completed invalidation debt"
-                : "An older success must not erase the newer failed invalidation"
+                ? "A failed first invalidation must preserve the queued second invalidation for retry"
+                : "A successful first invalidation must preserve the serialized failed second invalidation for retry"
         )
         let newLease = try XCTUnwrap(synchronizer.accountScopeLease())
         XCTAssertEqual(newLease.accountScopeIdentifier, oldLease.accountScopeIdentifier)

@@ -22,7 +22,127 @@ public struct BigSyncComparisonEvidenceError: Error, LocalizedError, Sendable {
     }
 }
 
+final class BigSyncEvidenceInspectionCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var versions = [ObjectIdentifier: UInt64]()
+    private var entries = [ObjectIdentifier: [BigSyncRecordRebaseContext: (version: UInt64, result: BigSyncRecordEvidenceInspection)]]()
+
+    func bump(_ identity: ObjectIdentifier) {
+        lock.withLock {
+            versions[identity, default: 0] &+= 1
+            entries.removeValue(forKey: identity)
+        }
+    }
+
+    func version(for identity: ObjectIdentifier) -> UInt64 {
+        lock.withLock { versions[identity, default: 0] }
+    }
+
+    func cached(for identity: ObjectIdentifier, context: BigSyncRecordRebaseContext, version: UInt64) -> BigSyncRecordEvidenceInspection? {
+        lock.withLock {
+            guard let entry = entries[identity]?[context],
+                  entry.version == version,
+                  entry.result.isConsistent,
+                  !entry.result.hasSubmissionDebt else {
+                return nil
+            }
+            return entry.result
+        }
+    }
+
+    func store(_ result: BigSyncRecordEvidenceInspection, for identity: ObjectIdentifier, context: BigSyncRecordRebaseContext, version: UInt64) {
+        lock.withLock {
+            guard versions[identity, default: 0] == version else { return }
+            entries[identity, default: [:]][context] = (version: version, result: result)
+        }
+    }
+
+    func clear() {
+        lock.withLock {
+            versions.removeAll()
+            entries.removeAll()
+        }
+    }
+}
+
 extension RealmSwiftAdapter {
+    /// Synchronously invalidate cached evidence inspection for a target Realm
+    /// handle. Realm's `observe` callback fires asynchronously after the
+    /// adapter's own writes or explicit refreshes, so callers performing target
+    /// writes/refreshes must bump the handle version immediately to ensure
+    /// subsequent `inspectRecordEvidenceCached` checks in the same sync pass
+    /// never reuse a stale result when `liveRealm.refresh()` returns `false`.
+    @BigSyncBackgroundActor
+    func invalidateEvidenceInspectionCache(for liveRealm: Realm) {
+        let nativeIdentity = ObjectIdentifier(ObjectiveCSupport.convert(object: liveRealm))
+        evidenceInspectionCache.bump(nativeIdentity)
+    }
+
+    @BigSyncBackgroundActor
+    func refreshTargetRealmPreservingEvidenceCache(_ targetRealm: Realm) async {
+        if await targetRealm.asyncRefresh() {
+            invalidateEvidenceInspectionCache(for: targetRealm)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    @discardableResult
+    func writeTargetRealmPreservingEvidenceCache<Result>(
+        _ targetRealm: Realm,
+        _ operation: () throws -> Result
+    ) async throws -> Result {
+        defer { invalidateEvidenceInspectionCache(for: targetRealm) }
+        return try await targetRealm.asyncWritePreservingOwnership {
+            defer { invalidateEvidenceInspectionCache(for: targetRealm) }
+            return try operation()
+        }
+    }
+
+    /// Cached terminal-boundary evidence inspection keyed by target Realm handle
+    /// version + rebase context. Any write to the target Realm (local, adapter, or
+    /// external) invalidates the handle version synchronously via Realm's
+    /// notification callback or `realm.refresh()`, so corruptions are always
+    /// detected on the next check while repeated checks on an unchanged Realm
+    /// are O(1).
+    @BigSyncBackgroundActor
+    func inspectRecordEvidenceCached(
+        in liveRealm: Realm,
+        context: BigSyncRecordRebaseContext
+    ) throws -> (inspection: BigSyncRecordEvidenceInspection, committedRealm: Realm) {
+        let nativeIdentity = ObjectIdentifier(ObjectiveCSupport.convert(object: liveRealm))
+        let cache = evidenceInspectionCache
+        if targetRealmEvidenceVersionTokens[nativeIdentity] == nil,
+           !liveRealm.isFrozen,
+           !liveRealm.configuration.readOnly {
+            targetRealmEvidenceVersionTokens[nativeIdentity] = liveRealm.observe { _, _ in
+                cache.bump(nativeIdentity)
+            }
+        }
+        var didAdvance = false
+        if !liveRealm.isFrozen && !liveRealm.isInWriteTransaction {
+            didAdvance = liveRealm.refresh()
+        }
+        if didAdvance || liveRealm.isInWriteTransaction {
+            cache.bump(nativeIdentity)
+        }
+        let version = cache.version(for: nativeIdentity)
+        let committedRealm = liveRealm.freeze()
+        if !didAdvance,
+           !liveRealm.isInWriteTransaction,
+           targetRealmEvidenceVersionTokens[nativeIdentity] != nil,
+           let cached = cache.cached(for: nativeIdentity, context: context, version: version) {
+            return (cached, committedRealm)
+        }
+        let result = try inspectRecordEvidence(in: committedRealm, context: context)
+        if !liveRealm.isInWriteTransaction,
+           result.isConsistent,
+           !result.hasSubmissionDebt,
+           targetRealmEvidenceVersionTokens[nativeIdentity] != nil {
+            cache.store(result, for: nativeIdentity, context: context, version: version)
+        }
+        return (result, committedRealm)
+    }
+
     /// An explicit context also permits restoration inspection before adapter
     /// activation. Do not infer a namespace from all rows in a shared Realm.
     @BigSyncBackgroundActor
@@ -87,8 +207,8 @@ extension RealmSwiftAdapter {
             }
             result.acceptedBaselineCount += 1
             do {
-                guard let compiled = try BigSyncCompiledRecordContract.compile(type.init()),
-                      baseline.schemaSignature == compiled.signature,
+                guard let compiled = try BigSyncCompiledRecordContract.compile(type),
+                      !baseline.schemaSignature.isEmpty,
                       !baseline.revision.isEmpty,
                       let systemFields = baseline.acceptedSystemFields else {
                     result.issues.append("accepted-comparison-identity-inconsistent:\(name)")
@@ -96,18 +216,32 @@ extension RealmSwiftAdapter {
                 }
                 let recordID = CKRecord.ID(recordName: name, zoneID: recordZoneID)
                 let template = try BigSyncRecordPayload.record(systemFields: systemFields)
-                let expectedKeys = Set(BigSyncRecordFingerprint.properties(of: type.init()).map(\.name))
                 guard template.recordID == recordID, template.recordType == entityType,
                       template.recordChangeTag == baseline.serverChangeTag,
-                      template.allKeys().isEmpty,
-                      Set(baseline.fieldDigests.keys) == expectedKeys,
-                      baseline.fieldDigests.values.allSatisfy({ $0.count == 32 }) else {
+                      template.allKeys().isEmpty else {
                     result.issues.append("accepted-comparison-representation-inconsistent:\(name)")
                     continue
                 }
                 guard let object = target(name, type: type, entityType: entityType),
                       !BigSyncRecordLifecycle.isPhysicalDeletion(object) else {
                     result.issues.append("accepted-comparison-target-missing:\(name)")
+                    continue
+                }
+                // A non-empty valid SHA-256 baseline signature from an earlier
+                // app/contract schema remains unusable as a three-way comparison
+                // ancestor (enforced in applyRecordRebase), but must not brick
+                // terminal sync completion across upgrades for unchanged synced
+                // records. Malformed/corrupt non-hex signatures still fail audit.
+                guard compiled.acceptsBaselineSignature(baseline.schemaSignature) else {
+                    if !BigSyncCompiledRecordContract.isValidHexSignature(baseline.schemaSignature) {
+                        result.issues.append("accepted-comparison-representation-inconsistent:\(name)")
+                    }
+                    continue
+                }
+                let expectedKeys = Set(BigSyncRecordFingerprint.properties(of: object).map(\.name))
+                guard Set(baseline.fieldDigests.keys) == expectedKeys,
+                      baseline.fieldDigests.values.allSatisfy({ $0.count == 32 }) else {
+                    result.issues.append("accepted-comparison-representation-inconsistent:\(name)")
                     continue
                 }
                 let mutation = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)
@@ -132,9 +266,28 @@ extension RealmSwiftAdapter {
                 result.issues.append("orphaned-active-submission:\(name)")
             }
             do {
+                guard let compiled = try BigSyncCompiledRecordContract.compile(type) else {
+                    result.issues.append("active-submission-representation-inconsistent:\(name)")
+                    continue
+                }
+                guard submission.id == BigSyncRecordPayload.identity([context.namespace, name]),
+                      !submission.generation.isEmpty else {
+                    result.issues.append("active-submission-representation-inconsistent:\(name)")
+                    continue
+                }
+                guard compiled.acceptsBaselineSignature(submission.schemaSignature) else {
+                    if !BigSyncCompiledRecordContract.isValidHexSignature(submission.schemaSignature) {
+                        result.issues.append("active-submission-representation-inconsistent:\(name)")
+                    }
+                    continue
+                }
                 _ = try validatedSubmissionRecord(submission,
                     recordID: .init(recordName: name, zoneID: recordZoneID), type: type, context: context)
-                let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                let rawBase = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+                let base = rawBase.flatMap {
+                    ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                        ? $0 : nil
+                }
                 if submission.comparisonRevision != base?.revision,
                    !(base?.isComparisonInvalidated == true
                      && target(name, type: type, entityType: entityType).map(BigSyncRecordLifecycle.isPhysicalDeletion) == true

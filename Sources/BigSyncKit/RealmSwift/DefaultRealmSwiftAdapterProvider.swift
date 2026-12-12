@@ -126,14 +126,15 @@ public class DefaultRealmSwiftAdapterProvider: NSObject {
         )
     }
     
-    fileprivate static func applicationBackupRealmPath(suiteName: String?) -> String! {
-        let rootDirectory: String?
-        if let suiteName = suiteName {
-            rootDirectory = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suiteName)?.path
+    fileprivate static func applicationBackupRealmPath(suiteName: String?) -> String {
+        let rootDirectory: String
+        if let suiteName = suiteName,
+           let groupPath = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suiteName)?.path {
+            rootDirectory = groupPath
         } else {
-            rootDirectory = applicationDocumentsDirectory()
+            rootDirectory = applicationDocumentsDirectory() ?? NSTemporaryDirectory()
         }
-        return rootDirectory?.appending("/BigSyncKit")
+        return rootDirectory.appending("/BigSyncKit")
     }
     
     fileprivate static func applicationDocumentsDirectory() -> String? {

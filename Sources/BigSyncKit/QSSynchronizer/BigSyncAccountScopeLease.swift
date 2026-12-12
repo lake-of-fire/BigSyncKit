@@ -198,8 +198,31 @@ public enum BigSyncReplicaBindingError: Error, LocalizedError, Equatable {
 /// Sampling these fields together prevents a restore from pairing an old
 /// installation with a newly rotated replica binding.
 public struct BigSyncMutationJournalIdentity: Sendable, Equatable {
+    /// Only a verified activation can authorize offline retirement of a staged
+    /// archive. Never infer this authority from the archive being inspected.
+    var recordAuthority: (transport: BigSyncRecordTransport, account: String)?
+    var recordContext: BigSyncRecordRebaseContext? {
+        guard let recordAuthority, let binding = replicaBindingGenerationIdentifier else { return nil }
+        return recordAuthority.transport.context(account: recordAuthority.account, binding: binding)
+    }
+
+    // Authority is sampled alongside the journal identity. It does not
+    // change the installation and binding encoded into mutation generations.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.installationIdentifier == rhs.installationIdentifier
+            && lhs.replicaBindingGenerationIdentifier == rhs.replicaBindingGenerationIdentifier
+    }
+
     public let installationIdentifier: String
     public let replicaBindingGenerationIdentifier: String?
+
+    init(installationIdentifier: String, binding: BigSyncReplicaBindingSnapshot, transport: BigSyncRecordTransport) {
+        self.init(installationIdentifier: installationIdentifier,
+                  replicaBindingGenerationIdentifier: binding.mutationGenerationIdentifier)
+        if binding.pendingPort == nil, let account = binding.activeAccountScopeIdentifier {
+            recordAuthority = (transport, account)
+        }
+    }
 
     public init(
         installationIdentifier: String,
@@ -645,6 +668,10 @@ final class BigSyncMutationJournalIdentityReader: @unchecked Sendable {
     private let store: any KeyValueStore
     private let key: String
 
+    // Accessed only inside this reader's FileKeyValueStore instance lock.
+    private var cachedIdentity: (fingerprint: FileKeyValueStore.FileStatFingerprint,
+                                 identity: BigSyncMutationJournalIdentity)?
+
     init(
         clientIdentity: BigSyncClientIdentity,
         store: any KeyValueStore,
@@ -656,33 +683,49 @@ final class BigSyncMutationJournalIdentityReader: @unchecked Sendable {
     }
 
     func current() -> BigSyncMutationJournalIdentity? {
+        try? currentThrowing()
+    }
+
+    func currentThrowing() throws -> BigSyncMutationJournalIdentity? {
         if BigSyncReplicaPublicationReadScope.isActive {
             guard let borrowed = BigSyncReplicaPublicationReadScope.current(identity: clientIdentity),
                   let fileStore = store as? FileKeyValueStore,
                   borrowed.storeURL == fileStore.fileURL.standardizedFileURL else { return nil }
             return borrowed.identity
         }
-        guard let installationBefore =
-                clientIdentity.currentInstallationIdentifier(),
-              let binding = try? BigSyncReplicaBindingStateStore.load(
-                store: store,
-                key: key
-              ),
-              let installationAfter =
-                clientIdentity.currentInstallationIdentifier(),
-              installationBefore == installationAfter,
-              binding.installationIdentityDigest
-                == BigSyncReplicaBindingStateStore
-                    .installationIdentityDigest(
-                        for: installationBefore
-                    ) else {
+        guard let installation = clientIdentity.currentInstallationIdentifier() else { return nil }
+
+        let identity: BigSyncMutationJournalIdentity?
+        if let fileStore = store as? FileKeyValueStore {
+            // A peer can replace the file while we wait for its lock. Only
+            // compare fingerprints from the admitted, validated snapshot.
+            identity = try fileStore.withDurableSnapshot { (values, fingerprint) -> BigSyncMutationJournalIdentity? in
+                if let fingerprint, let cachedIdentity,
+                   cachedIdentity.fingerprint == fingerprint,
+                   cachedIdentity.identity.installationIdentifier == installation {
+                    return cachedIdentity.identity
+                }
+                cachedIdentity = nil
+                guard let raw = values[key],
+                      let identity = try verifiedIdentity(for: installation, rawBinding: raw) else { return nil }
+                if let fingerprint { cachedIdentity = (fingerprint, identity) }
+                return identity
+            }
+        } else if let raw = try store.bigSyncDurableObject(forKey: key) {
+            identity = try verifiedIdentity(for: installation, rawBinding: raw)
+        } else {
             return nil
         }
-        return BigSyncMutationJournalIdentity(
-            installationIdentifier: installationBefore,
-            replicaBindingGenerationIdentifier:
-                binding.mutationGenerationIdentifier
-        )
+        guard clientIdentity.currentInstallationIdentifier() == installation else { return nil }
+        return identity
+    }
+
+    private func verifiedIdentity(for installation: String, rawBinding: Any) throws -> BigSyncMutationJournalIdentity? {
+        let binding = try BigSyncReplicaBindingStateStore.decode(rawBinding)
+        guard binding.installationIdentityDigest ==
+                BigSyncReplicaBindingStateStore.installationIdentityDigest(for: installation) else { return nil }
+        return BigSyncMutationJournalIdentity(installationIdentifier: installation,
+                                              binding: binding, transport: clientIdentity.recordTransport)
     }
 }
 

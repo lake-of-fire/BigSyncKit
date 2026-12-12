@@ -20,23 +20,20 @@ public extension ChangeMetadataRecordable {
     }
 
     func refreshChangeMetadata(explicitlyModified: Bool, at timestamp: Date) {
-        modifiedAt = timestamp
-        if explicitlyModified {
-            explicitlyModifiedAt = timestamp
-            recordBigSyncMutation(at: timestamp)
+        do {
+            try refreshChangeMetadataThrowing(explicitlyModified: explicitlyModified, at: timestamp)
+        } catch {
+            preconditionFailure("BigSync mutation identity is unavailable: \(error)")
         }
     }
 
-    /// Propagate this error out of the Realm write to roll back the model
-    /// update, metadata and pending journal row together.
-    func refreshChangeMetadataThrowing(
-        explicitlyModified: Bool,
-        at timestamp: Date = Date()
-    ) throws {
+    /// Use from a throwing Realm write body. Storage admission failures abort
+    /// that transaction, including its domain edits and pending journal row.
+    func refreshChangeMetadataThrowing(explicitlyModified: Bool, at timestamp: Date = Date()) throws {
         modifiedAt = timestamp
         if explicitlyModified {
             explicitlyModifiedAt = timestamp
-            try recordBigSyncMutationThrowing(at: timestamp)
+            try recordBigSyncMutation(at: timestamp)
         }
     }
 
@@ -47,10 +44,12 @@ public extension ChangeMetadataRecordable {
         at timestamp: Date,
         preparedWrite: BigSyncMutationTracking.PreparedWrite
     ) {
-        modifiedAt = timestamp
-        if explicitlyModified {
-            explicitlyModifiedAt = timestamp
-            recordBigSyncMutation(at: timestamp, preparedWrite: preparedWrite)
+        do {
+            try refreshChangeMetadataThrowing(
+                explicitlyModified: explicitlyModified, at: timestamp, preparedWrite: preparedWrite
+            )
+        } catch {
+            preconditionFailure("BigSync mutation identity is unavailable: \(error)")
         }
     }
 
@@ -62,7 +61,7 @@ public extension ChangeMetadataRecordable {
         modifiedAt = timestamp
         if explicitlyModified {
             explicitlyModifiedAt = timestamp
-            try recordBigSyncMutationThrowing(at: timestamp, preparedWrite: preparedWrite)
+            try recordBigSyncMutation(at: timestamp, preparedWrite: preparedWrite)
         }
     }
 
@@ -70,22 +69,11 @@ public extension ChangeMetadataRecordable {
     /// Queue that value for retransmission without manufacturing a later user
     /// edit clock. Custom delegates that mutate the object continue to use the
     /// ordinary explicit refresh path in RealmSwiftAdapter.
-    internal func journalCurrentValuePreservingChangeMetadata(at timestamp: Date) {
-        recordBigSyncMutation(at: timestamp)
+    internal func journalCurrentValuePreservingChangeMetadata(at timestamp: Date) throws {
+        try recordBigSyncMutation(at: timestamp)
     }
 
     private func recordBigSyncMutation(
-        at timestamp: Date,
-        preparedWrite: BigSyncMutationTracking.PreparedWrite? = nil
-    ) {
-        do {
-            try recordBigSyncMutationThrowing(at: timestamp, preparedWrite: preparedWrite)
-        } catch {
-            fatalError("BigSync mutation identity is unavailable: \(error)")
-        }
-    }
-
-    private func recordBigSyncMutationThrowing(
         at timestamp: Date,
         preparedWrite: BigSyncMutationTracking.PreparedWrite? = nil
     ) throws {
@@ -153,7 +141,7 @@ public extension ChangeMetadataRecordable {
             BigSyncRecordBaseline.invalidate(recordName: recordName, in: realm)
         }
         let mutationGeneration = try BigSyncMutationTrackingRegistry
-            .makeMutationGenerationThrowing(context: mutationContext)
+            .makeMutationGeneration(context: mutationContext)
         let accountScopeIdentifier = BigSyncMutationTrackingRegistry
             .accountScopeIdentifier(
                 for: object,
@@ -183,6 +171,10 @@ public extension ChangeMetadataRecordable {
         }
         if let accountScopeIdentifier {
             mutation.accountScopeIdentifier = accountScopeIdentifier
+        }
+        if BigSyncRecordLifecycle.usesVersionedNoteDeletion(type(of: object)), mutation.realm != nil,
+           realm.schema.objectSchema.contains(where: { $0.className == BigSyncRecordConflict.className() }) {
+            BigSyncRecordEvidenceStore.discardPendingDeletion(for: mutation, in: realm)
         }
         mutation.replicaBindingGenerationIdentifier =
             replicaBindingGenerationIdentifier

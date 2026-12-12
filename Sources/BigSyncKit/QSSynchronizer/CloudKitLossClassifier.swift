@@ -119,7 +119,8 @@ enum CloudKitLossClassifier {
             if item.error.domain == CKErrorDomain {
                 classifyCode(item.error.code, userInfo: info, zoneID: item.zone,
                              into: &classification)
-                if item.error.code == CKError.partialFailure.rawValue {
+                if item.error.code == CKError.partialFailure.rawValue || info[CKPartialErrorsByItemIDKey] != nil {
+                    if item.error.code != CKError.partialFailure.rawValue { classification.markIncomplete() }
                     let partial = cloudKitPartialErrors(in: info)
                     if !partial.isComplete { classification.markIncomplete() }
                     for (key, nested) in partial.entries {

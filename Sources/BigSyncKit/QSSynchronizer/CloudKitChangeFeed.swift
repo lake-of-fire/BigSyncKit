@@ -26,6 +26,22 @@ public enum CloudKitChangeFeedError: Error, Sendable, Equatable {
     case corruptCursor
 }
 
+/// An invalid continuation cannot safely make progress from the request
+/// cursor. Treat it as a failed page, without rebuilding the stored cursor.
+enum CloudKitPaginationError: LocalizedError, Equatable {
+    case databaseCursorDidNotAdvance
+    case recordZoneCursorDidNotAdvance
+
+    var errorDescription: String? {
+        switch self {
+        case .databaseCursorDidNotAdvance:
+            return "CloudKit did not provide a new database change cursor for the next page."
+        case .recordZoneCursorDidNotAdvance:
+            return "CloudKit did not provide a new record-zone change cursor for the next page."
+        }
+    }
+}
+
 /// Database and zone history tokens intentionally have distinct types. Their
 /// archived bytes are private to BigSyncKit so fakes can use stable cursors
 /// without fabricating `CKServerChangeToken` instances.
@@ -128,6 +144,58 @@ public struct CloudKitRecordZoneChangePage: Sendable {
         self.deletedRecordIDs = deletedRecordIDs
         self.moreComing = moreComing
     }
+
+    private struct ModificationIdentityMismatch: LocalizedError {
+        var errorDescription: String? {
+            "The returned CloudKit record ID does not match its modification key."
+        }
+    }
+
+    init<Modification>(
+        modificationResultsByID: [CKRecord.ID: Result<Modification, Error>],
+        changeToken: CKServerChangeToken?,
+        deletedRecordIDs: [CKRecord.ID],
+        moreComing: Bool,
+        recordForModification: (Modification) -> CKRecord
+    ) throws {
+        var records: [CKRecord] = []
+        records.reserveCapacity(modificationResultsByID.count)
+        var failures: [CKRecord.ID: Error] = [:]
+        for (recordID, result) in modificationResultsByID {
+            switch result {
+            case .success(let modification):
+                let record = recordForModification(modification)
+                guard record.recordID == recordID else {
+                    failures[recordID] = ModificationIdentityMismatch()
+                    continue
+                }
+                records.append(record)
+            case .failure(let error):
+                failures[recordID] = error
+            }
+        }
+
+        // A failed page must be replayed from the previous cursor. Keep the
+        // record ID for malformed modifications and singleton zone losses.
+        if failures.count == 1, let (recordID, error) = failures.first,
+           !(error is ModificationIdentityMismatch) {
+            let loss = CloudKitLossClassifier.classify(error: error, defaultZoneID: recordID.zoneID)
+            if loss.zoneDispositions.isEmpty {
+                throw error
+            }
+        }
+        guard failures.isEmpty else {
+            throw CKError(.partialFailure, userInfo: [
+                CKPartialErrorsByItemIDKey: failures.mapValues { $0 as NSError },
+            ])
+        }
+        self.init(
+            cursor: try RecordZoneChangeCursor(token: changeToken),
+            records: records,
+            deletedRecordIDs: deletedRecordIDs,
+            moreComing: moreComing
+        )
+    }
 }
 
 @available(iOS 15.0, macOS 12.0, watchOS 8.0, *)
@@ -164,7 +232,13 @@ extension DefaultCloudKitDatabaseAdapter: CloudKitChangeFeed {
     public func recordZoneChanges(in zoneID: CKRecordZone.ID, since cursor: RecordZoneChangeCursor?, desiredKeys: [CKRecord.FieldKey]?, resultsLimit: Int?) async throws -> CloudKitRecordZoneChangePage {
         return try await database.configuredWith(configuration: historyConfiguration(), body: { database in
             let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: try cursor?.token(), desiredKeys: desiredKeys, resultsLimit: resultsLimit)
-            return try CloudKitRecordZoneChangePage(cursor: try RecordZoneChangeCursor(token: page.changeToken), records: page.modificationResultsByID.values.map { try $0.get().record }, deletedRecordIDs: page.deletions.map(\.recordID), moreComing: page.moreComing)
+            return try CloudKitRecordZoneChangePage(
+                modificationResultsByID: page.modificationResultsByID,
+                changeToken: page.changeToken,
+                deletedRecordIDs: page.deletions.map(\.recordID),
+                moreComing: page.moreComing,
+                recordForModification: \.record
+            )
         })
     }
 }

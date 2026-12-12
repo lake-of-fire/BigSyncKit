@@ -79,6 +79,9 @@ extension SyncUndoCloseoutW1Tests {
                 XCTAssertEqual(tracking.entityState, .new,
                     "Provisional absence must not become a CloudKit deletion")
                 if commits { try realm.commitWrite() } else { realm.cancelWrite() }
+                if commits && !removesTarget {
+                    _ = try await adapter._test_forwardPendingMutations(in: realm)
+                }
                 let after = try await adapter.preparedRecordsToUpload(limit: 10,
                     restrictedToEntityType: W1UploadSnapshotRow.className())
                 if removesTarget && commits {
@@ -96,7 +99,7 @@ extension SyncUndoCloseoutW1Tests {
     func testUncontractedUploadIgnoresProvisionalTrackingGenerationAndRemoval() async throws {
         for removesTracking in [false, true] {
             for commits in [false, true] {
-                let (adapter, _, _, name, generation) = try await uploadSnapshotFixture()
+                let (adapter, realm, _, name, generation) = try await uploadSnapshotFixture()
                 let tracking = try XCTUnwrap(adapter.realmProvider?.persistenceRealm)
                 let row = try XCTUnwrap(tracking.object(ofType: SyncedEntity.self, forPrimaryKey: name))
                 tracking.beginWrite()
@@ -110,6 +113,14 @@ extension SyncUndoCloseoutW1Tests {
                 XCTAssertEqual(selected.first?.record["title"] as? String, "committed")
                 XCTAssertTrue(tracking.isInWriteTransaction)
                 if commits { try tracking.commitWrite() } else { tracking.cancelWrite() }
+                if commits && !removesTracking {
+                    try realm.write {
+                        let pending = try XCTUnwrap(
+                            realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)
+                        )
+                        pending.generation = "provisional-generation"
+                    }
+                }
                 let after = try await adapter.preparedRecordsToUpload(limit: 10,
                     restrictedToEntityType: W1UploadSnapshotRow.className())
                 if removesTracking && commits { XCTAssertTrue(after.isEmpty) }
@@ -244,6 +255,14 @@ extension SyncUndoCloseoutW1Tests {
                 XCTAssertEqual(during.first?.recordID.recordName, name)
                 XCTAssertTrue(tracking.isInWriteTransaction)
                 if commits { try tracking.commitWrite() } else { tracking.cancelWrite() }
+                if commits && !removesRow {
+                    try realm.write {
+                        let pending = try XCTUnwrap(
+                            realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)
+                        )
+                        pending.generation = "successor-deletion"
+                    }
+                }
                 let after = try await model.preparedRecordDeletions(limit: 10,
                     restrictedToEntityType: W1UploadSnapshotRow.className())
                 if removesRow && commits { XCTAssertTrue(after.isEmpty) }

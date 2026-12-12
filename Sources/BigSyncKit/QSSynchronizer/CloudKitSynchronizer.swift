@@ -6,11 +6,167 @@
 //
 
 import Foundation
+import class OSLog.OSLog
+import func OSLog.os_log
+#if os(iOS)
+import UIKit
+#endif
 import CloudKit
 import CryptoKit
 import Logging
 import RealmSwiftGaps
 import SwiftUtilities
+
+private let bigSyncExecutionDiagnosticLog = OSLog(
+    subsystem: "io.manabi.ManabiReader", category: "DurableExecution"
+)
+
+/// Owns only execution-lease state, never account or Realm publication state.
+/// Expiration signals the exact queued write rather than cancelling whichever
+/// synchronization attempt happens to be current when a callback is delivered.
+final class BigSyncWriteExecutionState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var interrupted = false
+    private var released = false
+    private var interruptionHandler: (@Sendable () -> Void)?
+    private var releaseHandler: (@Sendable () -> Void)?
+
+    var lease: RealmWriteExecutionLease {
+        RealmWriteExecutionLease(
+            checkpoint: { [self] in try checkpoint() },
+            installInterruptionHandler: { [self] in installInterruptionHandler($0) },
+            release: { [self] in release() }
+        )
+    }
+
+    func checkpoint() throws {
+        let denial = lock.withLock { (interrupted: interrupted, released: released) }
+        if denial.interrupted || denial.released {
+            os_log(.error, log: bigSyncExecutionDiagnosticLog,
+                   "operation=durable-execution.checkpoint interrupted=%{public}@ released=%{public}@ taskIsCancelled=%{public}@",
+                   denial.interrupted ? "true" : "false", denial.released ? "true" : "false",
+                   Task.isCancelled ? "true" : "false")
+            throw CancellationError()
+        }
+    }
+
+    func interrupt() {
+        let handler: (@Sendable () -> Void)? = lock.withLock {
+            guard !released else { return nil }
+            interrupted = true
+            return interruptionHandler
+        }
+        handler?()
+    }
+
+    func installInterruptionHandler(_ handler: @escaping @Sendable () -> Void) {
+        let callNow = lock.withLock {
+            if interrupted || released { return true }
+            interruptionHandler = handler
+            return false
+        }
+        if callNow { handler() }
+    }
+
+    func installReleaseHandler(_ handler: @escaping @Sendable () -> Void) {
+        let callNow = lock.withLock {
+            if released { return true }
+            releaseHandler = handler
+            return false
+        }
+        if callNow { handler() }
+    }
+
+    func release() {
+        let handler: (@Sendable () -> Void)? = lock.withLock {
+            guard !released else { return nil }
+            released = true
+            interruptionHandler = nil
+            let handler = releaseHandler
+            releaseHandler = nil
+            return handler
+        }
+        handler?()
+    }
+}
+
+/// A fresh assertion for one durable critical section. Network requests do not
+/// retain it, and long-lived observation tasks inherit this acquisition policy
+/// rather than an assertion belonging to a retired synchronization attempt.
+public enum BigSyncDurableWriteExecution {
+#if os(iOS)
+    @MainActor private static var hasInstalledApplicationPolicy = false
+#endif
+
+    /// Reject storage admission before UIKit supplies a valid application.
+    @MainActor
+    public static func prepareApplicationPolicy() {
+#if os(iOS)
+        guard !hasInstalledApplicationPolicy else { return }
+        RealmWriteExecutionProtection.installDefaultSynchronousAcquisition {
+            throw CancellationError()
+        }
+#endif
+    }
+    /// UIApplication's begin/end background-task APIs are explicitly
+    /// nonisolated and thread-safe. Capture its singleton on MainActor once;
+    /// subsequent acquisition/release must not hop there while a journal's
+    /// caller holds an account/database fence.
+    #if os(iOS)
+    @MainActor
+    public static func installApplicationPolicy(application: UIApplication) {
+        hasInstalledApplicationPolicy = true
+        RealmWriteExecutionProtection.installDefaultSynchronousAcquisition {
+            try makeLease(application: application)
+        }
+    }
+#endif
+
+    public static func acquire() async throws -> RealmWriteExecutionLease {
+        try Task.checkCancellation()
+        if let lease = try RealmWriteExecutionProtection.acquireSynchronousLease() {
+            return lease
+        }
+#if os(iOS)
+        // App startup owns policy installation; acquisition cannot initialize UIKit.
+        throw CancellationError()
+#else
+        return RealmWriteExecutionLease(
+            checkpoint: { try Task.checkCancellation() },
+            installInterruptionHandler: { _ in },
+            release: {}
+        )
+#endif
+    }
+
+#if os(iOS)
+    private static func makeLease(application: UIApplication) throws -> RealmWriteExecutionLease {
+        // Synchronous journal cleanup may intentionally finish after caller
+        // cancellation. Admission here depends on OS execution, not that flag;
+        // the owned Realm bridge enforces its own Task cancellation boundary.
+        let state = BigSyncWriteExecutionState()
+        let identifier = application.beginBackgroundTask(
+            withName: "Manabi durable write"
+        ) {
+            state.interrupt()
+        }
+        guard identifier != .invalid else {
+            os_log(.error, log: bigSyncExecutionDiagnosticLog,
+                   "operation=durable-execution.acquire backgroundTaskIdentifierInvalid=true taskIsCancelled=%{public}@",
+                   Task.isCancelled ? "true" : "false")
+            throw CancellationError()
+        }
+        state.installReleaseHandler { application.endBackgroundTask(identifier) }
+        do {
+            try state.checkpoint()
+            return state.lease
+        } catch {
+            state.release()
+            throw error
+        }
+    }
+#endif
+}
 
 /// Bridges callback-only CloudKit APIs without pinning the caller to a checked
 /// continuation after its task is cancelled. The callback may still arrive,
@@ -87,7 +243,7 @@ internal func awaitCancellableCloudKitCallback<Value: Sendable>(
 /// synchronizer's other local metadata rather than in a target Realm: a
 /// migration can be resumed after a process death before an adapter has opened
 /// its tracking Realm.
-private struct ChangeFeedMigrationState {
+internal struct ChangeFeedMigrationState {
     static let version = 3
     // Epochs are durable adapter identities, not merely counters inside one KVS
     // key. Reserve a disjoint range for each future migration version so a v2
@@ -219,7 +375,7 @@ public enum ChangeFeedMigrationError: LocalizedError, CustomNSError {
     internal func preservingOperationError(_ cause: Error) -> ChangeFeedMigrationError {
         let constraints = CloudKitRetryConstraints(cause)
         guard !constraints.isErrorGraphComplete || constraints.blocksAccountOperations
-                || constraints.requiresDeferredRetry || constraints.requestsTokenRecovery
+                || constraints.blocksImmediateRetry || constraints.requestsTokenRecovery
         else { return self }
         switch self {
         case .establishedZoneUnavailable(let zone, let kind):
@@ -854,12 +1010,18 @@ public class CloudKitSynchronizer: NSObject {
         public let accountScopeIdentifier: String
         public let replicaBindingGenerationIdentifier: String?
         public let runID: UUID
+        public let isEncryptedDataResetRecoveryActive: Bool
 
-        internal init(context: RunContext) {
+        internal init(
+            context: RunContext,
+            isEncryptedDataResetRecoveryActive: Bool = false
+        ) {
             accountScopeIdentifier = context.accountScopeIdentifier
             replicaBindingGenerationIdentifier =
                 context.replicaBindingGenerationIdentifier
             runID = context.runID
+            self.isEncryptedDataResetRecoveryActive =
+                isEncryptedDataResetRecoveryActive
         }
     }
 
@@ -1112,7 +1274,7 @@ public class CloudKitSynchronizer: NSObject {
     @BigSyncBackgroundActor
     var accountScopeInvalidationHandler:
         BigSyncBackgroundWorkerConfiguration.AccountScopeInvalidationHandler?
-    private var pendingAccountScopeInvalidation: (
+    internal private(set) var pendingAccountScopeInvalidation: (
         id: UUID,
         reason: BigSyncAccountScopeInvalidationReason
     )?
@@ -1222,7 +1384,7 @@ public class CloudKitSynchronizer: NSObject {
     /// but the excluded-from-backup sentinel did not. The synchronization
     /// bootstrap consumes this before any fetch can advance a token.
     internal private(set) var backupRestoreDetected = false
-    private var backupDetectionError: Error?
+    internal private(set) var backupDetectionError: Error?
     
     /// Indicates whether the instance is currently synchronizing data.
     @BigSyncBackgroundActor
@@ -1252,7 +1414,7 @@ public class CloudKitSynchronizer: NSObject {
     }
     
 //    @BigSyncBackgroundActor
-    public var delegate: CloudKitSynchronizerDelegate?
+    public weak var delegate: CloudKitSynchronizerDelegate?
     
     //    internal let dispatchQueue = DispatchQueue(label: "QSCloudKitSynchronizer")
 //    @BigSyncBackgroundActor
@@ -1268,12 +1430,21 @@ public class CloudKitSynchronizer: NSObject {
     internal var cancelSync = false
     @BigSyncBackgroundActor
     internal var retrySleepUntil: Date?
+    @BigSyncBackgroundActor
+    private var unpersistedTransientRetryState: TransientRetryState?
     /// In-memory mirror of the current account-scoped durable retry count.
     /// An explicit cancellation stops the active sleep but deliberately keeps
     /// a server-directed floor durable; account replacement rejects and clears
     /// a state belonging to another account.
     @BigSyncBackgroundActor
     internal var consecutiveTransientCloudKitFailures = 0
+    @BigSyncBackgroundActor
+    internal var consecutiveTokenRecoveryRetries = 0
+    @BigSyncBackgroundActor
+    internal var preparedZoneIDsInCurrentRun = Set<CKRecordZone.ID>()
+    internal var lastUploadPerformedMutations = false
+    @BigSyncBackgroundActor
+    internal var hasSupersededColdStartPublicationRestoration = false
     
     internal var uploadRetries = 0
     internal var didNotifyUpload = Set<CKRecordZone.ID>()
@@ -1319,7 +1490,7 @@ public class CloudKitSynchronizer: NSObject {
     /// Non-nil only for the attempt currently performing the durable
     /// change-feed migration.  Adapter state remains the source of truth for
     /// per-zone provenance; this value merely fences the orchestration.
-    private var activeChangeFeedMigration: ChangeFeedMigrationState?
+    internal var activeChangeFeedMigration: ChangeFeedMigrationState?
  
     internal let logger: Logging.Logger
     public let accountReplacementPolicy: BigSyncCloudAccountReplacementPolicy
@@ -1387,19 +1558,26 @@ public class CloudKitSynchronizer: NSObject {
             self.accountIdentifierProvider = accountIdentifierProvider
         } else {
             self.accountIdentifierProvider = {
+                let configuration = CKOperation.Configuration()
+                configuration.timeoutIntervalForRequest = 15
+                configuration.timeoutIntervalForResource = 20
                 let container = CKContainer(identifier: containerIdentifier)
-                return try await awaitCancellableCloudKitCallback(
-                    timeoutNanoseconds: 60_000_000_000
-                ) { completion in
-                    container.fetchUserRecordID { recordID, error in
-                        if let error {
-                            completion(.failure(error))
-                        } else if let recordID {
-                            completion(.success(recordID.recordName))
-                        } else {
-                            completion(.failure(
-                                OneOffRecordZoneResetError.cloudKitAccountUnavailable
-                            ))
+                return try await container.configuredWith(
+                    configuration: configuration
+                ) { configuredContainer in
+                    try await awaitCancellableCloudKitCallback(
+                        timeoutNanoseconds: 20_000_000_000
+                    ) { completion in
+                        configuredContainer.fetchUserRecordID { recordID, error in
+                            if let error {
+                                completion(.failure(error))
+                            } else if let recordID {
+                                completion(.success(recordID.recordName))
+                            } else {
+                                completion(.failure(
+                                    OneOffRecordZoneResetError.cloudKitAccountUnavailable
+                                ))
+                            }
                         }
                     }
                 }
@@ -1554,13 +1732,16 @@ public class CloudKitSynchronizer: NSObject {
         _ zoneID: CKRecordZone.ID,
         accountScopeIdentifier: String
     ) throws {
-        var state = storedZoneLifecycleState(
+        var state = try storedZoneLifecycleState(
             zoneID,
             accountScopeIdentifier: accountScopeIdentifier
         ) ?? baseZoneLifecycleState(
             zoneID,
             accountScopeIdentifier: accountScopeIdentifier
         )
+        if state["established"] as? Bool == true {
+            return
+        }
         state["established"] = true
         try persistZoneLifecycleState(
             state,
@@ -1593,23 +1774,23 @@ public class CloudKitSynchronizer: NSObject {
         )
     }
 
-    internal func configuredZoneIsEstablished(_ zoneID: CKRecordZone.ID) -> Bool {
+    internal func configuredZoneIsEstablished(_ zoneID: CKRecordZone.ID) throws -> Bool {
         guard let context = activeRunContext else { return false }
-        return storedZoneLifecycleState(
+        return try storedZoneLifecycleState(
             zoneID,
             accountScopeIdentifier: context.accountScopeIdentifier
         )?["established"] as? Bool == true
     }
 
-    internal func configuredZoneIsTerminal(_ zoneID: CKRecordZone.ID) -> Bool {
-        configuredZoneTerminalState(zoneID) != nil
+    internal func configuredZoneIsTerminal(_ zoneID: CKRecordZone.ID) throws -> Bool {
+        try configuredZoneTerminalState(zoneID) != nil
     }
 
     internal func configuredZoneTerminalState(
         _ zoneID: CKRecordZone.ID
-    ) -> CloudKitTerminalZoneState? {
+    ) throws -> CloudKitTerminalZoneState? {
         guard let context = activeRunContext,
-              let state = storedZoneLifecycleState(
+              let state = try storedZoneLifecycleState(
                 zoneID,
                 accountScopeIdentifier: context.accountScopeIdentifier
               ),
@@ -1629,14 +1810,18 @@ public class CloudKitSynchronizer: NSObject {
 
     internal func clearConfiguredZoneTerminal(
         _ zoneID: CKRecordZone.ID,
-        accountScopeIdentifier: String
+        accountScopeIdentifier: String,
+        resetEstablished: Bool = false
     ) throws {
-        guard var state = storedZoneLifecycleState(
+        guard var state = try storedZoneLifecycleState(
             zoneID,
             accountScopeIdentifier: accountScopeIdentifier
         ) else { return }
         state.removeValue(forKey: "terminal")
         state.removeValue(forKey: "terminalObservedAt")
+        if resetEstablished {
+            state["established"] = false
+        }
         try persistZoneLifecycleState(
             state,
             zoneID: zoneID,
@@ -1668,8 +1853,8 @@ public class CloudKitSynchronizer: NSObject {
     private func storedZoneLifecycleState(
         _ zoneID: CKRecordZone.ID,
         accountScopeIdentifier: String
-    ) -> [String: Any]? {
-        guard let state = keyValueStore.object(forKey: zoneLifecycleStateKey(
+    ) throws -> [String: Any]? {
+        guard let state = try keyValueStore.bigSyncDurableObject(forKey: zoneLifecycleStateKey(
             zoneID,
             accountScopeIdentifier: accountScopeIdentifier
         )) as? [String: Any],
@@ -1691,22 +1876,31 @@ public class CloudKitSynchronizer: NSObject {
             zoneID,
             accountScopeIdentifier: accountScopeIdentifier
         )
-        let previousValue = keyValueStore.object(forKey: key)
-        keyValueStore.set(value: state, forKey: key)
-        guard keyValueStore.synchronize?() == true,
-              let persisted = storedZoneLifecycleState(
+        let previousValue = try keyValueStore.bigSyncDurableObject(forKey: key)
+        do {
+            try keyValueStore.bigSyncSetDurably(value: state, forKey: key)
+            guard let persisted = try storedZoneLifecycleState(
                 zoneID,
                 accountScopeIdentifier: accountScopeIdentifier
-              ),
-              NSDictionary(dictionary: persisted).isEqual(to: state) else {
-            if let previousValue {
-                keyValueStore.set(value: previousValue, forKey: key)
-            } else {
-                keyValueStore.removeObject(forKey: key)
+            ), NSDictionary(dictionary: persisted).isEqual(to: state) else {
+                throw ChangeFeedMigrationPersistenceError.stateNotDurable
             }
-            _ = keyValueStore.synchronize?()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            restoreLegacyRecoveryValue(previousValue, forKey: key)
             throw ChangeFeedMigrationPersistenceError.stateNotDurable
         }
+    }
+
+    private func restoreLegacyRecoveryValue(_ value: Any?, forKey key: String) {
+        // Legacy stores mutate their in-process dictionary before synchronize
+        // can report failure. Restore that view without bypassing an atomic
+        // DurableKeyValueStore's own publication/error latch.
+        guard !(keyValueStore is any DurableKeyValueStore) else { return }
+        if let value { keyValueStore.set(value: value, forKey: key) }
+        else { keyValueStore.removeObject(forKey: key) }
+        _ = keyValueStore.synchronize?()
     }
 
     deinit {
@@ -1755,8 +1949,98 @@ public class CloudKitSynchronizer: NSObject {
     }
 
     @BigSyncBackgroundActor
+    internal func prepareForDatasetConflictResolution(
+        mode: BigSyncDatasetConflictResolutionMode
+    ) async throws {
+        // Resolve account scope BEFORE cancelling/wiping caches so an offline
+        // `accountIdentifierProvider()` failure cannot wipe local tracking or
+        // leave adapters stranded cancelled without persisting migration state.
+        var resolvedScope: String?
+        if let activeLease = try? accountScopeLease() {
+            resolvedScope = activeLease.accountScopeIdentifier
+        } else if !accountScopeAuthorityFence.requiresGenerationRotation,
+                  backupDetectionError == nil,
+                  !backupRestoreDetected,
+                  pendingAccountScopeInvalidation == nil,
+                  let persistedLease = try? readAccountScopeLeaseDurably().lease {
+            resolvedScope = persistedLease.accountScopeIdentifier
+        }
+        if resolvedScope == nil || resolvedScope?.isEmpty == true {
+            let accountIdentifier = try await accountIdentifierProvider()
+            resolvedScope = Self.accountScopeIdentifier(for: accountIdentifier)
+        }
+        guard let scope = resolvedScope, !scope.isEmpty else {
+            throw OneOffRecordZoneResetError.cloudKitAccountUnavailable
+        }
+
+        await cancelSynchronizationAndWait()
+        preparedZoneIDsInCurrentRun.removeAll()
+        activeChangeFeedMigration = nil
+
+        let stateKey = durableStateKey(
+            "ChangeFeedMigration.v\(ChangeFeedMigrationState.version).\(scope).\(recordZoneID.ownerName).\(recordZoneID.zoneName)"
+        )
+        let existingPropertyList = try keyValueStore.bigSyncDurableObject(forKey: stateKey) as? [String: Any]
+        let existingState = existingPropertyList.flatMap {
+            ChangeFeedMigrationState(
+                key: stateKey,
+                propertyList: $0,
+                accountScopeIdentifier: scope,
+                zoneID: recordZoneID
+            )
+        }
+        let previousEpoch = existingState?.epoch
+            ?? (ChangeFeedMigrationState.initialEpoch - 1)
+        let resetMode: ChangeFeedResetMode = switch mode {
+        case .adoptRemote: .serverReconciliation
+        case .replaceRemoteWithLocal: .localDatasetRebootstrap
+        }
+        // Carry any pending backup-restore event identifier into
+        // `.localDatasetRebootstrap` so `prepareRestoredBackupRecoveryIfNeeded`
+        // does not downgrade it to `.backupRestore` (which would drop restored
+        // local mutations instead of uploading them to the newly reset zone).
+        let carriedRestoreEventIdentifier: String?
+        if resetMode == .localDatasetRebootstrap,
+           BackupDetection.restoreResetIsRequired(
+            namespace: durableStateNamespace,
+            sharedSentinelBaseURL: backupDetectionBaseURL
+           ) {
+            carriedRestoreEventIdentifier = BackupDetection.restoreResetEventIdentifier(
+                namespace: durableStateNamespace,
+                sharedSentinelBaseURL: backupDetectionBaseURL
+            )
+        } else {
+            carriedRestoreEventIdentifier = nil
+        }
+        let requested = ChangeFeedMigrationState(
+            key: stateKey,
+            accountScopeIdentifier: scope,
+            zoneID: recordZoneID,
+            epoch: max(previousEpoch + 1, ChangeFeedMigrationState.initialEpoch),
+            mode: resetMode,
+            phase: .requested,
+            backupRestoreEventIdentifier: carriedRestoreEventIdentifier
+        )
+        try clearConfiguredZoneTerminal(
+            recordZoneID,
+            accountScopeIdentifier: scope,
+            resetEstablished: true
+        )
+        try persistChangeFeedMigrationState(requested)
+        // Keep adapters cancelled until the caller finishes wiping/rebuilding
+        // local Realms and starts the next `synchronizeCloudKit()` run, so live
+        // Realm observers cannot forward doomed local mutations into persistence
+        // between cache reset and local Realm cleanup/rebuild.
+        try await resetSyncCachesOwnedByCurrentFlow(
+            includingAdapters: true,
+            resumeAdapters: false
+        )
+    }
+
+    @BigSyncBackgroundActor
     private func resetSyncCachesOwnedByCurrentFlow(
-        includingAdapters: Bool
+        includingAdapters: Bool,
+        resumeAdapters: Bool = true
     ) async throws {
         clearDeviceIdentifier()
         try resetDatabaseToken()
@@ -1766,7 +2050,9 @@ public class CloudKitSynchronizer: NSObject {
         if includingAdapters {
             for adapter in modelAdapters {
                 try await adapter.resetSyncCaches()
-                try await adapter.unsetCancellation()
+                if resumeAdapters {
+                    try await adapter.unsetCancellation()
+                }
             }
         }
     }
@@ -1812,9 +2098,12 @@ public class CloudKitSynchronizer: NSObject {
             mode: .backupRestore,
             backupRestoreEventIdentifier: restoreEventIdentifier
         )
-        guard let recovery = storedChangeFeedMigrationState(for: context),
+        guard let recovery = try storedChangeFeedMigrationState(for: context),
               recovery.phase != .completed,
-              recovery.mode == .backupRestore else {
+              (recovery.mode == .backupRestore
+               || ((recovery.mode == .encryptedDataReset
+                    || recovery.mode == .localDatasetRebootstrap)
+                   && recovery.backupRestoreEventIdentifier == restoreEventIdentifier)) else {
             // The restore event remains on disk. Do not recreate upload state
             // or acknowledge recovery unless its migration envelope can be
             // read back from the client's durable store.
@@ -1827,7 +2116,8 @@ public class CloudKitSynchronizer: NSObject {
         // a new terminal marker and aborts before migration completion.
         try clearConfiguredZoneTerminal(
             recordZoneID,
-            accountScopeIdentifier: context.accountScopeIdentifier
+            accountScopeIdentifier: context.accountScopeIdentifier,
+            resetEstablished: true
         )
         try await revalidateRunContext(context)
     }
@@ -1869,10 +2159,10 @@ public class CloudKitSynchronizer: NSObject {
     ) throws {
         refreshBackupRestoreRequirement()
         guard backupRestoreDetected else { return }
-        guard let expectedEventIdentifier = expectedEventIdentifier
+        guard let expectedEventIdentifier = try expectedEventIdentifier
             ?? activeChangeFeedMigration?.backupRestoreEventIdentifier
             ?? activeRunContext.flatMap({ context in
-                storedChangeFeedMigrationState(for: context)?
+                try storedChangeFeedMigrationState(for: context)?
                     .backupRestoreEventIdentifier
             }) else {
             throw CocoaError(.fileReadCorruptFile)
@@ -1929,6 +2219,24 @@ public class CloudKitSynchronizer: NSObject {
         // intent without making CloudKit work user-interactive.
         synchronizationTask = Task(priority: .utility) { @BigSyncBackgroundActor [weak self] in
             guard let self else { return }
+#if DEBUG
+            let diagnosticCorrelationID = BigSyncDebugDiagnostics.currentOrNewCorrelationID()
+            let diagnosticStartedAt = DispatchTime.now().uptimeNanoseconds
+            BigSyncDebugDiagnostics.record(.syncWorkerStarted, correlationID: diagnosticCorrelationID)
+            defer {
+                BigSyncDebugDiagnostics.record(
+                    .syncWorkerSettled,
+                    correlationID: diagnosticCorrelationID,
+                    elapsedMilliseconds: (DispatchTime.now().uptimeNanoseconds - diagnosticStartedAt) / 1_000_000
+                )
+            }
+#endif
+            // Each actual Realm write owns its assertion through rollback or
+            // commit settlement, including writes in unstructured callbacks.
+            // A waiter or orchestration task may finish independently.
+            await RealmWriteExecutionProtection.$acquire.withValue({
+                try await BigSyncDurableWriteExecution.acquire()
+            }) {
             do {
                 await waitForRunCallbacksToFinish()
                 try checkSynchronizationAttempt(attemptID)
@@ -2017,8 +2325,8 @@ public class CloudKitSynchronizer: NSObject {
                 try await prepareRestoredBackupRecoveryIfNeeded(context: context)
                 let isRestoredBackupRecovery = backupRestoreDetected
                 if !isRestoredBackupRecovery,
-                   let terminalState = configuredZoneTerminalState(recordZoneID),
-                   !hasPendingEncryptedDataResetRecovery(context: context) {
+                   let terminalState = try configuredZoneTerminalState(recordZoneID),
+                   !(try hasPendingEncryptedDataResetRecovery(context: context)) {
                     let terminalZoneID = CKRecordZone.ID(
                         zoneName: terminalState.zoneName,
                         ownerName: terminalState.ownerName
@@ -2078,10 +2386,15 @@ public class CloudKitSynchronizer: NSObject {
                 // A new import attempt makes the previous terminal snapshot
                 // stale before its first page can become visible.
                 try clearDurablePublicationEvidence()
+                hasSupersededColdStartPublicationRestoration = true
                 if let handler =
                     synchronizationWillConsumeServerChangesHandler {
                     try await handler(
-                        SynchronizationBoundaryContext(context: context)
+                        SynchronizationBoundaryContext(
+                            context: context,
+                            isEncryptedDataResetRecoveryActive:
+                                isEncryptedDataResetRecoveryActive
+                        )
                     )
                     try await revalidateRunContext(context)
                 }
@@ -2090,6 +2403,7 @@ public class CloudKitSynchronizer: NSObject {
             } catch {
                 guard synchronizationAttemptID == attemptID else { return }
                 await failSynchronization(error: error, for: attemptID)
+            }
             }
         }
     }
@@ -2176,6 +2490,8 @@ public class CloudKitSynchronizer: NSObject {
         activeAccountValidationAuthority = nil
         activeReceiptAuthorizationID = nil
         reservedReceiptAuthorizationID = nil
+        activeChangeFeedMigration = nil
+        preparedZoneIDsInCurrentRun.removeAll()
         syncing = false
         synchronizationTask = nil
         retrySleepUntil = nil
@@ -2412,6 +2728,13 @@ public class CloudKitSynchronizer: NSObject {
         preserving operationError: Error
     ) async throws {
         if operationError is CancellationError { throw operationError }
+        try checkRunContext(context)
+        let constraints = CloudKitRetryConstraints(operationError)
+        try checkRunContext(context)
+        // A prior account rejection is already final. Probing again would
+        // wrap a pure account change and could issue account work after a
+        // wrapped rejection. Keep any original CloudKit causes intact.
+        if constraints.containsAccountChange { throw operationError }
         do {
             try await revalidateRunContext(context)
         } catch is CancellationError {
@@ -2683,7 +3006,7 @@ public class CloudKitSynchronizer: NSObject {
             }
             preparedReplicaBinding = binding
         } else {
-            previousAccountIdentifier = keyValueStore.object(
+            previousAccountIdentifier = try keyValueStore.bigSyncDurableObject(
                 forKey: cloudKitAccountIdentifierKey
             ) as? String
             preparedReplicaBinding = nil
@@ -3242,9 +3565,9 @@ public class CloudKitSynchronizer: NSObject {
         }
     }
 
-    private typealias PersistedAccountScopeLease = BigSyncPersistedAccountScopeLease
+    internal typealias PersistedAccountScopeLease = BigSyncPersistedAccountScopeLease
 
-    private func readAccountScopeLeaseDurably() throws
+    internal func readAccountScopeLeaseDurably() throws
         -> PersistedAccountScopeLease {
         guard let raw = try keyValueStore.bigSyncDurableObject(
             forKey: accountScopeLeaseKey
@@ -3288,9 +3611,19 @@ public class CloudKitSynchronizer: NSObject {
         )
     }
 
+    private var activeAccountScopeInvalidationTask: Task<Void, Error>?
+
     private func queueAccountScopeInvalidation(
         _ reason: BigSyncAccountScopeInvalidationReason
     ) {
+        // Never allow a weaker `.accountChanged` invalidation to overwrite an
+        // unconsumed `.restoreDetected` invalidation; backup-restore quarantine
+        // must take precedence.
+        if let existing = pendingAccountScopeInvalidation,
+           existing.reason == .restoreDetected,
+           reason != .restoreDetected {
+            return
+        }
         pendingAccountScopeInvalidation = (UUID(), reason)
     }
 
@@ -3302,11 +3635,32 @@ public class CloudKitSynchronizer: NSObject {
     }
 
     private func performPendingAccountScopeInvalidation() async throws {
-        guard let pending = pendingAccountScopeInvalidation else { return }
-        try invalidateAccountScopeLeaseDurably()
-        try await accountScopeInvalidationHandler?(pending.reason)
-        if pendingAccountScopeInvalidation?.id == pending.id {
-            pendingAccountScopeInvalidation = nil
+        while true {
+            if let existingTask = activeAccountScopeInvalidationTask {
+                try await existingTask.value
+                try Task.checkCancellation()
+                if pendingAccountScopeInvalidation == nil {
+                    return
+                }
+                continue
+            }
+            guard pendingAccountScopeInvalidation != nil else { return }
+            let task = Task { @BigSyncBackgroundActor in
+                defer { self.activeAccountScopeInvalidationTask = nil }
+                while let pending = self.pendingAccountScopeInvalidation {
+                    try self.invalidateAccountScopeLeaseDurably()
+                    try await self.accountScopeInvalidationHandler?(pending.reason)
+                    if self.pendingAccountScopeInvalidation?.id == pending.id {
+                        self.pendingAccountScopeInvalidation = nil
+                    }
+                }
+            }
+            activeAccountScopeInvalidationTask = task
+            try await task.value
+            try Task.checkCancellation()
+            if pendingAccountScopeInvalidation == nil {
+                return
+            }
         }
     }
 
@@ -3333,65 +3687,136 @@ public class CloudKitSynchronizer: NSObject {
         )
     }
 
-    private func persistedTransientRetryState() -> (
-        accountScopeIdentifier: String,
-        notBefore: Date,
-        consecutiveFailures: Int
-    )? {
-        guard let value = keyValueStore.object(
-            forKey: transientRetryStateKey
-        ) as? [String: Any],
-        let accountScopeIdentifier = value["accountScopeIdentifier"] as? String,
-        let notBefore = value["notBefore"] as? Date,
-        let consecutiveFailures = value["consecutiveFailures"] as? Int,
-        consecutiveFailures > 0 else {
-            return nil
-        }
-        return (accountScopeIdentifier, notBefore, consecutiveFailures)
+    private struct TransientRetryState: Equatable {
+        let accountScopeIdentifier: String
+        let notBefore: Date
+        let consecutiveFailures: Int
     }
 
-    internal func persistTransientRetryState(
-        context: RunContext,
-        notBefore: Date,
-        consecutiveFailures: Int
-    ) {
-        keyValueStore.set(
-            value: [
-                "accountScopeIdentifier": context.accountScopeIdentifier,
-                "notBefore": notBefore,
-                "consecutiveFailures": max(1, consecutiveFailures),
-            ],
+    private func persistedTransientRetryState() throws -> TransientRetryState? {
+        guard let rawValue = try keyValueStore.bigSyncDurableObject(
             forKey: transientRetryStateKey
+        ) else { return nil }
+        guard let value = rawValue as? [String: Any],
+        let accountScopeIdentifier = value["accountScopeIdentifier"] as? String,
+        !accountScopeIdentifier.isEmpty,
+        let notBefore = value["notBefore"] as? Date,
+        notBefore.timeIntervalSinceReferenceDate.isFinite,
+        let consecutiveFailures = value["consecutiveFailures"] as? Int,
+        consecutiveFailures > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return TransientRetryState(
+            accountScopeIdentifier: accountScopeIdentifier,
+            notBefore: notBefore,
+            consecutiveFailures: consecutiveFailures
         )
     }
 
-    internal func clearPersistedTransientRetryState() {
-        keyValueStore.removeObject(forKey: transientRetryStateKey)
+    @BigSyncBackgroundActor
+    internal func persistTransientRetryState(
+        context: RunContext,
+        notBefore: Date,
+        consecutiveFailures: Int,
+        validateOwnership: () throws -> Void = {}
+    ) {
+        guard (try? validateOwnership()) != nil,
+              notBefore.timeIntervalSinceReferenceDate.isFinite else { return }
+        let state: TransientRetryState
+        if let pending = unpersistedTransientRetryState,
+           pending.accountScopeIdentifier == context.accountScopeIdentifier,
+           pending.notBefore >= notBefore {
+            state = pending
+        } else {
+            state = TransientRetryState(
+                accountScopeIdentifier: context.accountScopeIdentifier,
+                notBefore: notBefore,
+                consecutiveFailures: max(1, consecutiveFailures)
+            )
+            // Keep a floor for later attempts in this process if either
+            // storage call fails or retires this attempt.
+            unpersistedTransientRetryState = state
+        }
+        do {
+            let existing = try persistedTransientRetryState()
+            // A custom store can retire this attempt during a read or write.
+            guard (try? validateOwnership()) != nil else { return }
+            if existing?.accountScopeIdentifier != state.accountScopeIdentifier
+                || (existing?.notBefore ?? .distantPast) < state.notBefore {
+                try keyValueStore.bigSyncSetDurably(value: [
+                    "accountScopeIdentifier": state.accountScopeIdentifier,
+                    "notBefore": state.notBefore,
+                    "consecutiveFailures": state.consecutiveFailures,
+                ], forKey: transientRetryStateKey)
+                guard (try? validateOwnership()) != nil else { return }
+            }
+            if unpersistedTransientRetryState == state {
+                unpersistedTransientRetryState = nil
+            }
+        } catch {
+            logger.warning("QSCloudKitSynchronizer >> Could not persist CloudKit retry deadline: \(error)")
+        }
     }
 
+    @BigSyncBackgroundActor
+    internal func clearPersistedTransientRetryState() {
+        unpersistedTransientRetryState = nil
+        try? keyValueStore.bigSyncRemoveDurably(forKey: transientRetryStateKey)
+    }
+
+    @BigSyncBackgroundActor
     internal func waitForPersistedTransientRetryIfNeeded(
         context: RunContext
     ) async throws {
-        guard let state = persistedTransientRetryState() else { return }
-        guard state.accountScopeIdentifier == context.accountScopeIdentifier else {
-            clearPersistedTransientRetryState()
-            return
-        }
-        consecutiveTransientCloudKitFailures = state.consecutiveFailures
-        let delay = state.notBefore.timeIntervalSinceNow
-        guard delay > 0 else {
-            clearPersistedTransientRetryState()
-            return
-        }
-        retrySleepUntil = state.notBefore
-        do {
-            try await BigSyncRetrySleep.sleep(for: delay)
-            try await revalidateRunContext(context)
+        try checkRunContext(context)
+        var retriedPendingWrite = false
+        while true {
+            let persisted = try persistedTransientRetryState()
+            try checkRunContext(context)
+            let pending = unpersistedTransientRetryState
+            let state = [persisted, pending].compactMap { $0 }.filter {
+                $0.accountScopeIdentifier == context.accountScopeIdentifier
+            }.max { $0.notBefore < $1.notBefore }
+            if let state {
+                consecutiveTransientCloudKitFailures = state.consecutiveFailures
+            }
+            let delay = state?.notBefore.timeIntervalSinceNow ?? 0
+            guard let state, delay > 0 else {
+                if persisted != nil {
+                    clearPersistedTransientRetryState()
+                    try checkRunContext(context)
+                } else {
+                    unpersistedTransientRetryState = nil
+                }
+                return
+            }
+            // Give storage one chance per attempt to recover the deadline
+            // before sleeping, so a subsequent launch can restore it.
+            if !retriedPendingWrite, pending == state,
+               persisted?.accountScopeIdentifier != state.accountScopeIdentifier
+                    || (persisted?.notBefore ?? .distantPast) < state.notBefore {
+                retriedPendingWrite = true
+                persistTransientRetryState(
+                    context: context,
+                    notBefore: state.notBefore,
+                    consecutiveFailures: state.consecutiveFailures,
+                    validateOwnership: { try checkRunContext(context) }
+                )
+                try checkRunContext(context)
+            }
+            retrySleepUntil = state.notBefore
+            do {
+                try await BigSyncRetrySleep.sleep(for: delay)
+                try await revalidateRunContext(context)
+            } catch {
+                if activeRunContext == context, retrySleepUntil == state.notBefore {
+                    retrySleepUntil = nil
+                }
+                throw error
+            }
             retrySleepUntil = nil
-            clearPersistedTransientRetryState()
-        } catch {
-            retrySleepUntil = nil
-            throw error
+            // Another observation may have extended the floor while we slept.
+            // Re-read it before clearing metadata or admitting transport.
         }
     }
 
@@ -3399,7 +3824,7 @@ public class CloudKitSynchronizer: NSObject {
     internal func _test_persistedTransientRetryNotBefore(
         accountScopeIdentifier: String
     ) -> Date? {
-        guard let state = persistedTransientRetryState(),
+        guard let state = try? persistedTransientRetryState(),
               state.accountScopeIdentifier == accountScopeIdentifier else {
             return nil
         }
@@ -3436,9 +3861,9 @@ public class CloudKitSynchronizer: NSObject {
     @BigSyncBackgroundActor
     private func storedChangeFeedMigrationState(
         for context: RunContext
-    ) -> ChangeFeedMigrationState? {
+    ) throws -> ChangeFeedMigrationState? {
         let key = changeFeedMigrationStateKey(for: context)
-        guard let propertyList = keyValueStore.object(forKey: key)
+        guard let propertyList = try keyValueStore.bigSyncDurableObject(forKey: key)
             as? [String: Any] else { return nil }
         return ChangeFeedMigrationState(
             key: key,
@@ -3456,10 +3881,10 @@ public class CloudKitSynchronizer: NSObject {
         // is not durable, the database cursor is still uncommitted and
         // CloudKit replays the loss event. No partially updated mode/epoch/
         // phase combination can be observed after relaunch.
-        let previousValue = keyValueStore.object(forKey: state.key)
-        keyValueStore.set(value: state.propertyList, forKey: state.key)
-        guard keyValueStore.synchronize?() == true,
-              let propertyList = keyValueStore.object(forKey: state.key)
+        let previousValue = try keyValueStore.bigSyncDurableObject(forKey: state.key)
+        do {
+            try keyValueStore.bigSyncSetDurably(value: state.propertyList, forKey: state.key)
+            guard let propertyList = try keyValueStore.bigSyncDurableObject(forKey: state.key)
                 as? [String: Any],
               let persisted = ChangeFeedMigrationState(
                 key: state.key,
@@ -3475,12 +3900,12 @@ public class CloudKitSynchronizer: NSObject {
               persisted.phase == state.phase,
               persisted.backupRestoreEventIdentifier
                 == state.backupRestoreEventIdentifier else {
-            if let previousValue {
-                keyValueStore.set(value: previousValue, forKey: state.key)
-            } else {
-                keyValueStore.removeObject(forKey: state.key)
+                throw ChangeFeedMigrationPersistenceError.stateNotDurable
             }
-            _ = keyValueStore.synchronize?()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            restoreLegacyRecoveryValue(previousValue, forKey: state.key)
             throw ChangeFeedMigrationPersistenceError.stateNotDurable
         }
     }
@@ -3488,8 +3913,8 @@ public class CloudKitSynchronizer: NSObject {
     @BigSyncBackgroundActor
     internal func hasPendingEncryptedDataResetRecovery(
         context: RunContext
-    ) -> Bool {
-        guard let state = storedChangeFeedMigrationState(for: context) else {
+    ) throws -> Bool {
+        guard let state = try storedChangeFeedMigrationState(for: context) else {
             return false
         }
         return state.phase != .completed && state.mode == .encryptedDataReset
@@ -3507,11 +3932,14 @@ public class CloudKitSynchronizer: NSObject {
         precondition(
             mode == .backupRestore
                 ? backupRestoreEventIdentifier.flatMap(UUID.init(uuidString:)) != nil
-                : backupRestoreEventIdentifier == nil,
-            "Only backup-restore recovery carries a restore event identifier"
+                : (backupRestoreEventIdentifier == nil
+                   || ((mode == .encryptedDataReset
+                        || mode == .localDatasetRebootstrap)
+                       && backupRestoreEventIdentifier.flatMap(UUID.init(uuidString:)) != nil)),
+            "Only backup-restore, local-dataset-rebootstrap, or superseding encrypted-data-reset recovery may carry a restore event identifier"
         )
         let stateKey = changeFeedMigrationStateKey(for: context)
-        let current = storedChangeFeedMigrationState(for: context)
+        let current = try storedChangeFeedMigrationState(for: context)
 
         // A migration already in progress owns valid provenance for this exact
         // epoch. Restarting its nil-token bootstrap is idempotent; incrementing
@@ -3526,6 +3954,33 @@ public class CloudKitSynchronizer: NSObject {
             // envelope copied from an older installation. Allocate a new
             // epoch below so a copied envelope cannot consume the newer
             // installation's restore event.
+        }
+
+        // Preserve any pending backup-restore event identifier when
+        // encrypted-data-reset or explicit local-dataset-rebootstrap recovery
+        // supersedes backupRestore so the two modes cannot ping-pong forever
+        // and the restore event is cleanly acknowledged once recovery completes.
+        if let current, current.phase != .completed,
+           (current.mode == .encryptedDataReset || current.mode == .localDatasetRebootstrap),
+           mode == .backupRestore,
+           current.backupRestoreEventIdentifier == backupRestoreEventIdentifier {
+            return
+        }
+
+        // Never downgrade a stronger local bootstrap recovery (.initialImport or
+        // .localDatasetRebootstrap) to a conservative .serverReconciliation.
+        // `.encryptedDataReset` is allowed to upgrade `.localDatasetRebootstrap`
+        // (both re-upload retained local data, and `.encryptedDataReset` clears
+        // the ADP terminal zone marker on completion).
+        if let current, current.phase != .completed,
+           current.mode == .localDatasetRebootstrap,
+           mode == .serverReconciliation {
+            return
+        }
+        if let current, current.phase != .completed,
+           current.mode == .initialImport,
+           mode == .serverReconciliation {
+            return
         }
 
         // A verified restore event describes the provenance of every migration
@@ -3551,6 +4006,19 @@ public class CloudKitSynchronizer: NSObject {
             return
         }
 
+        let carriedRestoreEventIdentifier: String?
+        if mode == .backupRestore {
+            carriedRestoreEventIdentifier = backupRestoreEventIdentifier
+        } else if mode == .encryptedDataReset,
+                  let current, current.phase != .completed,
+                  (current.mode == .backupRestore
+                   || current.mode == .localDatasetRebootstrap) {
+            carriedRestoreEventIdentifier = backupRestoreEventIdentifier
+                ?? current.backupRestoreEventIdentifier
+        } else {
+            carriedRestoreEventIdentifier = nil
+        }
+
         let previousEpoch = current?.epoch
             ?? (ChangeFeedMigrationState.initialEpoch - 1)
         let requested = ChangeFeedMigrationState(
@@ -3560,7 +4028,7 @@ public class CloudKitSynchronizer: NSObject {
             epoch: max(previousEpoch + 1, ChangeFeedMigrationState.initialEpoch),
             mode: mode,
             phase: .requested,
-            backupRestoreEventIdentifier: backupRestoreEventIdentifier
+            backupRestoreEventIdentifier: carriedRestoreEventIdentifier
         )
         try persistChangeFeedMigrationState(requested)
         activeChangeFeedMigration = nil
@@ -3580,7 +4048,7 @@ public class CloudKitSynchronizer: NSObject {
                 as? any ChangeFeedResetMigrating else { return }
 
         let stateKey = changeFeedMigrationStateKey(for: context)
-        var stored = storedChangeFeedMigrationState(for: context)
+        var stored = try storedChangeFeedMigrationState(for: context)
         if stored == nil {
             let initial = ChangeFeedMigrationState(
                 key: stateKey,
@@ -3594,6 +4062,7 @@ public class CloudKitSynchronizer: NSObject {
             stored = initial
         }
         guard var migration = stored, migration.phase != .completed else {
+            activeChangeFeedMigration = nil
             try completeRestoredBackupRecoveryIfNeeded(
                 expectedEventIdentifier: stored?
                     .backupRestoreEventIdentifier
@@ -3614,7 +4083,8 @@ public class CloudKitSynchronizer: NSObject {
                 if migration.mode == .encryptedDataReset {
                     try clearConfiguredZoneTerminal(
                         modelAdapter.recordZoneID,
-                        accountScopeIdentifier: context.accountScopeIdentifier
+                        accountScopeIdentifier: context.accountScopeIdentifier,
+                        resetEstablished: true
                     )
                 }
                 migration.phase = .completed
@@ -3720,7 +4190,8 @@ public class CloudKitSynchronizer: NSObject {
             // marker makes the crash window safely resumable.
             try clearConfiguredZoneTerminal(
                 modelAdapter.recordZoneID,
-                accountScopeIdentifier: migration.accountScopeIdentifier
+                accountScopeIdentifier: migration.accountScopeIdentifier,
+                resetEstablished: true
             )
         }
         migration.phase = .completed
@@ -3778,6 +4249,8 @@ public class CloudKitSynchronizer: NSObject {
         synchronizationAttemptID = UUID()
         cancelAttemptCallbacks(for: cancelledAttemptID)
         activeRunContext = nil
+        activeChangeFeedMigration = nil
+        preparedZoneIDsInCurrentRun.removeAll()
         activeAccountValidationAuthority = nil
         activeReceiptAuthorizationID = nil
         reservedReceiptAuthorizationID = nil
@@ -3789,8 +4262,10 @@ public class CloudKitSynchronizer: NSObject {
         }
         cancelSync = true
         syncing = false
+        lastUploadPerformedMutations = false
         retrySleepUntil = nil
         consecutiveTransientCloudKitFailures = 0
+        consecutiveTokenRecoveryRetries = 0
         
         for adapter in modelAdapters {
             adapter.cancelSynchronization()
@@ -3809,6 +4284,10 @@ public class CloudKitSynchronizer: NSObject {
     @BigSyncBackgroundActor
     public func cancelSynchronizationAndWait() async {
         cancelSynchronization()
+        // Capture each adapter's cancelled work before the first suspension.
+        // A foreground successor may start while processor/callback work joins;
+        // this older barrier must never discover and cancel its new tasks.
+        let adapterBarriers = modelAdapters.map { $0.captureCancellationBarrier() }
         // Do not await the orchestration task itself. An async CloudKit request
         // is allowed to ignore cooperative task cancellation and can therefore
         // remain suspended indefinitely. Attempt/run-context fencing prevents
@@ -3817,8 +4296,8 @@ public class CloudKitSynchronizer: NSObject {
         // durable state.
         await changeRequestProcessor.waitForProcessingToStop()
         await waitForRunCallbacksToFinish()
-        for adapter in modelAdapters {
-            await adapter.waitForCancellation()
+        for barrier in adapterBarriers {
+            await barrier()
         }
     }
     
@@ -3997,6 +4476,7 @@ extension CloudKitSynchronizer: ModelAdapterDelegate {
     }
     
     public func hasChangesToUpload() async {
+        guard !cancelledDueToUnauthentication else { return }
         guard !reportPendingCloudAccountPortIfNeeded() else { return }
         beginSynchronization()
     }

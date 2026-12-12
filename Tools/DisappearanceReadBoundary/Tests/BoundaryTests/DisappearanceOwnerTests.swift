@@ -412,7 +412,10 @@ extension DisappearanceOwnerTests {
     nonisolated func testEmptyMissingResponsePreservesExistingNoOpDuringCancellation() async throws {
         try await exerciseSnapshots { f in
             f.adapter.cancelSync = true
-            try await f.adapter.requeueMissingServerRecords([], matchingPreparedUploads: [])
+            do {
+                try await f.adapter.requeueMissingServerRecords([], matchingPreparedUploads: [])
+                XCTFail("Cancelled sync must reject missing-server requeue via operationOwnerValidator")
+            } catch is CancellationError {}
             XCTAssertFalse(try f.baseline().isComparisonInvalidated)
             XCTAssertEqual(f.mutation()?.generation, "generation-1")
             XCTAssertTrue(f.adapter.legacyRequeues.isEmpty)

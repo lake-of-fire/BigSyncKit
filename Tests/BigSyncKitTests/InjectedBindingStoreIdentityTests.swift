@@ -1,6 +1,7 @@
 import CloudKit
 import Darwin
 import Foundation
+import RealmSwift
 import RealmSwiftGaps
 import XCTest
 @testable import BigSyncKit
@@ -94,8 +95,11 @@ final class InjectedBindingStoreIdentityTests: XCTestCase {
             let publication = try identity.capturePublicationAdmission(store: store)
             let backup = try identity.captureLocalBackupAdmission(store: store)
             let provider = identity.makeMutationJournalIdentityProvider(store: store)
+            let throwingProvider = identity.makeThrowingMutationJournalIdentityProvider(store: store)
+            XCTAssertNotNil(try throwingProvider())
             XCTAssertThrowsError(try backup.withCurrent { () -> Void in
                 XCTAssertNil(provider())
+                XCTAssertNil(try throwingProvider())
                 XCTAssertThrowsError(try publication.validateHeldPublication())
                 XCTAssertThrowsError(try publication.withCurrent {})
                 throw Failure.handoff
@@ -246,8 +250,17 @@ final class InjectedBindingStoreIdentityTests: XCTestCase {
     func testPublicationHoldsRealBindingFileGuardAndBorrowsJournalIdentity() throws {
         try withResources { identity, store, root in
             _ = try identity.prepareReplicaBindingGenerationIdentifier(store: store)
+            let key = identity.durableStateNamespace + ".ReplicaBinding.v1"
+            _ = try BigSyncReplicaBindingStateStore.bindInitialAccount("account", store: store, key: key)
             let admission = try identity.capturePublicationAdmission(store: store)
             let provider = identity.makeMutationJournalIdentityProvider(store: store)
+            let throwingProvider = identity.makeThrowingMutationJournalIdentityProvider(store: store)
+            let context = try XCTUnwrap(throwingProvider()?.recordContext)
+            XCTAssertEqual(provider()?.recordContext, context)
+            try RealmWriteExecutionProtection.$synchronousAcquisition.withValue({ throw CancellationError() }) {
+                XCTAssertThrowsError(try throwingProvider()) { XCTAssertTrue($0 is CancellationError) }
+                XCTAssertNil(provider())
+            }
             let descriptor = Darwin.open(root.appendingPathComponent("bigsync-state.plist.lock").path, O_RDWR)
             XCTAssertGreaterThanOrEqual(descriptor, 0)
             guard descriptor >= 0 else { return }
@@ -255,6 +268,8 @@ final class InjectedBindingStoreIdentityTests: XCTestCase {
             try admission.withCurrent {
                 XCTAssertNotEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0,
                     "A separately opened writer cannot replace binding state during COMMIT")
+                XCTAssertEqual(try throwingProvider()?.recordContext, context)
+                XCTAssertEqual(provider()?.recordContext, context)
                 XCTAssertEqual(provider()?.installationIdentifier, admission.installationIdentifier)
                 XCTAssertEqual(provider()?.replicaBindingGenerationIdentifier, admission.replicaBindingGenerationIdentifier)
                 XCTAssertEqual(identity.currentMutationJournalIdentity(storeURL: store.fileURL), provider())
@@ -320,16 +335,24 @@ final class InjectedBindingStoreIdentityTests: XCTestCase {
             let original = try identity.prepareReplicaBindingGenerationIdentifier(store: store)
             let provider = identity.makeMutationJournalIdentityProvider(store: store)
             let key = identity.durableStateNamespace + ".ReplicaBinding.v1"
+            XCTAssertNil(provider()?.recordContext)
             _ = try BigSyncReplicaBindingStateStore.bindInitialAccount("account-a", store: store, key: key)
+            let bound = try XCTUnwrap(provider())
+            XCTAssertEqual(bound.recordContext, identity.recordTransport.context(account: "account-a", binding: original))
+            XCTAssertEqual(bound, BigSyncMutationJournalIdentity(installationIdentifier: bound.installationIdentifier,
+                replicaBindingGenerationIdentifier: original))
             let pending = try BigSyncReplicaBindingStateStore.requirePort(
                 sourceAccountScopeIdentifier: "account-a", destinationAccountScopeIdentifier: "account-b",
                 store: store, key: key
             )
             XCTAssertNotEqual(pending.bindingGenerationIdentifier, original)
             XCTAssertEqual(provider()?.replicaBindingGenerationIdentifier, pending.bindingGenerationIdentifier)
+            XCTAssertNil(provider()?.recordContext)
             XCTAssertEqual(try identity.prepareReplicaBindingGenerationIdentifier(store: store), pending.bindingGenerationIdentifier)
             _ = try BigSyncReplicaBindingStateStore.activatePort(pending, store: store, key: key)
             XCTAssertEqual(provider()?.replicaBindingGenerationIdentifier, pending.bindingGenerationIdentifier)
+            XCTAssertEqual(provider()?.recordContext, identity.recordTransport.context(
+                account: "account-b", binding: pending.bindingGenerationIdentifier))
         }
     }
 
@@ -836,6 +859,17 @@ final class BigSyncClientProcessPresenceTests: XCTestCase {
     }
 }
 
+@objc(BigSyncMetadataExecutionMutation)
+private final class MetadataExecutionMutation: Object, ChangeMetadataRecordable {
+    @Persisted(primaryKey: true) var id = "value"
+    @Persisted var value = "original"
+    @Persisted var createdAt = Date()
+    @Persisted var modifiedAt = Date()
+    @Persisted var explicitlyModifiedAt: Date?
+    @Persisted var isDeleted = false
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+}
+
 final class BigSyncMetadataExecutionTests: XCTestCase {
     private final class State: @unchecked Sendable {
         let lock = NSLock()
@@ -863,12 +897,34 @@ final class BigSyncMetadataExecutionTests: XCTestCase {
         try body(root)
     }
 
+    func testOnlyRetryingTheFailedKeyRestoresDurability() throws {
+        try withRoot { root in
+            var failNextWrite = true
+            let store = FileKeyValueStore(fileURL: root.appendingPathComponent("state.plist")) {
+                if failNextWrite {
+                    failNextWrite = false
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            }
+            XCTAssertThrowsError(try store.setDurably(value: "failed", forKey: "binding"))
+            try store.setDurably(value: "saved", forKey: "unrelated")
+            XCTAssertThrowsError(try store.validateDurability())
+            XCTAssertThrowsError(try store.withDurableSnapshot { _, _ in XCTFail("Uncommitted binding admitted") })
+            try store.setDurably(value: "retry", forKey: "binding")
+            try store.validateDurability()
+            XCTAssertEqual(try store.durableObject(forKey: "binding") as? String, "retry")
+            XCTAssertEqual(try store.durableObject(forKey: "unrelated") as? String, "saved")
+        }
+    }
+
     func testDeniedFileStoreReadAndWriteAreRetryableAndDoNotRetainLocks() throws {
         try withRoot { root in
             let url = root.appendingPathComponent("state.plist")
             let store = FileKeyValueStore(fileURL: url)
             try store.setDurably(value: "old", forKey: "value")
             try RealmWriteExecutionProtection.$synchronousAcquisition.withValue({ throw CancellationError() }) {
+                store.set(value: "denied", forKey: "value")
+                store.removeObject(forKey: "value")
                 XCTAssertThrowsError(try store.durableObject(forKey: "value")) { XCTAssertTrue($0 is CancellationError) }
                 XCTAssertThrowsError(try store.setDurably(value: "denied", forKey: "value")) { XCTAssertTrue($0 is CancellationError) }
             }
@@ -963,6 +1019,39 @@ final class BigSyncMetadataExecutionTests: XCTestCase {
             }
             XCTAssertFalse(FileManager.default.fileExists(atPath: sentinel.path))
             XCTAssertEqual(try BackupDetection.run(store: store, namespace: "metadata-test", sentinelURL: sentinel), .firstRun)
+        }
+    }
+
+    func testDeniedMutationIdentityReadRollsBackDomainAndJournalAndAllowsRetry() throws {
+        try withRoot { root in
+            let identity = BigSyncClientIdentity(synchronizerName: "metadata-rollback", containerName: "iCloud.test",
+                recordZoneID: .init(zoneName: "isolated"), sharedStateBaseURL: root)
+            _ = try identity.prepareReplicaBindingGenerationIdentifier()
+            let provider = identity.makeThrowingMutationJournalIdentityProvider()
+            XCTAssertNotNil(try provider(), "Warm the identity cache before denying admission")
+            var configuration = Realm.Configuration()
+            configuration.inMemoryIdentifier = UUID().uuidString
+            configuration.objectTypes = [MetadataExecutionMutation.self, BigSyncPendingMutation.self]
+            BigSyncMutationPolicy(excludedClassNames: []).install(configurations: [configuration], mutationJournalIdentityProvider: provider)
+            let realm = try Realm(configuration: configuration)
+            try RealmWriteExecutionProtection.$synchronousAcquisition.withValue({ throw CancellationError() }) {
+                XCTAssertThrowsError(try realm.write {
+                    let object = MetadataExecutionMutation()
+                    realm.add(object)
+                    object.value = "denied"
+                    try object.refreshChangeMetadataThrowing(explicitlyModified: true)
+                }) { XCTAssertTrue($0 is CancellationError) }
+            }
+            XCTAssertEqual(realm.objects(MetadataExecutionMutation.self).count, 0)
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 0)
+            try realm.write {
+                let object = MetadataExecutionMutation()
+                realm.add(object)
+                object.value = "saved"
+                try object.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            XCTAssertEqual(realm.objects(MetadataExecutionMutation.self).first?.value, "saved")
+            XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
         }
     }
 }

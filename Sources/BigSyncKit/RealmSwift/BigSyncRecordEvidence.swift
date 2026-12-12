@@ -91,12 +91,37 @@ enum BigSyncRecordEvidenceLimits {
     static let maximumConflictCount = 512
     static let maximumPreservationReceiptCount = 4096
 
-    static func admit(additionalBytes: Int, in realm: Realm) throws {
+    static func admit(
+        additionalBytes: Int,
+        namespace: String? = nil,
+        preservationNamespace: String? = nil,
+        in realm: Realm
+    ) throws {
+        // Purge stale prior-binding evidence for this same account/zone while
+        // preserving foreign-account/zone rows and note preservation receipts.
+        if let namespace, let preservationNamespace, !preservationNamespace.isEmpty {
+            let staleSubmissions = Array(realm.objects(BigSyncRecordSubmission.self).filter {
+                $0.namespace != namespace && $0.namespace.hasPrefix(preservationNamespace)
+            })
+            if !staleSubmissions.isEmpty {
+                realm.delete(staleSubmissions)
+            }
+            let staleConflicts = Array(realm.objects(BigSyncRecordConflict.self).filter {
+                !$0.isPreservationReceipt
+                    && $0.namespace != namespace
+                    && $0.namespace.hasPrefix(preservationNamespace)
+            })
+            if !staleConflicts.isEmpty {
+                realm.delete(staleConflicts)
+            }
+        }
         var bytes = 0
         for row in realm.objects(BigSyncRecordSubmission.self) {
+            if let namespace, row.namespace != namespace { continue }
             bytes += row.payload.count
         }
-        for row in realm.objects(BigSyncRecordConflict.self) {
+        for row in realm.objects(BigSyncRecordConflict.self) where !row.isResolved {
+            if let namespace, row.namespace != namespace { continue }
             bytes += row.localPayload.count + row.incomingPayload.count
         }
         guard additionalBytes <= maximumRealmBytes - bytes else {
@@ -111,8 +136,18 @@ enum BigSyncRecordEvidenceLimits {
 struct BigSyncRecordPayload: Codable {
     let recordArchive: Data
     let assets: [String: Data]
+    // Local-only evidence carried by a replacement note tombstone. Older
+    // archives omit it. Never retain the superseded live text or send this
+    // digest to CloudKit. The submission identity also covers these bytes.
+    let supersededNoteDigest: String?
 
-    static func encode(_ record: CKRecord) throws -> Data {
+    static func noteDigest(_ fields: [String: Data]) -> String {
+        identity(["superseded-note-v1"] + fields.keys.sorted().flatMap {
+            [$0, fields[$0]!.base64EncodedString()]
+        })
+    }
+
+    static func encode(_ record: CKRecord, supersededNoteDigest: String? = nil) throws -> Data {
         guard let snapshot = record.copy() as? CKRecord else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(record.recordID.recordName)
         }
@@ -138,7 +173,8 @@ struct BigSyncRecordPayload: Codable {
                                                       requiringSecureCoding: true)
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        let encoded = try encoder.encode(Self(recordArchive: archive, assets: assets))
+        let encoded = try encoder.encode(Self(recordArchive: archive, assets: assets,
+                                              supersededNoteDigest: supersededNoteDigest))
         guard encoded.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes else {
             throw BigSyncRecordContractError.evidenceCapacityExceeded
         }
@@ -217,11 +253,18 @@ extension BigSyncRecordPayload {
         }
         let stringIntegers = (type(of: object) as? BigSyncStringEncodedIntegerModel.Type)?
             .bigSyncStringEncodedIntegerPropertyNames ?? []
+        let clearedContext = BigSyncRecordLifecycle.noteContextToClear(object)
         for property in object.objectSchema.properties {
             let key = property.name
             guard key != object.objectSchema.primaryKeyProperty?.name,
                   property.type != .linkingObjects else { continue }
-            guard !skipped.contains(key) else { record[key] = nil; continue }
+            guard !skipped.contains(key), !clearedContext.contains(key) else { record[key] = nil; continue }
+            // Also covers pre-upgrade deletes and full zone replacement.
+            if key == "text", (object as? SoftDeletable)?.isDeleted == true,
+               BigSyncRecordLifecycle.usesVersionedNoteDeletion(type(of: object)) {
+                record[key] = "" as CKRecordValue
+                continue
+            }
             let value = object[key]
             if property.isMap {
                 let map: [String: Any]
@@ -284,6 +327,8 @@ extension BigSyncRecordPayload {
 }
 
 struct BigSyncRecordEvidenceStore {
+    private static let noteReceiptPrefix = "note-preservation:"
+
     let context: BigSyncRecordRebaseContext
     let realm: Realm
 
@@ -295,12 +340,18 @@ struct BigSyncRecordEvidenceStore {
             forPrimaryKey: BigSyncRecordPayload.identity([context.namespace, recordName]))
     }
 
-    func stage(record: CKRecord, generation: String, proof: BigSyncPreparedRecordBase) throws {
+    func stage(record: CKRecord, generation: String, proof: BigSyncPreparedRecordBase,
+               supersededNoteDigest: String? = nil) throws {
         precondition(realm.isInWriteTransaction)
         try context.validate(in: realm)
         guard submission(recordName: record.recordID.recordName) == nil else { return }
-        let payload = try BigSyncRecordPayload.encode(record)
-        try BigSyncRecordEvidenceLimits.admit(additionalBytes: payload.count, in: realm)
+        let payload = try BigSyncRecordPayload.encode(record, supersededNoteDigest: supersededNoteDigest)
+        try BigSyncRecordEvidenceLimits.admit(
+            additionalBytes: payload.count,
+            namespace: context.namespace,
+            preservationNamespace: context.preservationNamespace,
+            in: realm
+        )
         let row = BigSyncRecordSubmission()
         row.id = BigSyncRecordPayload.identity([context.namespace, record.recordID.recordName])
         row.recordName = record.recordID.recordName
@@ -346,10 +397,17 @@ struct BigSyncRecordEvidenceStore {
         identity += incomingFields.keys.sorted().map { "incoming:" + $0 + ":" + incomingFields[$0]!.base64EncodedString() }
         let id = BigSyncRecordPayload.identity(identity)
         if realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: id) != nil { return id }
-        guard realm.objects(BigSyncRecordConflict.self).where({ !$0.isPreservationReceipt }).count < BigSyncRecordEvidenceLimits.maximumConflictCount else {
+        guard realm.objects(BigSyncRecordConflict.self).where({
+            $0.namespace == context.namespace && !$0.isPreservationReceipt && !$0.isResolved
+        }).count < BigSyncRecordEvidenceLimits.maximumConflictCount else {
             throw BigSyncRecordContractError.evidenceCapacityExceeded
         }
-        try BigSyncRecordEvidenceLimits.admit(additionalBytes: local.count + remote.count, in: realm)
+        try BigSyncRecordEvidenceLimits.admit(
+            additionalBytes: local.count + remote.count,
+            namespace: context.namespace,
+            preservationNamespace: context.preservationNamespace,
+            in: realm
+        )
         let row = BigSyncRecordConflict()
         row.id = id
         row.recordName = record.recordID.recordName
@@ -365,58 +423,211 @@ struct BigSyncRecordEvidenceStore {
         return id
     }
 
+    private func notePreservationHash(
+        recordName: String, zone: CKRecordZone.ID, fields: [String: Data], fieldNames: Set<String>
+    ) -> String {
+        let parts = ["bigsync-note-conflict-copy-v1", context.preservationNamespace,
+                     zone.ownerName, zone.zoneName, recordName] + fieldNames.sorted().map {
+            $0 + ":" + (fields[$0]?.base64EncodedString() ?? "")
+        }
+        return BigSyncRecordPayload.identity(parts)
+    }
+
+    // Before sync admission there is no verified zone namespace. Keep only
+    // field digests, fenced by the exact local deletion generation. Promote
+    // them to scoped replay protection during the first import or save.
+    private static let pendingReason = "note-pending-deletion"
+
+    private struct SupersededNote: Codable {
+        let namespace: String
+        let schemaSignature: String
+        let comparisonRevision: String?
+        let textDigest: Data
+        let recordDigest: String
+    }
+
+    /// Use the journal's durable account and zone authority even for the
+    /// first upload, when no accepted baseline exists. During a port, or
+    /// with a custom provider lacking that authority, leave unverified
+    /// archives for the next authorized adapter pass.
+    static func recordNoteDeletion(
+        _ note: Object, digest: Data?, mutation: BigSyncPendingMutation, in realm: Realm
+    ) throws {
+        precondition(realm.isInWriteTransaction)
+        let type = type(of: note)
+        guard realm.schema[BigSyncRecordSubmission.className()] != nil,
+              realm.schema[BigSyncRecordConflict.className()] != nil else {
+            throw BigSyncRecordContractError.missingEvidenceSchema(type.className())
+        }
+        let name = mutation.recordName
+        var archivedDigests = Data()
+        if !realm.objects(BigSyncRecordSubmission.self).where({ $0.recordName == name }).isEmpty {
+            guard let identity = try BigSyncMutationTracking.currentJournalIdentity(
+                verifyingPendingMutationsFor: [note], in: realm
+            ) else { throw CancellationError() }
+            if let context = identity.recordContext, context.binding == mutation.replicaBindingGenerationIdentifier,
+               mutation.accountScopeIdentifier == nil || mutation.accountScopeIdentifier == context.account {
+                let store = BigSyncRecordEvidenceStore(context: context, realm: realm)
+                if let row = store.submission(recordName: name),
+                   let prior = try store.retireLiveNote(row, note: note, name: name, identity: identity) {
+                    archivedDigests = try PropertyListEncoder().encode(prior)
+                }
+            }
+        }
+        guard digest != nil || !archivedDigests.isEmpty else { return }
+        rememberPendingDeletion(digest ?? Data(), mutation: mutation, in: realm, archivedDigests: archivedDigests)
+    }
+
+    private func retireLiveNote(
+        _ row: BigSyncRecordSubmission, note: Object, name: String, identity: BigSyncMutationJournalIdentity
+    ) throws -> SupersededNote? {
+        try Task.checkCancellation()
+        guard row.recordName == name, row.namespace.utf8.elementsEqual(context.namespace.utf8),
+              BigSyncPendingMutation.wasCreatedInMutationJournalIdentity(row.generation, identity: identity),
+              let contract = try BigSyncCompiledRecordContract.compile(note) else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+        }
+        let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+        let revision = base.flatMap {
+            ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                ? $0.revision : nil
+        }
+        // Retire obsolete candidates without granting them replay rights.
+        guard contract.acceptsBaselineSignature(row.schemaSignature), row.comparisonRevision == revision else {
+            realm.delete(row)
+            return nil
+        }
+        let record = try BigSyncRecordPayload.decode(row.payload)
+        guard let zoneID = identity.recordAuthority?.transport.zoneID, record.recordID.zoneID == zoneID else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+        }
+        let fields = try row.validatedFields(of: record, type: type(of: note))
+        guard let text = fields["text"] else { throw BigSyncRecordRebaseError.inconsistentReceipt(name) }
+        guard record["isDeleted"] as? Bool != true else { return nil }
+        let prior = SupersededNote(namespace: context.namespace, schemaSignature: row.schemaSignature,
+            comparisonRevision: revision, textDigest: text, recordDigest: BigSyncRecordPayload.noteDigest(fields))
+        realm.delete(row)
+        return prior
+    }
+
+    static func rememberPendingDeletion(
+        _ digest: Data, mutation: BigSyncPendingMutation, in realm: Realm, archivedDigests: Data = Data()
+    ) {
+        precondition(realm.isInWriteTransaction)
+        let receipt = BigSyncRecordConflict()
+        receipt.id = pendingReason + ":" + mutation.recordName
+        receipt.recordName = mutation.recordName
+        receipt.entityType = mutation.entityType
+        receipt.generation = mutation.generation
+        receipt.reason = pendingReason
+        receipt.localPayload = digest
+        receipt.incomingPayload = archivedDigests
+        receipt.isResolved = true
+        receipt.isPreservationReceipt = true
+        // This is live deletion evidence, not historical deduplication.
+        // The primary key bounds it to one proof per pending note.
+        realm.add(receipt, update: .modified)
+    }
+
+    static func discardPendingDeletion(for mutation: BigSyncPendingMutation, in realm: Realm) {
+        precondition(realm.isInWriteTransaction)
+        let key = pendingReason + ":" + mutation.recordName
+        guard let receipt = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: key),
+              receipt.isResolved, receipt.isPreservationReceipt, receipt.reason == pendingReason,
+              receipt.generation == mutation.generation, receipt.entityType == mutation.entityType,
+              receipt.recordName == mutation.recordName else { return }
+        realm.delete(receipt)
+    }
+
+    @discardableResult
+    func admitPendingDeletion(
+        record: CKRecord, generation: String, contract: BigSyncCompiledRecordContract?,
+        revision: String?
+    ) throws -> String? {
+        let name = record.recordID.recordName
+        let key = Self.pendingReason + ":" + name
+        guard let receipt = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: key),
+              receipt.isResolved, receipt.isPreservationReceipt, receipt.reason == Self.pendingReason,
+              receipt.entityType == record.recordType, receipt.recordName == name,
+              receipt.generation == generation else { return nil }
+        try context.validate(in: realm)
+        if !receipt.localPayload.isEmpty {
+            guard receipt.localPayload.count == 32 else {
+                throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+            }
+            try rememberDeletedNoteText(receipt.localPayload, record: record)
+        }
+        var supersededNoteDigest: String?
+        if !receipt.incomingPayload.isEmpty {
+            guard receipt.incomingPayload.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes else {
+                throw BigSyncRecordContractError.evidenceCapacityExceeded
+            }
+            let entry = try PropertyListDecoder().decode(SupersededNote.self, from: receipt.incomingPayload)
+            if entry.namespace.utf8.elementsEqual(context.namespace.utf8),
+               contract?.acceptsBaselineSignature(entry.schemaSignature) == true,
+               entry.comparisonRevision == revision {
+                guard entry.textDigest.count == 32,
+                      BigSyncCompiledRecordContract.isValidHexSignature(entry.recordDigest) else {
+                    throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+                }
+                try rememberDeletedNoteText(entry.textDigest, record: record)
+                supersededNoteDigest = entry.recordDigest
+            }
+        }
+        realm.delete(receipt)
+        return supersededNoteDigest
+    }
+
+    /// Claim the recovery identity for known deleted text. A stale device
+    /// may re-send that text with newer context after the baseline is blank.
+    /// The receipt needs only the hash, never a recovery copy or its text.
+    func rememberDeletedNoteText(_ textDigest: Data, record: CKRecord) throws {
+        let hash = notePreservationHash(recordName: record.recordID.recordName, zone: record.recordID.zoneID,
+                                        fields: ["text": textDigest], fieldNames: ["text"])
+        _ = try claimNoteReceipt(hash: hash, record: record, reason: "note-text-deleted")
+    }
+
+    // Every replica derives the same UUID for the same losing text. If its
+    // first observation of that UUID is a peer deletion, an untouched local
+    // recovery copy must not itself generate another recovery copy.
+    func isUneditedRecoveryCopy(_ object: Object, record: CKRecord, fields: [String: Data]) -> Bool {
+        guard let key = object.objectSchema.primaryKeyProperty,
+              let localID = object[key.name] as? UUID else { return false }
+        let uuid = localID.uuid
+        guard uuid.6 >> 4 == 8 else { return false }
+        // The first six bytes are unchanged by the UUID version/variant bits.
+        let prefix = Self.noteReceiptPrefix + String(localID.uuidString.prefix(13))
+            .replacingOccurrences(of: "-", with: "").lowercased()
+        let entity = record.recordType
+        let receipts = realm.objects(BigSyncRecordConflict.self).where {
+            $0.id.starts(with: prefix) && $0.entityType == entity && $0.isResolved && $0.isPreservationReceipt
+                && $0.reason == "note-copy-preserved"
+        }
+        for receipt in receipts {
+            let hash = notePreservationHash(recordName: receipt.recordName, zone: record.recordID.zoneID,
+                                            fields: fields, fieldNames: ["text"])
+            if receipt.id == Self.noteReceiptPrefix + hash, Self.copyUUID(hash) == localID {
+                return true
+            }
+        }
+        return false
+    }
+
     func preserveNoteCopy(
         losingObject: Object, record: CKRecord, fieldNames: Set<String>
     ) throws {
-        precondition(realm.isInWriteTransaction)
-        try context.validate(in: realm)
-        let fields = try BigSyncRecordFingerprint.fields(of: losingObject)
-        let parts = ["bigsync-note-conflict-copy-v1", context.preservationNamespace,
-                     record.recordID.zoneID.ownerName, record.recordID.zoneID.zoneName,
-                     record.recordID.recordName] + fieldNames.sorted().map {
-            $0 + ":" + (fields[$0]?.base64EncodedString() ?? "")
-        }
-        let hash = BigSyncRecordPayload.identity(parts)
-        var bytes = stride(from: 0, to: 32, by: 2).map { offset -> UInt8 in
-            let start = hash.index(hash.startIndex, offsetBy: offset)
-            return UInt8(hash[start..<hash.index(start, offsetBy: 2)], radix: 16)!
-        }
-        bytes[6] = (bytes[6] & 0x0f) | 0x80 // UUID v8: application-defined SHA-256 identity
-        bytes[8] = (bytes[8] & 0x3f) | 0x80
-        let hex = bytes.map { String(format: "%02x", $0) }.joined()
-        let cuts = [0, 8, 12, 16, 20, 32]
-        let uuid = UUID(uuidString: zip(cuts, cuts.dropFirst()).map { a, b in
-            String(hex[hex.index(hex.startIndex, offsetBy: a)..<hex.index(hex.startIndex, offsetBy: b)])
-        }.joined(separator: "-"))!
         let type = type(of: losingObject)
-        guard let key = losingObject.objectSchema.primaryKeyProperty, key.type == .UUID else {
+        guard let key = losingObject.objectSchema.primaryKeyProperty, key.type == .UUID,
+              type.className() == record.recordType else {
             throw BigSyncRecordContractError.invalidDeclaration(type.className())
         }
-        let receiptID = "note-preservation:" + hash
-        if let receipt = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: receiptID) {
-            guard receipt.isPreservationReceipt, receipt.isResolved,
-                  receipt.recordName == record.recordID.recordName,
-                  receipt.entityType == type.className() else {
-                throw BigSyncRecordContractError.staleConflict
-            }
-            return
-        }
-        guard realm.objects(BigSyncRecordConflict.self).where({ $0.isPreservationReceipt }).count
-                < BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount else {
-            throw BigSyncRecordContractError.evidenceCapacityExceeded
-        }
-        let receipt = BigSyncRecordConflict()
-        receipt.id = receiptID
-        receipt.namespace = context.namespace
-        receipt.recordName = record.recordID.recordName
-        receipt.entityType = type.className()
-        receipt.reason = "note-copy-preserved"
-        receipt.isResolved = true
-        receipt.isPreservationReceipt = true
-        realm.add(receipt)
+        let fields = try BigSyncRecordFingerprint.fields(of: losingObject)
+        let hash = notePreservationHash(recordName: record.recordID.recordName, zone: record.recordID.zoneID,
+                                        fields: fields, fieldNames: fieldNames)
+        guard try claimNoteReceipt(hash: hash, record: record, reason: "note-copy-preserved") else { return }
+        let uuid = Self.copyUUID(hash)
         if realm.object(ofType: type, forPrimaryKey: uuid) != nil {
-            // Keep an existing edited/deleted copy and backfill its durable
-            // receipt. Normal physical cleanup may remove that copy later.
+            // Preserve the user's edits or deletion of an existing recovery copy.
             return
         }
         var values = [String: Any]()
@@ -426,7 +637,62 @@ struct BigSyncRecordEvidenceStore {
         values[key.name] = uuid
         values["isDeleted"] = false
         let copy = realm.create(type, value: values)
-        (copy as? ChangeMetadataRecordable)?.journalCurrentValuePreservingChangeMetadata(at: Date())
+        try (copy as? ChangeMetadataRecordable)?.journalCurrentValuePreservingChangeMetadata(at: Date())
+    }
+
+    private static func copyUUID(_ hash: String) -> UUID {
+        var bytes = stride(from: 0, to: 32, by: 2).map { offset -> UInt8 in
+            let start = hash.index(hash.startIndex, offsetBy: offset)
+            return UInt8(hash[start..<hash.index(start, offsetBy: 2)], radix: 16)!
+        }
+        bytes[6] = (bytes[6] & 0x0f) | 0x80 // UUID v8: application-defined SHA-256 identity
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    private func claimNoteReceipt(hash: String, record: CKRecord, reason: String) throws -> Bool {
+        precondition(realm.isInWriteTransaction)
+        try context.validate(in: realm)
+        let receiptID = Self.noteReceiptPrefix + hash
+        if let receipt = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: receiptID) {
+            guard receipt.isPreservationReceipt, receipt.isResolved,
+                  receipt.recordName == record.recordID.recordName,
+                  receipt.entityType == record.recordType else {
+                throw BigSyncRecordContractError.staleConflict
+            }
+            return false
+        }
+        makeRoomForResolvedReceipt(reason: reason)
+        let receipt = BigSyncRecordConflict()
+        receipt.id = receiptID
+        receipt.namespace = context.namespace
+        receipt.recordName = record.recordID.recordName
+        receipt.entityType = record.recordType
+        receipt.reason = reason
+        receipt.isResolved = true
+        receipt.isPreservationReceipt = true
+        realm.add(receipt)
+        return true
+    }
+
+    private func makeRoomForResolvedReceipt(reason: String) {
+        // Separate caps keep bulk note deletion from evicting the receipts
+        // which prevent already deleted recovery copies from reappearing.
+        // Receipt identity spans binding rotations for one account and zone.
+        // Other accounts and zones cannot evict this owner's replay protection.
+        let owner = context.preservationNamespace
+        let existingReceipts = realm.objects(BigSyncRecordConflict.self).where {
+            $0.isPreservationReceipt && $0.isResolved && $0.reason == reason
+                && $0.namespace.starts(with: owner)
+        }
+        if existingReceipts.count >= BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount {
+            let overflow = existingReceipts.count - BigSyncRecordEvidenceLimits.maximumPreservationReceiptCount + 1
+            let staleReceipts = Array(
+                existingReceipts.sorted(byKeyPath: "createdAt", ascending: true).prefix(overflow)
+            )
+            realm.delete(staleReceipts)
+        }
     }
 }
 

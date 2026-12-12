@@ -138,6 +138,35 @@ extension CloudKitSynchronizer {
         return snapshot
     }
 
+    /// Offline display fallback bound to the current (or last durable unrotated)
+    /// account-scope lease without issuing a live `fetchUserRecordID` RPC.
+    @BigSyncBackgroundActor
+    internal func offlineSyncHealthSnapshotForCurrentLease() -> CloudKitSyncHealthSnapshot? {
+        guard !accountScopeAuthorityFence.requiresGenerationRotation,
+              backupDetectionError == nil,
+              !backupRestoreDetected,
+              pendingAccountScopeInvalidation == nil else {
+            return nil
+        }
+        let scopeIdentifier: String?
+        if let lease = try? accountScopeLease() {
+            scopeIdentifier = lease.accountScopeIdentifier
+        } else if let persistedLease = try? readAccountScopeLeaseDurably().lease {
+            // Persisted AccountScopeLease.v1 remains populated across cold
+            // starts and temporary auth/network stops, while .CKAccountChanged,
+            // backup restores, and account replacements durably clear it.
+            scopeIdentifier = persistedLease.accountScopeIdentifier
+        } else {
+            scopeIdentifier = nil
+        }
+        guard let scopeIdentifier,
+              let snapshot = persistedSyncHealthSnapshot(),
+              snapshot.accountScopeIdentifier == scopeIdentifier else {
+            return nil
+        }
+        return snapshot
+    }
+
     /// Records only a start or terminal state after the caller has validated
     /// the owning attempt/run context.  Retaining timestamps across categories
     /// makes a restart useful without storing an account identifier or token.

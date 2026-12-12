@@ -540,14 +540,14 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertEqual(reopened.objects(BigSyncRecordBaseline.self).first?.revision, fence)
         let newObject = try XCTUnwrap(restarted.decodedComparisonObject(oldRecord, type: W1ContractNote.self) as? W1ContractNote)
         newObject.id = noteID
-        try reopened.write { reopened.add(newObject); newObject.journalCurrentValuePreservingChangeMetadata(at: Date()) }
+        try reopened.write { reopened.add(newObject); try newObject.journalCurrentValuePreservingChangeMetadata(at: Date()) }
         try await restarted.didFinishImport()
         let current = try await restarted.preparedRecordsToUpload(limit: 50, restrictedToEntityType: nil)
         XCTAssertEqual(current.first?.comparisonBase?.fields, old.first?.comparisonBase?.fields)
         XCTAssertNotEqual(current.first?.comparisonBase?.submissionIdentity, old.first?.comparisonBase?.submissionIdentity)
         try await restarted.didUpload(savedRecords: current.map(\.record), matchingPreparedUploads: current)
         let acceptedRevision = reopened.objects(BigSyncRecordBaseline.self).first?.revision
-        try reopened.write { newObject.journalCurrentValuePreservingChangeMetadata(at: Date()) }
+        try reopened.write { try newObject.journalCurrentValuePreservingChangeMetadata(at: Date()) }
         try await restarted.didFinishImport()
         let latest = try await restarted.preparedRecordsToUpload(limit: 50, restrictedToEntityType: nil)
         let latestIdentity = reopened.objects(BigSyncRecordSubmission.self).first?.candidateIdentity
@@ -677,6 +677,7 @@ actor W1ScriptedTransport: CloudKitRecordStore, CloudKitRecordFetching,
     let servesZonePages: Bool
     var missingFirstSave: Bool
     var afterFirstSave: (@Sendable () async throws -> Void)?
+    var onFirstLookup: (@Sendable () async throws -> Void)?
     var calls = [Call]()
     var lookupCount = 0
     var storage = [CKRecord.ID: Data]()
@@ -684,9 +685,11 @@ actor W1ScriptedTransport: CloudKitRecordStore, CloudKitRecordFetching,
     var fetchedZoneCursorBytes = [Data?]()
 
     init(missingFirstSave: Bool = false, servesZonePages: Bool = false,
+         onFirstLookup: (@Sendable () async throws -> Void)? = nil,
          afterFirstSave: (@Sendable () async throws -> Void)? = nil) {
         self.missingFirstSave = missingFirstSave
         self.servesZonePages = servesZonePages
+        self.onFirstLookup = onFirstLookup
         self.afterFirstSave = afterFirstSave
     }
     func history() -> [Call] { calls }
@@ -700,6 +703,7 @@ actor W1ScriptedTransport: CloudKitRecordStore, CloudKitRecordFetching,
     }
     func fetchRecords(with recordIDs: [CKRecord.ID]) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
         lookupCount += 1
+        if lookupCount == 1 { try await onFirstLookup?() }
         return try Dictionary(uniqueKeysWithValues: recordIDs.map { id in
             if let bytes = storage[id] { return (id, .success(try BigSyncRecordPayload.decode(bytes))) }
             return (id, .failure(CKError(.unknownItem)))

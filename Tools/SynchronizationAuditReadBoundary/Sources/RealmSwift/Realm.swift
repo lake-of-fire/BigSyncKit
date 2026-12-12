@@ -36,8 +36,18 @@ public struct Results<Element: Object>: RandomAccessCollection {
     }
 }
 public enum RealmFixtureError: Error { case ownerHeld, frozenWrite }
+public final class NotificationToken: @unchecked Sendable {
+    public init() {}
+    public func invalidate() {}
+}
 public final class Realm: @unchecked Sendable {
+    public struct Configuration: Sendable {
+        public var readOnly = false
+        public init(readOnly: Bool = false) { self.readOnly = readOnly }
+    }
+    public enum Notification: Sendable { case didChange }
     public enum UpdatePolicy { case modified }
+    public var configuration = Configuration()
     public private(set) var isInWriteTransaction = false
     public private(set) var isFrozen = false
     public private(set) var refreshCount = 0
@@ -93,6 +103,20 @@ public final class Realm: @unchecked Sendable {
         refreshCount += 1
         let callback = onRefresh; onRefresh = nil; callback?()
         return !isInWriteTransaction
+    }
+    @discardableResult public func asyncRefresh() async -> Bool {
+        refresh()
+    }
+    public func observe(_ block: @escaping (Notification, Realm) -> Void) -> NotificationToken {
+        NotificationToken()
+    }
+    @discardableResult
+    public func asyncWritePreservingOwnership<Result>(
+        isolation: isolated (any Actor)? = #isolation,
+        _ operation: () throws -> Result
+    ) async throws -> Result {
+        try beginWrite()
+        do { let result = try operation(); commitWrite(); return result } catch { cancelWrite(); throw error }
     }
     public func freeze() -> Realm {
         freezeCount += 1

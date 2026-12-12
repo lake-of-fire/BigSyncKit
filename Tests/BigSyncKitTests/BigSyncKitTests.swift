@@ -208,7 +208,9 @@ private final class FakeCloudKitDatabase: NSObject, CloudKitDatabaseAdapter, @un
     private(set) var modifyRecordsOperationCount = 0
     private(set) var recordZoneFetchCount = 0
     private(set) var databaseChangeFetchCount = 0
+    private(set) var lastDatabaseChangeCursor: DatabaseChangeCursor?
     private(set) var recordZoneChangeFetchCount = 0
+    private(set) var lastRecordZoneChangeCursor: RecordZoneChangeCursor?
     private(set) var savedZoneCount = 0
     private(set) var modifyRecordsAtomicValues = [Bool]()
     private(set) var modifyRecordsSavePolicies = [CKModifyRecordsOperation.RecordSavePolicy]()
@@ -460,6 +462,7 @@ extension FakeCloudKitDatabase: CloudKitChangeFeed {
             accountIdentifierAfterNextDatabaseChangesFetch = nil
         }
         databaseChangeFetchCount += 1
+        lastDatabaseChangeCursor = cursor
         let page = databaseChangePages.isEmpty
             ? FakeDatabaseChangePage(
                 changedZoneIDs: [],
@@ -494,6 +497,7 @@ extension FakeCloudKitDatabase: CloudKitChangeFeed {
             }
         }
         recordZoneChangeFetchCount += 1
+        lastRecordZoneChangeCursor = cursor
         let page = zoneChangePages.isEmpty
             ? FakeZoneChangePage(zoneID: zoneID, records: [], deletedRecordIDs: [], moreComing: false)
             : zoneChangePages.removeFirst()
@@ -624,6 +628,7 @@ private final class FakeModelAdapter:
     var cleanUpHandler: (@Sendable () async throws -> Void)?
     var resetSyncCachesHandler: (@Sendable () async throws -> Void)?
     var saveChangesHandler: (@Sendable () async throws -> Void)?
+    var persistImportedChangesError: Error?
     var quarantinedRecordNames = Set<String>()
     var recordsToUploadHandler: (@Sendable () async throws -> Void)?
     var terminalPendingChanges = false
@@ -699,6 +704,7 @@ private final class FakeModelAdapter:
 
     func persistImportedChanges() async throws {
         events.append("persist")
+        if let persistImportedChangesError { throw persistImportedChangesError }
     }
 
     func preparedRecordsToUpload(
@@ -1512,7 +1518,16 @@ final class BigSyncKitTests: XCTestCase {
                             XCTAssertEqual(retained.first?.userInfo[CKErrorUserDidResetEncryptedDataKey] as? Bool, true)
                         }
                     }
-                    return error is CancellationError || isAccountReplacementFailure(error)
+                    if error is CancellationError { return true }
+                    let constraints = CloudKitRetryConstraints(error)
+                    XCTAssertTrue(constraints.blocksAccountOperations)
+                    // A real CloudKit failure and a later account replacement
+                    // are independent causes. Rejection must retain both.
+                    XCTAssertTrue(cloudKitErrors(in: error).contains {
+                        $0.code == (encrypted ? .zoneNotFound : .userDeletedZone)
+                            && (!encrypted || ($0.userInfo[CKErrorUserDidResetEncryptedDataKey] as? Bool) == true)
+                    })
+                    return constraints.containsAccountChange
                 }
             }
             await entered.wait()
@@ -1536,7 +1551,7 @@ final class BigSyncKitTests: XCTestCase {
             XCTAssertTrue(rejected, "\(operation), encrypted=\(encrypted) must reject obsolete authority")
             XCTAssertEqual(NSDictionary(dictionary: store.propertyListEntries), before,
                 "Neither original nor replacement scope may acquire lifecycle/recovery state")
-            XCTAssertFalse(sync.configuredZoneIsTerminal(zoneID))
+            XCTAssertFalse(try sync.configuredZoneIsTerminal(zoneID))
             await sync.cancelSynchronizationAndWait()
         }
     }
@@ -1564,6 +1579,136 @@ final class BigSyncKitTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testAlreadyRejectedAccountDoesNotProbeOrRewrapError() async throws {
+        let accountChange = OneOffRecordZoneResetError.cloudKitAccountChanged
+        let wrapped = NSError(domain: "account-change-wrapper", code: 1, userInfo: [
+            NSUnderlyingErrorKey: accountChange as NSError,
+            NSMultipleUnderlyingErrorsKey: [CKError(.requestRateLimited,
+                userInfo: [CKErrorRetryAfterKey: 91]) as NSError],
+        ])
+        let failures: [Error] = [accountChange, wrapped]
+        for failure in failures {
+            let sync = makeSynchronizer(accountIdentifierProvider: {
+                XCTFail("An already rejected account must not be probed again")
+                return "account-b"
+            })
+            sync.accountScopeAuthorityFence.clear()
+            let context = reviewContext(sync)
+            sync.activeRunContext = context
+            do {
+                try await sync.revalidateRunContext(context, preserving: failure)
+                XCTFail("Account replacement must remain a failure")
+            } catch {
+                if failure is OneOffRecordZoneResetError {
+                    XCTAssertEqual(error as? OneOffRecordZoneResetError, .cloudKitAccountChanged)
+                } else {
+                    XCTAssertTrue((error as NSError) === wrapped,
+                        "A second boundary must retain the whole original failure graph")
+                    XCTAssertEqual(CloudKitRetryConstraints(error).serverMinimum, 91)
+                }
+            }
+            sync.synchronizationAttemptID = UUID()
+            do {
+                try await sync.revalidateRunContext(context, preserving: failure)
+                XCTFail("A superseded attempt must lose authority even for a known account stop")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+            await sync.cancelSynchronizationAndWait()
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testNestedAccountChangeBlocksZoneRetryWithoutInventingForeignAccountErrors() {
+        let accountChange = OneOffRecordZoneResetError.cloudKitAccountChanged as NSError
+        let store = DictionaryKeyValueStore()
+        let sync = makeSynchronizer(keyValueStore: store)
+        sync.accountScopeAuthorityFence.clear()
+        let context = reviewContext(sync)
+        sync.activeRunContext = context
+        let before = NSDictionary(dictionary: store.propertyListEntries)
+        for accountCause in [
+            accountChange,
+            NSError(domain: "aggregate-account-stop", code: 1,
+                userInfo: [NSMultipleUnderlyingErrorsKey: [accountChange]]),
+        ] {
+            let failure = CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: [
+                "missing": CKError(.zoneNotFound) as NSError,
+                "account": accountCause,
+            ]])
+            let constraints = CloudKitRetryConstraints(failure)
+            XCTAssertTrue(constraints.containsAccountChange)
+            XCTAssertTrue(constraints.blocksAccountOperations)
+            XCTAssertFalse(sync.shouldRetryUpload(for: failure as NSError))
+            XCTAssertNil(sync.applyCloudKitLoss(error: failure,
+                defaultZoneID: sync.recordZoneID, context: context))
+            XCTAssertEqual(NSDictionary(dictionary: store.propertyListEntries), before)
+        }
+        let foreign = NSError(domain: "unrelated-application-error", code: accountChange.code)
+        XCTAssertFalse(CloudKitRetryConstraints(foreign).containsAccountChange)
+        XCTAssertFalse(CloudKitRetryConstraints(OneOffRecordZoneResetError.cloudKitAccountUnavailable)
+            .containsAccountChange)
+    }
+
+    @BigSyncBackgroundActor
+    func testAccountReplacementPreservesMixedFailureWithoutRecoveringObsoleteScope() async throws {
+        let store = DictionaryKeyValueStore()
+        let database = FakeCloudKitDatabase()
+        database.accountIdentifier = "account-b"
+        let sync = makeSynchronizer(database: database, keyValueStore: store,
+            accountIdentifierProvider: { database.accountIdentifier })
+        sync.addModelAdapter(FakeModelAdapter(zoneID: sync.recordZoneID, priorities: []))
+        sync.accountScopeAuthorityFence.clear()
+        sync.syncing = true
+        sync.synchronizationDrainIsActive = true
+        sync.synchronizationRequestedWhileRunning = true
+        let context = reviewContext(sync)
+        sync.activeRunContext = context
+        let original = CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: [
+            "loss": CKError(.userDeletedZone),
+            "expired": CKError(.changeTokenExpired),
+            "deadline": CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 91]),
+        ]])
+        var failure: Error?
+        do {
+            try await sync.revalidateRunContext(context, preserving: original)
+            XCTFail("The operation's account was replaced")
+        } catch { failure = error }
+        let error = try XCTUnwrap(failure)
+        let constraints = CloudKitRetryConstraints(error)
+        XCTAssertTrue(constraints.containsAccountChange)
+        XCTAssertTrue(constraints.blocksAccountOperations)
+        XCTAssertTrue(constraints.isErrorGraphComplete)
+        XCTAssertTrue(constraints.codes.contains(.userDeletedZone))
+        XCTAssertTrue(constraints.requestsTokenRecovery)
+        XCTAssertTrue(constraints.requiresDeferredRetry)
+        XCTAssertEqual(constraints.serverMinimum, 91)
+        let preserved = try XCTUnwrap((error as NSError).userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError])
+        XCTAssertEqual(preserved.count, 1)
+        let preservedOriginal = try XCTUnwrap(preserved.first)
+        XCTAssertEqual((preservedOriginal as? CKError)?.code, .partialFailure)
+        XCTAssertFalse(sync.shouldRetryUpload(for: error as NSError))
+        let before = NSDictionary(dictionary: store.propertyListEntries)
+        XCTAssertNil(sync.applyCloudKitLoss(error: error, defaultZoneID: sync.recordZoneID, context: context))
+        XCTAssertEqual(NSDictionary(dictionary: store.propertyListEntries), before)
+        XCTAssertFalse(try sync.configuredZoneIsTerminal(sync.recordZoneID))
+        let attemptID = sync.synchronizationAttemptID
+        await sync.failSynchronization(error: error, for: attemptID)
+        XCTAssertNotEqual(sync.synchronizationAttemptID, attemptID)
+        XCTAssertNil(sync.activeRunContext)
+        XCTAssertFalse(sync.syncing)
+        XCTAssertFalse(sync.synchronizationDrainIsActive)
+        XCTAssertNil(sync.retrySleepUntil)
+        XCTAssertFalse(store.propertyListEntries.keys.contains { $0.contains("ChangeFeedMigration") },
+            "A known replacement cannot write token recovery for the old account")
+        XCTAssertNil(sync._test_persistedTransientRetryNotBefore(accountScopeIdentifier: context.accountScopeIdentifier))
+        XCTAssertEqual(database.databaseChangeFetchCount, 0)
+        XCTAssertEqual(database.modifyRecordsOperationCount, 0)
+        XCTAssertEqual(database.recordZoneFetchCount, 0)
+        await sync.cancelSynchronizationAndWait()
+    }
+
+    @BigSyncBackgroundActor
     func testReviewCurrentLossStillPersistsLifecycleAndEncryptedRecovery() async throws {
         for encrypted in [false, true] {
             let store = DictionaryKeyValueStore()
@@ -1577,9 +1722,9 @@ final class BigSyncKitTests: XCTestCase {
                 _ = try await sync.fetchDatabaseChanges()
                 XCTFail("A current loss must still fail the attempt")
             } catch is ChangeFeedMigrationError {}
-            XCTAssertTrue(sync.configuredZoneIsTerminal(sync.recordZoneID))
+            XCTAssertTrue(try sync.configuredZoneIsTerminal(sync.recordZoneID))
             let context = try XCTUnwrap(sync.activeRunContext)
-            XCTAssertEqual(sync.hasPendingEncryptedDataResetRecovery(context: context), encrypted)
+            XCTAssertEqual(try sync.hasPendingEncryptedDataResetRecovery(context: context), encrypted)
             await sync.cancelSynchronizationAndWait()
         }
     }
@@ -1773,6 +1918,10 @@ final class BigSyncKitTests: XCTestCase {
             } else {
                 XCTAssertFalse(sync.syncing)
                 XCTAssertNil(sync.retrySleepUntil)
+                let deadline = try XCTUnwrap(sync._test_persistedTransientRetryNotBefore(
+                    accountScopeIdentifier: context.accountScopeIdentifier
+                ))
+                XCTAssertGreaterThanOrEqual(deadline, started.addingTimeInterval(60))
             }
             XCTAssertEqual(database.databaseChangeFetchCount, 0)
             XCTAssertEqual(database.modifyRecordsOperationCount, 0)
@@ -4446,7 +4595,7 @@ final class BigSyncKitTests: XCTestCase {
             realm.add([first, second])
             first.refreshChangeMetadata(explicitlyModified: true)
             second.refreshChangeMetadata(explicitlyModified: true)
-            verifiedIdentity = BigSyncMutationTracking.currentJournalIdentity(
+            verifiedIdentity = try BigSyncMutationTracking.currentJournalIdentity(
                 verifyingPendingMutationsFor: [first, second],
                 in: realm
             )
@@ -4466,7 +4615,7 @@ final class BigSyncKitTests: XCTestCase {
         currentIdentity.store(identityB)
         var rotatedVerification: BigSyncMutationJournalIdentity?
         try realm.write {
-            rotatedVerification = BigSyncMutationTracking
+            rotatedVerification = try BigSyncMutationTracking
                 .currentJournalIdentity(
                     verifyingPendingMutationsFor: [first, second],
                     in: realm
@@ -4536,13 +4685,13 @@ final class BigSyncKitTests: XCTestCase {
             realm.add(owned)
             owned.refreshChangeMetadata(explicitlyModified: true)
             XCTAssertEqual(
-                BigSyncMutationTracking.currentJournalIdentity(
+                try BigSyncMutationTracking.currentJournalIdentity(
                     verifyingPendingMutationsFor: [owned], in: realm
                 ),
                 identity
             )
             XCTAssertNil(
-                BigSyncMutationTracking.currentJournalIdentity(
+                try BigSyncMutationTracking.currentJournalIdentity(
                     verifyingPendingMutationsFor: [foreign], in: realm
                 )
             )
@@ -6974,11 +7123,13 @@ final class BigSyncKitTests: XCTestCase {
         )
 
         let otherAccount = CloudKitSynchronizer.RunContext(
-            attemptID: UUID(),
-            runID: UUID(),
+            attemptID: relaunched.synchronizationAttemptID,
+            runID: relaunched.synchronizationRunID,
             accountIdentifier: "other-account",
             accountScopeIdentifier: "scope-b"
         )
+        relaunched.accountScopeAuthorityFence.clear()
+        relaunched.activeRunContext = otherAccount
         try await relaunched.waitForPersistedTransientRetryIfNeeded(
             context: otherAccount
         )
@@ -7136,7 +7287,7 @@ final class BigSyncKitTests: XCTestCase {
         let result = try await synchronizer.synchronize()
 
         XCTAssertNotNil(result.receipt)
-        XCTAssertFalse(synchronizer.configuredZoneIsTerminal(configuredZoneID))
+        XCTAssertFalse(try synchronizer.configuredZoneIsTerminal(configuredZoneID))
     }
 
     @BigSyncBackgroundActor
@@ -7352,6 +7503,9 @@ final class BigSyncKitTests: XCTestCase {
         guard let observedError else { return XCTFail("Expected account replacement during callback") }
         XCTAssertTrue(isAccountReplacementFailure(observedError), "Unexpected error: \(observedError)")
         XCTAssertEqual(database.modifyRecordsOperationCount, 1)
+        XCTAssertFalse(adapter.events.contains { $0.hasPrefix("didUpload:") },
+            "A callback for the replaced account cannot acknowledge an upload")
+        XCTAssertFalse(synchronizer.synchronizationDrainIsActive)
         XCTAssertFalse(synchronizer.syncing)
     }
 
@@ -7450,6 +7604,9 @@ final class BigSyncKitTests: XCTestCase {
         guard let observedError else { return XCTFail("Expected account replacement during callback") }
         XCTAssertTrue(isAccountReplacementFailure(observedError), "Unexpected error: \(observedError)")
         XCTAssertEqual(database.modifyRecordsOperationCount, 1)
+        XCTAssertFalse(adapter.events.contains { $0.hasPrefix("didDelete:") },
+            "A callback for the replaced account cannot acknowledge a deletion")
+        XCTAssertFalse(synchronizer.synchronizationDrainIsActive)
         XCTAssertFalse(synchronizer.syncing)
     }
 
@@ -8191,7 +8348,9 @@ final class BigSyncKitTests: XCTestCase {
             accountIdentifier: database.accountIdentifier,
             accountScopeIdentifier: scope
         )
-        XCTAssertTrue(restored.configuredZoneIsTerminal(zoneID))
+        XCTAssertThrowsError(try restored.configuredZoneIsTerminal(zoneID))
+        store.synchronizesDurably = true
+        XCTAssertTrue(try restored.configuredZoneIsTerminal(zoneID))
         XCTAssertEqual(database.subscriptionFetchCount, 0)
         XCTAssertEqual(database.databaseChangeFetchCount, 0)
         XCTAssertEqual(database.recordZoneChangeFetchCount, 0)
@@ -11344,9 +11503,6 @@ final class BigSyncKitTests: XCTestCase {
             firstFixture.targetRealm.add(object)
             object.refreshChangeMetadata(explicitlyModified: true)
         }
-        try await firstFixture.adapter._test_enqueueCreatedAndModifiedAndProcess(
-            in: firstFixture.targetRealm
-        )
         _ = try await firstFixture.adapter._test_forwardPendingMutations(
             in: firstFixture.targetRealm
         )
@@ -11394,9 +11550,6 @@ final class BigSyncKitTests: XCTestCase {
             fixture.targetRealm.add(object)
             object.refreshChangeMetadata(explicitlyModified: true)
         }
-        try await fixture.adapter._test_enqueueCreatedAndModifiedAndProcess(
-            in: fixture.targetRealm
-        )
         _ = try await fixture.adapter._test_forwardPendingMutations(
             in: fixture.targetRealm
         )
@@ -11441,9 +11594,6 @@ final class BigSyncKitTests: XCTestCase {
             fixture.targetRealm.add(object)
             object.refreshChangeMetadata(explicitlyModified: true)
         }
-        try await fixture.adapter._test_enqueueCreatedAndModifiedAndProcess(
-            in: fixture.targetRealm
-        )
         _ = try await fixture.adapter._test_forwardPendingMutations(
             in: fixture.targetRealm
         )
@@ -12245,6 +12395,84 @@ final class BigSyncKitTests: XCTestCase {
             fixture.persistenceRealm.objects(PendingRelationship.self).count,
             0
         )
+    }
+
+    @BigSyncBackgroundActor
+    func testRetryReportsDeferredRelationshipAppliedAfterPageCommit() async throws {
+        for retryFetchesEmptyZonePage in [true, false] {
+            let fixture = try await makeRealmAdapterFixture()
+            fixture.adapter.mergePolicy = .server
+            let zoneID = fixture.adapter.recordZoneID
+            let database = FakeCloudKitDatabase()
+            database.completesEmptyZoneChangeOperation = true
+            let synchronizer = makeSynchronizer(database: database, recordZoneID: zoneID)
+            synchronizer.addModelAdapter(fixture.adapter)
+            let initial = try await synchronizer.synchronize()
+            XCTAssertNotNil(initial.receipt)
+            synchronizer.syncMode = .downloadOnly
+
+            let original = BigSyncRelationshipChild()
+            original.id = "original"
+            let replacement = BigSyncRelationshipChild()
+            replacement.id = "replacement"
+            let parent = BigSyncRelationshipParent()
+            parent.id = "deferred-import-retry"
+            parent.children.append(original)
+            try await fixture.targetRealm.asyncWrite {
+                fixture.targetRealm.add([original, replacement, parent])
+            }
+            let record = makeRecord(type: BigSyncRelationshipParent.className(), id: parent.id, zoneID: zoneID)
+            record["children"] = ["\(BigSyncRelationshipChild.className()).\(replacement.id)"] as CKRecordValue
+            let modifiedAt = Date().addingTimeInterval(60)
+            record["createdAt"] = modifiedAt as CKRecordValue
+            record["modifiedAt"] = modifiedAt as CKRecordValue
+            record["explicitlyModifiedAt"] = modifiedAt as CKRecordValue
+            record["isDeleted"] = false as CKRecordValue
+            database.databaseChangePages = [.init(changedZoneIDs: [zoneID], deletions: [], moreComing: false)]
+            database.zoneChangePages = [.init(zoneID: zoneID, records: [record], deletedRecordIDs: [], moreComing: false)]
+            let priorZoneCursor = await fixture.adapter.serverChangeToken
+            let priorDatabaseCursor = synchronizer.storedDatabaseToken
+            let rejection = NSError(domain: "DeferredRelationshipWriteFailure", code: 1)
+            fixture.adapter._testBeforePendingRelationshipTargetWrite = { throw rejection }
+            defer { fixture.adapter._testBeforePendingRelationshipTargetWrite = nil }
+
+            do {
+                _ = try await synchronizer.synchronize()
+                XCTFail("Expected the deferred relationship application to fail")
+            } catch {
+                XCTAssertEqual((error as NSError).domain, rejection.domain)
+                XCTAssertEqual((error as NSError).code, rejection.code)
+            }
+            let failedZoneCursor = await fixture.adapter.serverChangeToken
+            let committedZoneCursor = try XCTUnwrap(failedZoneCursor)
+            XCTAssertNotEqual(committedZoneCursor, priorZoneCursor)
+            XCTAssertEqual(synchronizer.storedDatabaseToken, priorDatabaseCursor)
+            fixture.persistenceRealm.refresh()
+            XCTAssertEqual(fixture.persistenceRealm.objects(PendingRelationship.self)
+                .filter("relationshipName == %@", "children").count, 1)
+            fixture.targetRealm.refresh()
+            XCTAssertEqual(parent.children.map(\.id), [original.id])
+
+            fixture.adapter._testBeforePendingRelationshipTargetWrite = nil
+            let zoneFetches = database.recordZoneChangeFetchCount
+            if retryFetchesEmptyZonePage {
+                database.databaseChangePages = [.init(changedZoneIDs: [zoneID], deletions: [], moreComing: false)]
+            }
+            let retried = try await synchronizer.synchronize()
+            XCTAssertTrue(retried.didImportChanges)
+            XCTAssertEqual(retried.publicationState, .complete)
+            XCTAssertEqual(database.recordZoneChangeFetchCount, zoneFetches + (retryFetchesEmptyZonePage ? 1 : 0))
+            if retryFetchesEmptyZonePage {
+                XCTAssertEqual(database.lastRecordZoneChangeCursor, committedZoneCursor)
+            }
+            fixture.targetRealm.refresh()
+            XCTAssertEqual(parent.children.map(\.id), [replacement.id])
+            fixture.persistenceRealm.refresh()
+            XCTAssertTrue(fixture.persistenceRealm.objects(PendingRelationship.self).isEmpty)
+            let idle = try await synchronizer.synchronize()
+            XCTAssertFalse(idle.didImportChanges)
+            await synchronizer.cancelSynchronizationAndWait()
+        }
     }
 
     @BigSyncBackgroundActor
@@ -14179,6 +14407,49 @@ final class BigSyncKitTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testPagePersistenceFailureKeepsBothCursorsAndRetryRefetchesPage() async throws {
+        let zone = CKRecordZone.ID(zoneName: "persist-before-cursor")
+        let database = FakeCloudKitDatabase()
+        let synchronizer = makeSynchronizer(database: database, recordZoneID: zone)
+        synchronizer.syncMode = .downloadOnly
+        let adapter = FakeModelAdapter(zoneID: zone, priorities: [])
+        synchronizer.addModelAdapter(adapter)
+        let previousDatabaseCursor = DatabaseChangeCursor(serializedData: Data("database-before-page".utf8))
+        let previousZoneCursor = RecordZoneChangeCursor(serializedData: Data("zone-before-page".utf8))
+        synchronizer.storedDatabaseToken = previousDatabaseCursor
+        try await adapter.saveToken(previousZoneCursor)
+
+        let databasePage = FakeDatabaseChangePage(changedZoneIDs: [zone], deletions: [], moreComing: false)
+        let record = makeRecord(type: "PersistedInbound", id: "replay", zoneID: zone)
+        let zonePage = FakeZoneChangePage(zoneID: zone, records: [record], deletedRecordIDs: [], moreComing: false)
+        database.databaseChangePages = [databasePage, databasePage]
+        database.zoneChangePages = [zonePage, zonePage]
+        adapter.persistImportedChangesError = TestSynchronizationError.importedPersistenceCacheFailed
+
+        do {
+            _ = try await synchronizer.synchronize()
+            XCTFail("A failed persistence call must fail the inbound page")
+        } catch TestSynchronizationError.importedPersistenceCacheFailed {}
+        let zoneCursorAfterFailure = await adapter.serverChangeToken
+        XCTAssertEqual(zoneCursorAfterFailure, previousZoneCursor)
+        XCTAssertEqual(synchronizer.storedDatabaseToken, previousDatabaseCursor)
+        XCTAssertEqual(adapter.events.filter { $0 == "saveToken" }.count, 1)
+        XCTAssertEqual(database.recordZoneChangeFetchCount, 1)
+
+        adapter.persistImportedChangesError = nil
+        let retried = try await synchronizer.synchronize()
+        XCTAssertTrue(retried.didImportChanges)
+        XCTAssertEqual(database.lastDatabaseChangeCursor, previousDatabaseCursor)
+        XCTAssertEqual(database.lastRecordZoneChangeCursor, previousZoneCursor)
+        XCTAssertEqual(database.recordZoneChangeFetchCount, 2)
+        XCTAssertEqual(adapter.events.filter { $0 == "save:PersistedInbound" }.count, 2)
+        let zoneCursorAfterRetry = await adapter.serverChangeToken
+        XCTAssertEqual(zoneCursorAfterRetry?.serializedData, Data("zone-2".utf8))
+        XCTAssertEqual(synchronizer.storedDatabaseToken?.serializedData, Data("database-2".utf8))
+        await synchronizer.cancelSynchronizationAndWait()
+    }
+
+    @BigSyncBackgroundActor
     func testChangeFeedResetPrepareIsIdempotentAfterCrash() async throws {
         let identifier = UUID().uuidString
         var persistenceConfiguration = RealmSwiftAdapter.defaultPersistenceConfiguration()
@@ -14325,7 +14596,7 @@ final class BigSyncKitTests: XCTestCase {
         XCTAssertEqual(database.savedZoneCount, 1)
         XCTAssertGreaterThanOrEqual(database.modifyRecordsOperationCount, 1)
         XCTAssertTrue(database.deletedZoneIDs.isEmpty)
-        XCTAssertFalse(synchronizer.configuredZoneIsTerminal(fixture.adapter.recordZoneID))
+        XCTAssertFalse(try synchronizer.configuredZoneIsTerminal(fixture.adapter.recordZoneID))
         XCTAssertNil(
             targetRealm.object(
                 ofType: BigSyncPendingMutation.self,
@@ -14639,12 +14910,12 @@ final class BigSyncKitTests: XCTestCase {
             ofType: BigSyncTrackedObject.self, forPrimaryKey: objectID
         ))
         XCTAssertTrue(
-            synchronizer.configuredZoneIsEstablished(
+            try synchronizer.configuredZoneIsEstablished(
                 fixture.adapter.recordZoneID
             )
         )
         XCTAssertTrue(
-            synchronizer.configuredZoneIsTerminal(
+            try synchronizer.configuredZoneIsTerminal(
                 fixture.adapter.recordZoneID
             )
         )
@@ -14701,7 +14972,7 @@ final class BigSyncKitTests: XCTestCase {
         XCTAssertEqual(database.savedZoneCount, 0)
         XCTAssertEqual(database.modifyRecordsOperationCount, 0)
         XCTAssertEqual(
-            synchronizer.configuredZoneTerminalState(
+            try synchronizer.configuredZoneTerminalState(
                 fixture.adapter.recordZoneID
             )?.deletionKind,
             .purged
@@ -14827,7 +15098,7 @@ final class BigSyncKitTests: XCTestCase {
             forPrimaryKey: tombstoneRecordName
         ))
         XCTAssertFalse(
-            synchronizer.configuredZoneIsTerminal(
+            try synchronizer.configuredZoneIsTerminal(
                 fixture.adapter.recordZoneID
             )
         )
@@ -16698,6 +16969,212 @@ final class BigSyncKitTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testPrepublicationFailureReopensAndReplaysCommittedIdentityDelivery()
+    async throws {
+        let fixture = try await makeRealmAdapterFixture(
+            committedInboundIdentityDeliveryEnabled: true,
+            fileBacked: true
+        )
+        let adapter = fixture.adapter
+        let database = FakeCloudKitDatabase()
+        database.completesEmptyZoneChangeOperation = true
+        let durableAccountState = DictionaryKeyValueStore()
+        let synchronizerIdentifier = "inbound-reopen-\(UUID().uuidString)"
+        let failedSync = makeSynchronizer(
+            database: database,
+            keyValueStore: durableAccountState,
+            identifier: synchronizerIdentifier,
+            recordZoneID: adapter.recordZoneID
+        )
+        failedSync.addModelAdapter(adapter)
+        // Let the SDK validate its account and activate the adapter's exact
+        // account/transport namespace before committing the inbound page.
+        _ = try await failedSync.synchronize()
+        let establishedCursor = await adapter.serverChangeToken
+        XCTAssertNotNil(establishedCursor)
+        let live = makeRecord(
+            type: BigSyncTrackedObject.className(), id: "reopen-upsert",
+            zoneID: adapter.recordZoneID
+        )
+        let deleted = makeRecord(
+            type: BigSyncTrackedObject.className(), id: "reopen-hard-delete",
+            zoneID: adapter.recordZoneID
+        )
+        try await adapter.commitInboundPage(.init(
+            previousCursor: establishedCursor,
+            nextCursor: .init(serializedData: Data("reopen-cursor".utf8)),
+            liveResults: [.init(
+                event: .init(ordinal: 0, entityType: live.recordType,
+                             recordID: live.recordID),
+                disposition: .applied
+            )],
+            deletionResults: [.init(
+                event: .init(ordinal: 0, entityType: deleted.recordType,
+                             recordID: deleted.recordID),
+                disposition: .appliedTombstone
+            )]
+        ))
+        let expectedIdentities: Set<CommittedInboundIdentity> = [
+            .init(entityType: live.recordType, recordName: live.recordID.recordName,
+                  disposition: .upsert),
+            .init(entityType: deleted.recordType, recordName: deleted.recordID.recordName,
+                  disposition: .delete),
+        ]
+        let firstBatch = try XCTUnwrap(
+            try adapter.pendingCommittedInboundIdentityBatch()
+        )
+        XCTAssertEqual(Set(firstBatch.identities), expectedIdentities)
+        let persistenceRealm = try XCTUnwrap(adapter.realmProvider?.persistenceRealm)
+        let persistenceConfiguration = persistenceRealm.configuration
+        let targetConfiguration = fixture.targetRealm.configuration
+        let trackingURL = try XCTUnwrap(persistenceConfiguration.fileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trackingURL.path))
+
+        var observedFailureBoundary: Set<CommittedInboundIdentity>?
+        failedSync.domainPrepublicationHandler = { context in
+            observedFailureBoundary = Set(context.committedInboundIdentities)
+            throw TestSynchronizationError.terminalForwardingFailed
+        }
+        do {
+            _ = try await failedSync.synchronize()
+            XCTFail("A failed real prepublication boundary must not acknowledge delivery")
+        } catch TestSynchronizationError.terminalForwardingFailed {}
+        XCTAssertEqual(observedFailureBoundary, expectedIdentities)
+        XCTAssertEqual(
+            try adapter.pendingCommittedInboundIdentityBatch()?.deliveryID,
+            firstBatch.deliveryID
+        )
+        await failedSync.cancelSynchronizationAndWait()
+
+        // Release the first adapter's file-backed Realm handles before opening
+        // a new adapter over the same tracking file.
+        adapter.cancelSynchronization()
+        await adapter.waitForCancellation()
+        adapter.invalidateTokens()
+        adapter.realmProvider = nil
+        fixture.persistenceRealm.invalidate()
+        fixture.targetRealm.invalidate()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trackingURL.path))
+        let reopenedAdapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: persistenceConfiguration,
+            targetRealmConfigurations: [targetConfiguration],
+            excludedClassNames: [],
+            committedInboundIdentityDeliveryEnabled: true,
+            recordZoneID: adapter.recordZoneID,
+            logger: Logger(label: "BigSyncKitTests"),
+            startSetupTask: false
+        )
+        try await reopenedAdapter.ensureSetup()
+        addTeardownBlock { @BigSyncBackgroundActor in
+            reopenedAdapter.cancelSynchronization()
+            await reopenedAdapter.waitForCancellation()
+            reopenedAdapter.invalidateTokens()
+            reopenedAdapter.realmProvider = nil
+        }
+        let reopenedBatch = try XCTUnwrap(
+            try reopenedAdapter.pendingCommittedInboundIdentityBatch()
+        )
+        XCTAssertEqual(reopenedBatch.deliveryID, firstBatch.deliveryID)
+        XCTAssertEqual(Set(reopenedBatch.identities), expectedIdentities)
+
+        let successfulSync = makeSynchronizer(
+            database: database,
+            keyValueStore: durableAccountState,
+            identifier: synchronizerIdentifier,
+            recordZoneID: reopenedAdapter.recordZoneID
+        )
+        successfulSync.addModelAdapter(reopenedAdapter)
+        var observedReplay: Set<CommittedInboundIdentity>?
+        successfulSync.domainPrepublicationHandler = { context in
+            observedReplay = Set(context.committedInboundIdentities)
+            return []
+        }
+        _ = try await successfulSync.synchronize()
+        XCTAssertEqual(observedReplay, expectedIdentities)
+        XCTAssertNil(try reopenedAdapter.pendingCommittedInboundIdentityBatch())
+        await successfulSync.cancelSynchronizationAndWait()
+    }
+
+    @BigSyncBackgroundActor
+    func testLocalDatasetRebootstrapRetiresPendingInboundIdentityDelivery() async throws {
+        let fixture = try await makeRealmAdapterFixture(
+            committedInboundIdentityDeliveryEnabled: true,
+            fileBacked: true
+        )
+        _ = try await commitUnacknowledgedInboundDeletion(on: fixture.adapter)
+
+        try await activateChangeFeedNamespace(
+            fixture.adapter, account: "destination-account",
+            replicaBindingGenerationIdentifier: "destination-binding"
+        )
+        try await fixture.adapter.prepareChangeFeedReset(
+            accountScopeIdentifier: "destination-account", epoch: 1,
+            mode: .localDatasetRebootstrap
+        )
+
+        let tracking = try XCTUnwrap(fixture.adapter.realmProvider?.persistenceRealm)
+        XCTAssertTrue(tracking.objects(BigSyncPendingInboundIdentityDelivery.self).isEmpty)
+        XCTAssertNil(try fixture.adapter.pendingCommittedInboundIdentityBatch())
+        let resetCursor = await fixture.adapter.serverChangeToken
+        XCTAssertNil(resetCursor)
+    }
+
+    @BigSyncBackgroundActor
+    func testServerReconciliationPreservesPendingInboundIdentityDelivery() async throws {
+        let fixture = try await makeRealmAdapterFixture(
+            committedInboundIdentityDeliveryEnabled: true,
+            fileBacked: true
+        )
+        let committedBatch = try await commitUnacknowledgedInboundDeletion(on: fixture.adapter)
+
+        try await fixture.adapter.prepareChangeFeedReset(
+            accountScopeIdentifier: "source-account", epoch: 1,
+            mode: .serverReconciliation
+        )
+
+        let resetCursor = await fixture.adapter.serverChangeToken
+        XCTAssertNil(resetCursor)
+        XCTAssertEqual(try fixture.adapter.pendingCommittedInboundIdentityBatch(), committedBatch)
+    }
+
+    @BigSyncBackgroundActor
+    private func commitUnacknowledgedInboundDeletion(on adapter: RealmSwiftAdapter) async throws
+        -> CommittedInboundIdentityBatch {
+        try await activateChangeFeedNamespace(
+            adapter, account: "source-account",
+            replicaBindingGenerationIdentifier: "source-binding"
+        )
+        let deleted = makeRecord(
+            type: BigSyncTrackedObject.className(),
+            id: "unacknowledged-deletion",
+            zoneID: adapter.recordZoneID
+        )
+        let cursor = RecordZoneChangeCursor(serializedData: Data("deletion-cursor".utf8))
+        try await adapter.commitInboundPage(.init(
+            previousCursor: nil,
+            nextCursor: cursor,
+            liveResults: [],
+            deletionResults: [.init(
+                event: .init(
+                    ordinal: 0,
+                    entityType: deleted.recordType,
+                    recordID: deleted.recordID
+                ),
+                disposition: .alreadyDeleted
+            )]
+        ))
+        let committedCursor = await adapter.serverChangeToken
+        XCTAssertEqual(committedCursor, cursor)
+        let batch = try XCTUnwrap(try adapter.pendingCommittedInboundIdentityBatch())
+        XCTAssertEqual(batch.identities, [.init(
+            entityType: deleted.recordType,
+            recordName: deleted.recordID.recordName,
+            disposition: .delete
+        )])
+        return batch
+    }
+
+    @BigSyncBackgroundActor
     func testInboundIdentityDeliveryAppendsPageChunksAndLastDispositionWins()
     async throws {
         let fixture = try await makeRealmAdapterFixture(
@@ -17375,6 +17852,149 @@ final class BigSyncKitTests: XCTestCase {
         )
     }
 
+    func testRecordZoneChangePagePreservesAccountStopAndZoneLossByRecordID() {
+        let zoneID = CKRecordZone.ID(zoneName: "zone", ownerName: "owner")
+        let accountID = CKRecord.ID(recordName: "account", zoneID: zoneID)
+        let missingID = CKRecord.ID(recordName: "missing", zoneID: zoneID)
+        let successID = CKRecord.ID(recordName: "success", zoneID: zoneID)
+        let deletedID = CKRecord.ID(recordName: "deleted", zoneID: zoneID)
+        let record = CKRecord(recordType: "Bookmark", recordID: successID)
+
+        XCTAssertThrowsError(try CloudKitRecordZoneChangePage(
+            modificationResultsByID: [
+                accountID: .failure(CKError(.accountTemporarilyUnavailable)),
+                missingID: .failure(CKError(.zoneNotFound)),
+                successID: .success(record),
+            ],
+            changeToken: nil,
+            deletedRecordIDs: [deletedID],
+            moreComing: true,
+            recordForModification: \.self
+        )) { error in
+            guard let cloudError = error as? CKError,
+                  let failures = cloudError.userInfo[CKPartialErrorsByItemIDKey]
+                    as? [CKRecord.ID: NSError] else {
+                return XCTFail("Expected CloudKit item errors, got \(error)")
+            }
+            XCTAssertEqual(cloudError.code, .partialFailure)
+            XCTAssertEqual(Set(failures.keys), [accountID, missingID])
+            XCTAssertEqual((failures[accountID] as? CKError)?.code, .accountTemporarilyUnavailable)
+            XCTAssertEqual((failures[missingID] as? CKError)?.code, .zoneNotFound)
+            XCTAssertTrue(CloudKitRetryConstraints(error).blocksAccountOperations)
+            let loss = CloudKitLossClassifier.classify(error: error)
+            XCTAssertEqual(loss.zoneDispositions[zoneID], .missing)
+            XCTAssertEqual(loss.affectedRecordIDs, [accountID, missingID])
+        }
+    }
+
+    func testRecordZoneChangePagePreservesRetryDeadlineAndTokenRecovery() {
+        let zoneID = CKRecordZone.ID(zoneName: "zone", ownerName: "owner")
+        let rateLimitedID = CKRecord.ID(recordName: "limited", zoneID: zoneID)
+        let expiredID = CKRecord.ID(recordName: "expired", zoneID: zoneID)
+        let rateLimit = CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 91])
+        let results: [CKRecord.ID: Result<CKRecord, Error>] = [
+            rateLimitedID: .failure(rateLimit),
+            expiredID: .failure(CKError(.changeTokenExpired)),
+        ]
+
+        XCTAssertThrowsError(try CloudKitRecordZoneChangePage(
+            modificationResultsByID: results,
+            changeToken: nil,
+            deletedRecordIDs: [],
+            moreComing: false,
+            recordForModification: \.self
+        )) { error in
+            let constraints = CloudKitRetryConstraints(error)
+            XCTAssertTrue(constraints.requiresDeferredRetry)
+            XCTAssertEqual(constraints.serverMinimum, 91)
+            XCTAssertTrue(constraints.requestsTokenRecovery)
+        }
+    }
+
+    func testRecordZoneChangePageRethrowsSingleModificationFailure() {
+        let recordID = CKRecord.ID(recordName: "expired")
+        let results: [CKRecord.ID: Result<CKRecord, Error>] = [
+            recordID: .failure(CKError(.changeTokenExpired)),
+        ]
+
+        XCTAssertThrowsError(try CloudKitRecordZoneChangePage(
+            modificationResultsByID: results,
+            changeToken: nil,
+            deletedRecordIDs: [],
+            moreComing: false,
+            recordForModification: \.self
+        )) { error in
+            XCTAssertEqual((error as? CKError)?.code, .changeTokenExpired)
+        }
+    }
+
+    func testRecordZoneChangePageKeepsRecordScopeForSingleZoneLoss() {
+        let zoneID = CKRecordZone.ID(zoneName: "zone", ownerName: "owner")
+        let failedID = CKRecord.ID(recordName: "failed", zoneID: zoneID)
+        let successID = CKRecord.ID(recordName: "success", zoneID: zoneID)
+        let success = CKRecord(recordType: "Bookmark", recordID: successID)
+        let failures: [(CKError, CloudKitLossClassifier.ZoneDisposition)] = [
+            (CKError(.zoneNotFound), .missing),
+            (CKError(.zoneNotFound, userInfo: [CKErrorUserDidResetEncryptedDataKey: true]), .encryptedDataReset),
+            (CKError(.userDeletedZone), .terminal(.deleted)),
+        ]
+
+        for (failure, expectedDisposition) in failures {
+            XCTAssertThrowsError(try CloudKitRecordZoneChangePage(
+                modificationResultsByID: [failedID: .failure(failure), successID: .success(success)],
+                changeToken: nil,
+                deletedRecordIDs: [],
+                moreComing: true,
+                recordForModification: \.self
+            )) { error in
+                XCTAssertEqual((error as? CKError)?.code, .partialFailure)
+                let loss = CloudKitLossClassifier.classify(error: error)
+                XCTAssertEqual(loss.affectedRecordIDs, [failedID])
+                XCTAssertEqual(loss.zoneDispositions, [zoneID: expectedDisposition])
+            }
+        }
+    }
+
+    func testRecordZoneChangePageRethrowsSingleCancellation() {
+        let recordID = CKRecord.ID(recordName: "cancelled")
+        let results: [CKRecord.ID: Result<CKRecord, Error>] = [
+            recordID: .failure(CancellationError()),
+        ]
+
+        XCTAssertThrowsError(try CloudKitRecordZoneChangePage(
+            modificationResultsByID: results,
+            changeToken: nil,
+            deletedRecordIDs: [],
+            moreComing: false,
+            recordForModification: \.self
+        )) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    func testRecordZoneChangePageReturnsAllSuccessfulModificationsAndDeletions() throws {
+        let zoneID = CKRecordZone.ID(zoneName: "zone", ownerName: "owner")
+        let firstID = CKRecord.ID(recordName: "first", zoneID: zoneID)
+        let secondID = CKRecord.ID(recordName: "second", zoneID: zoneID)
+        let deletedID = CKRecord.ID(recordName: "deleted", zoneID: zoneID)
+
+        let page = try CloudKitRecordZoneChangePage(
+            modificationResultsByID: [
+                firstID: .success(CKRecord(recordType: "Bookmark", recordID: firstID)),
+                secondID: .success(CKRecord(recordType: "Bookmark", recordID: secondID)),
+            ],
+            changeToken: nil,
+            deletedRecordIDs: [deletedID],
+            moreComing: true,
+            recordForModification: \.self
+        )
+
+        XCTAssertEqual(Set(page.records.map(\.recordID)), [firstID, secondID])
+        XCTAssertEqual(page.deletedRecordIDs, [deletedID])
+        XCTAssertTrue(page.moreComing)
+        XCTAssertEqual(page.cursor.serializedData, Data())
+    }
+
     func testCloudKitLossClassifierRecognizesTopLevelEncryptedDataReset() {
         let zoneID = CKRecordZone.ID(zoneName: "encrypted-reset", ownerName: CKCurrentUserDefaultName)
         let error = CKError(
@@ -17479,11 +18099,13 @@ final class BigSyncKitTests: XCTestCase {
             context: context
         )
 
-        XCTAssertEqual(
-            error as? ChangeFeedMigrationPersistenceError,
-            .stateNotDurable
-        )
-        XCTAssertFalse(synchronizer.configuredZoneIsTerminal(zoneID))
+        guard let persistenceError = error as? DurableKeyValueStoreError,
+              case .unavailable = persistenceError else {
+            return XCTFail("Unavailable recovery state must stop before publication: \(String(describing: error))")
+        }
+        XCTAssertThrowsError(try synchronizer.configuredZoneIsTerminal(zoneID))
+        store.synchronizesDurably = true
+        XCTAssertFalse(try synchronizer.configuredZoneIsTerminal(zoneID))
         XCTAssertTrue(store.propertyListEntries.keys.allSatisfy {
             !$0.contains("ChangeFeedMigration.v3")
         })
@@ -17536,7 +18158,7 @@ final class BigSyncKitTests: XCTestCase {
                 failureKind
             )
             XCTAssertFalse(
-                synchronizer.configuredZoneIsTerminal(
+                try synchronizer.configuredZoneIsTerminal(
                     fixture.adapter.recordZoneID
                 ),
                 failureKind
@@ -17569,7 +18191,7 @@ final class BigSyncKitTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(database.recordZoneChangeFetchCount, 1)
         XCTAssertGreaterThanOrEqual(database.modifyRecordsOperationCount, 1)
         XCTAssertFalse(
-            synchronizer.configuredZoneIsTerminal(
+            try synchronizer.configuredZoneIsTerminal(
                 fixture.adapter.recordZoneID
             )
         )
@@ -17642,7 +18264,7 @@ final class BigSyncKitTests: XCTestCase {
 
         XCTAssertNotNil(result.receipt)
         XCTAssertFalse(
-            reopened.configuredZoneIsTerminal(fixture.adapter.recordZoneID)
+            try reopened.configuredZoneIsTerminal(fixture.adapter.recordZoneID)
         )
         XCTAssertNil(
             fixture.targetRealm.object(
@@ -17696,7 +18318,7 @@ final class BigSyncKitTests: XCTestCase {
 
         XCTAssertNotNil(result.receipt)
         XCTAssertFalse(
-            reopened.configuredZoneIsTerminal(fixture.adapter.recordZoneID)
+            try reopened.configuredZoneIsTerminal(fixture.adapter.recordZoneID)
         )
         XCTAssertNil(
             fixture.targetRealm.object(
@@ -17813,7 +18435,7 @@ final class BigSyncKitTests: XCTestCase {
 
             XCTAssertNotNil(result.receipt, phase)
             XCTAssertFalse(
-                reopened.configuredZoneIsTerminal(fixture.adapter.recordZoneID),
+                try reopened.configuredZoneIsTerminal(fixture.adapter.recordZoneID),
                 phase
             )
             let finalEnvelope = try XCTUnwrap(store.object(forKey: entry.key) as? [String: Any])
@@ -17865,7 +18487,7 @@ final class BigSyncKitTests: XCTestCase {
             let result = try await synchronizer.synchronize()
             XCTAssertNotNil(result.receipt, "reset \(resetIndex)")
             XCTAssertFalse(
-                synchronizer.configuredZoneIsTerminal(fixture.adapter.recordZoneID),
+                try synchronizer.configuredZoneIsTerminal(fixture.adapter.recordZoneID),
                 "reset \(resetIndex)"
             )
         }
@@ -18405,3 +19027,51 @@ private extension RealmBackgroundActor {
         return releasedAllWriters
     }
 }
+
+#if DEBUG
+final class BigSyncDebugDiagnosticsStoreTests: XCTestCase {
+    func testAppendPersistsSynchronouslyWithinBoundedCurrentAndPreviousLogs() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("sync.log")
+        let correlationID = UUID()
+
+        let previousSession = BigSyncDebugDiagnosticsStore(fileURL: url, maximumBytes: 512)
+        previousSession.append(
+            event: .uploadAckChunkRequested,
+            correlationID: correlationID,
+            count: 500,
+            elapsedMilliseconds: nil
+        )
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("event=uploadAckChunkRequested"))
+
+        let currentSession = BigSyncDebugDiagnosticsStore(
+            fileURL: url,
+            maximumBytes: 512,
+            retainPreviousSession: true
+        )
+        currentSession.append(
+            event: .appForeground,
+            correlationID: UUID(),
+            count: nil,
+            elapsedMilliseconds: nil
+        )
+        let export = currentSession.snapshot()
+        XCTAssertTrue(export.contains("event=uploadAckChunkRequested"))
+        XCTAssertTrue(export.contains("event=appForeground"))
+        for count in 0..<100 {
+            currentSession.append(
+                event: .uploadAckChunkSettled,
+                correlationID: correlationID,
+                count: count,
+                elapsedMilliseconds: 1
+            )
+        }
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("count=99"))
+        XCTAssertTrue(try String(contentsOf: url.appendingPathExtension("previous"), encoding: .utf8).contains("event=uploadAckChunkRequested"))
+        XCTAssertLessThanOrEqual(try Data(contentsOf: url).count, 512)
+        XCTAssertLessThanOrEqual(try Data(contentsOf: url.appendingPathExtension("previous")).count, 512)
+    }
+}
+#endif

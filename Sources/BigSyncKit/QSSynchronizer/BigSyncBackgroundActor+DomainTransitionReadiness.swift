@@ -48,8 +48,12 @@ extension CloudKitSynchronizer {
         // and tracking state afterwards, just as the terminal cutoff does.
         try await revalidateBoundaryContext(context)
         try Task.checkCancellation()
-        if try adaptersHavePendingChangesAtTerminalBoundary() {
-            return .pendingWork
+        do {
+            if try adaptersHavePendingChangesAtTerminalBoundary() {
+                return .pendingWork
+            }
+        } catch is BigSyncUnresolvedRecordConflicts {
+            return .blocked
         }
         return hasSemanticBlockers ? .blocked : .ready
     }

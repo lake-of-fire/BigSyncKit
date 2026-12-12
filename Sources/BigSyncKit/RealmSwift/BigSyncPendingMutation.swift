@@ -131,7 +131,7 @@ public struct BigSyncMutationPolicy: Sendable, Equatable {
         installationIdentifierProvider:
             (@Sendable () -> String?)? = nil,
         mutationJournalIdentityProvider:
-            (@Sendable () -> BigSyncMutationJournalIdentity?)? = nil
+            (@Sendable () throws -> BigSyncMutationJournalIdentity?)? = nil
     ) {
         precondition(
             installationIdentifier == nil
@@ -188,7 +188,7 @@ enum BigSyncMutationTrackingRegistry {
         let accountScopePropertyByClassName: [String: String]
         var installationIdentifierProvider: (@Sendable () -> String?)?
         var mutationJournalIdentityProvider:
-            (@Sendable () -> BigSyncMutationJournalIdentity?)?
+            (@Sendable () throws -> BigSyncMutationJournalIdentity?)?
     }
     private static var registrationsByRealm = [String: Registration]()
 
@@ -208,7 +208,7 @@ enum BigSyncMutationTrackingRegistry {
         accountScopePropertyByClassName: [String: String],
         installationIdentifierProvider: (@Sendable () -> String?)?,
         mutationJournalIdentityProvider:
-            (@Sendable () -> BigSyncMutationJournalIdentity?)?
+            (@Sendable () throws -> BigSyncMutationJournalIdentity?)?
     ) {
         lock.withLock {
             for configuration in configurations {
@@ -268,7 +268,7 @@ enum BigSyncMutationTrackingRegistry {
         let accountScopePropertyName: String?
         let installationIdentifierProvider: (@Sendable () -> String?)?
         let mutationJournalIdentityProvider:
-            (@Sendable () -> BigSyncMutationJournalIdentity?)?
+            (@Sendable () throws -> BigSyncMutationJournalIdentity?)?
     }
 
     static func mutationContext(
@@ -308,13 +308,13 @@ enum BigSyncMutationTrackingRegistry {
 
     static func currentMutationJournalIdentity(
         in realm: Realm
-    ) -> BigSyncMutationJournalIdentity? {
+    ) throws -> BigSyncMutationJournalIdentity? {
         let provider = lock.withLock {
             registrationsByRealm[
                 identity(for: realm.configuration)
             ]?.mutationJournalIdentityProvider
         }
-        return provider?()
+        return try provider?()
     }
 
     static func makeMutationGeneration(
@@ -338,17 +338,17 @@ enum BigSyncMutationTrackingRegistry {
                     registration?.mutationJournalIdentityProvider
             )
         }
-        return try makeMutationGenerationThrowing(context: context)
+        return try makeMutationGeneration(context: context)
     }
 
-    static func makeMutationGenerationThrowing(
+    static func makeMutationGeneration(
         context: MutationContext
     ) throws -> (
         generation: String,
         replicaBindingGenerationIdentifier: String?
     ) {
         if let identityProvider = context.mutationJournalIdentityProvider {
-            guard let identity = identityProvider(),
+            guard let identity = try identityProvider(),
                   !identity.installationIdentifier.isEmpty,
                   identity.replicaBindingGenerationIdentifier?.isEmpty
                     != true else {
@@ -426,7 +426,7 @@ enum BigSyncMutationTrackingRegistry {
             )
         }
         if let combinedProvider = provider.0 {
-            guard let identity = combinedProvider(),
+            guard let identity = try combinedProvider(),
                   !identity.installationIdentifier.isEmpty,
                   identity.replicaBindingGenerationIdentifier?.isEmpty != true else {
                 throw BigSyncMutationIdentityError.unavailable
@@ -511,7 +511,7 @@ public enum BigSyncMutationTracking {
         installationIdentifierProvider:
             (@Sendable () -> String?)? = nil,
         mutationJournalIdentityProvider:
-            (@Sendable () -> BigSyncMutationJournalIdentity?)? = nil
+            (@Sendable () throws -> BigSyncMutationJournalIdentity?)? = nil
     ) {
         precondition(
             installationIdentifier == nil
@@ -552,9 +552,9 @@ public enum BigSyncMutationTracking {
     public static func currentJournalIdentity<ObjectType: Object>(
         verifyingPendingMutationsFor objects: [ObjectType],
         in realm: Realm
-    ) -> BigSyncMutationJournalIdentity? {
+    ) throws -> BigSyncMutationJournalIdentity? {
         precondition(realm.isInWriteTransaction)
-        guard let identity = BigSyncMutationTrackingRegistry
+        guard let identity = try BigSyncMutationTrackingRegistry
             .currentMutationJournalIdentity(in: realm),
               !identity.installationIdentifier.isEmpty,
               identity.replicaBindingGenerationIdentifier?.isEmpty

@@ -9,16 +9,25 @@ import Foundation
 import CloudKit
 import Combine
 
+/// The final page may echo its request. Returning to an earlier page would
+/// roll the durable cursor back, even if the server declares the feed done.
+private struct ChangeFeedCursorHistory {
+    private var seen = Set<Data>()
+
+    mutating func accepts(_ cursor: Data, after request: Data?, moreComing: Bool) -> Bool {
+        // Empty archives decode to nil. A terminal empty feed may start
+        // there, but a page must never erase an established token.
+        if cursor.isEmpty { return !moreComing && request?.isEmpty != false }
+        if let request { seen.insert(request) }
+        if !moreComing && cursor == request { return true }
+        return seen.insert(cursor).inserted
+    }
+}
+
 fileprivate func isZoneNotFoundOrDeletedError(_ error: Error?) -> Bool {
-    if let error = error {
-        let nserror = error as NSError
-        return nserror.domain == CKErrorDomain
-            && (
-                nserror.code == CKError.zoneNotFound.rawValue
-                    || nserror.code == CKError.userDeletedZone.rawValue
-            )
-    } else {
-        return false
+    guard let error else { return false }
+    return cloudKitErrors(in: error).contains {
+        $0.code == .zoneNotFound || $0.code == .userDeletedZone
     }
 }
 
@@ -33,11 +42,13 @@ extension CloudKitSynchronizer {
             // Notifications are synchronous callouts. An observer can cancel
             // this attempt or admit a successor before this method continues.
             try checkSynchronizationAttempt(attemptID)
-            let token = self.storedDatabaseToken
+            let token = try self.readStoredDatabaseTokenDurably()
             try checkSynchronizationAttempt(attemptID)
             self.serverChangeToken = token
             self.uploadRetries = 0
+            self.lastUploadPerformedMutations = false
             self.didNotifyUpload = Set<CKRecordZone.ID>()
+            self.preparedZoneIDsInCurrentRun.removeAll()
             await fetchChanges()
         } catch {
             await failSynchronization(error: error, for: attemptID)
@@ -671,14 +682,21 @@ extension CloudKitSynchronizer {
             allowsLocalWorkTail = syncError == .inboundBoundaryChanged
         case is ChangeFeedMigrationError, is BigSyncCloudAccountPortError,
              is BigSyncHandledMutationRetryError, is BigSyncSemanticUploadConflictError,
-             is BigSyncDomainPublicationRequiresNewRequest:
+             is BigSyncDomainPublicationRequiresNewRequest,
+             is CloudKitPaginationError:
             allowsLocalWorkTail = false
         default:
             allowsLocalWorkTail = constraints.isErrorGraphComplete && constraints.codes.isEmpty
                 && (error as? CloudKitChangeFeedError) != .corruptCursor
         }
 
-        if error is RealmSwiftInboundTargetChangedError
+        if constraints.containsAccountChange {
+            // Unlike a temporary authentication stop, this proves that the
+            // captured account no longer owns the operation. Preserve nested
+            // retry/token evidence for diagnostics, but do not apply recovery
+            // to that obsolete scope or admit another request from this run.
+            stopsAccount = true
+        } else if error is RealmSwiftInboundTargetChangedError
             || error is BigSyncLocalDomainAdmissionDeferredError {
             // An inbound selection changed, or initial domain admission could
             // not inspect a locally owned store. Neither committed its decision.
@@ -691,7 +709,7 @@ extension CloudKitSynchronizer {
            constraints.isErrorGraphComplete,
            !constraints.blocksAccountOperations,
            !constraints.requestsTokenRecovery,
-           !constraints.requiresDeferredRetry {
+           !constraints.blocksImmediateRetry {
             // The database-history event already persisted a dedicated
             // recovery request. Retry immediately; the next attempt performs
             // the account-fenced journal rebuild before any upload.
@@ -717,6 +735,7 @@ extension CloudKitSynchronizer {
         } else if !constraints.codes.isEmpty {
             let codes = constraints.codes
             var recoveryRequestIsDurable = !constraints.requestsTokenRecovery
+            var tokenRecoveryAllowedThisAttempt = !constraints.requestsTokenRecovery
             if constraints.requestsTokenRecovery && constraints.isErrorGraphComplete {
                 logger.info("QSCloudKitSynchronizer >> Change token expired, requesting a fenced server-first tracking rebuild...")
                 guard canContinue() else { return }
@@ -734,7 +753,16 @@ extension CloudKitSynchronizer {
                             try checkRunContext(context)
                         }
                         recoveryRequestIsDurable = true
-                        shouldRetry = true
+                        if consecutiveTokenRecoveryRetries < 3 {
+                            consecutiveTokenRecoveryRetries += 1
+                            tokenRecoveryAllowedThisAttempt = true
+                            shouldRetry = !constraints.blocksImmediateRetry
+                            if consecutiveTokenRecoveryRetries > 1 {
+                                retryDelay = max(retryDelay, TimeInterval(consecutiveTokenRecoveryRetries * 2))
+                            }
+                        } else {
+                            shouldRetry = false
+                        }
                     } catch is CancellationError {
                         settleCancellationIfCurrentAttempt(attemptID)
                         return
@@ -756,7 +784,6 @@ extension CloudKitSynchronizer {
             } else if codes.contains(.accountTemporarilyUnavailable) {
                 shouldRetry = false
                 stopsAccount = true
-                clearPersistedTransientRetryState()
                 terminalHealthCategory = .accountTemporarilyUnavailable
             } else if constraints.requiresDeferredRetry {
                 consecutiveTransientCloudKitFailures += 1
@@ -768,15 +795,24 @@ extension CloudKitSynchronizer {
                     persistTransientRetryState(
                         context: context,
                         notBefore: Date().addingTimeInterval(retryDelay),
-                        consecutiveFailures: consecutiveTransientCloudKitFailures
+                        consecutiveFailures: consecutiveTransientCloudKitFailures,
+                        validateOwnership: { try checkRunContext(context) }
                     )
                 }
                 guard canContinue() else { return }
                 logger.warning("QSCloudKitSynchronizer >> CloudKit retry constrained to \(retryDelay.rounded()) seconds or later.")
                 guard canContinue() else { return }
-                reduceBatchSize()
-                shouldRetry = recoveryRequestIsDurable && constraints.isErrorGraphComplete
-            } else if !constraints.requestsTokenRecovery {
+                if codes.contains(.limitExceeded)
+                    || codes.contains(.networkFailure)
+                    || codes.contains(.serviceUnavailable) {
+                    reduceBatchSize()
+                }
+                let tokenRecoveryExhausted =
+                    constraints.requestsTokenRecovery && !tokenRecoveryAllowedThisAttempt
+                shouldRetry = recoveryRequestIsDurable
+                    && constraints.isErrorGraphComplete
+                    && !tokenRecoveryExhausted
+            } else if !constraints.requestsTokenRecovery || constraints.blocksImmediateRetry {
                 logger.error("QSCloudKitSynchronizer >> Error: \(error)")
             }
         } else if error as? CloudKitChangeFeedError == .corruptCursor {
@@ -807,7 +843,15 @@ extension CloudKitSynchronizer {
                         guard canContinue() else { return }
                         try checkSynchronizationAttempt(attemptID)
                     }
-                    shouldRetry = true
+                    if consecutiveTokenRecoveryRetries < 3 {
+                        consecutiveTokenRecoveryRetries += 1
+                        shouldRetry = true
+                        if consecutiveTokenRecoveryRetries > 1 {
+                            retryDelay = max(retryDelay, TimeInterval(consecutiveTokenRecoveryRetries * 2))
+                        }
+                    } else {
+                        shouldRetry = false
+                    }
                 } catch {
                     guard canContinue() else { return }
                     logger.error(
@@ -824,13 +868,23 @@ extension CloudKitSynchronizer {
         // Keep known recovery intent and retry floors, but never treat a
         // bounded, incomplete error scan as permission for another attempt.
         shouldRetry = shouldRetry && constraints.isErrorGraphComplete
-        // Keep the drain owned through the health notification. Its observer
-        // may cancel or replace this attempt, and must not coalesce a successor
-        // into a drain that has already dropped its running state.
-        if !stopsAccount {
-            syncing = shouldRetry && !cancelSync
-            synchronizationTask = nil
+        // The stopped attempt cannot retry. A later validation of the same
+        // account still owes CloudKit any known server deadline. Persist it
+        // before publishing health, which can synchronously retire this run.
+        if stopsAccount, !constraints.containsAccountChange,
+           let minimum = constraints.serverMinimum, let context = failureContext {
+            persistTransientRetryState(
+                context: context,
+                notBefore: Date().addingTimeInterval(minimum),
+                consecutiveFailures: consecutiveTransientCloudKitFailures,
+                validateOwnership: { try checkRunContext(context) }
+            )
+            guard canContinue() else { return }
         }
+
+        // Keep syncing = true through health persistence and drain settlement
+        // (cleared right after finishSynchronizationDrain or before retry) so
+        // concurrent callers cannot slip into an unowned gap.
 
         if let context = failureContext {
             do {
@@ -879,15 +933,14 @@ extension CloudKitSynchronizer {
                 !cancelSync &&
                 allowsLocalWorkTail &&
                 !cancelledDueToUnauthentication
+            syncing = false
+            synchronizationTask = nil
+            activeChangeFeedMigration = nil
+            preparedZoneIDsInCurrentRun.removeAll()
             finishSynchronizationDrain(with: .failure(error))
             // Failure observers may synchronously admit a successor. This
             // terminal tail owns only the attempt whose waiters it settled.
             guard canContinue() else { return }
-            // Preserve terminal ownership until the failed drain has released
-            // its waiters, for the same reason as the successful terminal
-            // paths above.
-            syncing = false
-            synchronizationTask = nil
             if shouldStartDeferredLocalWorkDrain {
                 beginSynchronization()
             }
@@ -902,6 +955,7 @@ extension CloudKitSynchronizer {
                 do {
                     try await BigSyncRetrySleep.sleep(for: retryDelay)
                 } catch {
+                    self?.settleCancellationIfCurrentAttempt(attemptID)
                     return
                 }
             }
@@ -969,9 +1023,9 @@ enum BigSyncRetrySleep {
             ) else {
                 throw BigSyncRetrySleepError.invalidDelay
             }
+            let consumed = Double(nanoseconds) / 1_000_000_000
             try await Task.sleep(nanoseconds: nanoseconds)
             if remaining.isFinite {
-                let consumed = Double(nanoseconds) / 1_000_000_000
                 remaining = max(0, remaining - consumed)
             }
         }
@@ -1031,8 +1085,11 @@ extension CloudKitSynchronizer {
         }
         switch disposition {
         case .encryptedDataReset:
-            let recoveryWasActive = isEncryptedDataResetRecoveryActive
-                || hasPendingEncryptedDataResetRecovery(context: context)
+            let recoveryWasActive: Bool
+            do {
+                recoveryWasActive = try isEncryptedDataResetRecoveryActive
+                    || hasPendingEncryptedDataResetRecovery(context: context)
+            } catch { return error }
             if !recoveryWasActive {
                 do {
                     try requestChangeFeedRecovery(
@@ -1073,6 +1130,17 @@ extension CloudKitSynchronizer {
             return lifecycleFailure(kind)
 
         case .missing:
+            // A constrained miss is not enough evidence to permanently stop
+            // an established zone. Propagate the original error so neither
+            // setup nor bootstrap can interpret it as permission to create.
+            if let operationError {
+                let constraints = CloudKitRetryConstraints(operationError)
+                do { try checkRunContext(context) } catch { return error }
+                guard constraints.isErrorGraphComplete,
+                      !constraints.blocksAccountOperations,
+                      !constraints.blocksImmediateRetry,
+                      !constraints.requestsTokenRecovery else { return operationError }
+            }
             if allowsEncryptedBootstrapAbsence {
                 // After CloudKit has reported the encrypted-key reset, later
                 // zone-scoped calls may surface only ordinary zoneNotFound.
@@ -1081,8 +1149,8 @@ extension CloudKitSynchronizer {
                 // empty and recreated.
                 return nil
             }
-            guard configuredZoneIsEstablished(zoneID) else { return nil }
             do {
+                guard try configuredZoneIsEstablished(zoneID) else { return nil }
                 try markConfiguredZoneTerminal(
                     zoneID,
                     kind: .unknown,
@@ -1192,7 +1260,7 @@ extension CloudKitSynchronizer {
         guard constraints.isErrorGraphComplete,
               !constraints.blocksAccountOperations,
               !constraints.requestsTokenRecovery,
-              !constraints.requiresDeferredRetry else { return false }
+              !constraints.blocksImmediateRetry else { return false }
         if constraints.containsOnlySizeLimitFailures {
             // A singleton limit cannot be repaired by resending it. Reducible
             // limits are normally handled inside the bounded shrinking drain.
@@ -1301,11 +1369,14 @@ extension CloudKitSynchronizer {
             }
 
             serverChangeToken = token
+            consecutiveTokenRecoveryRetries = 0
             if activeSynchronizationMode == .sync {
-                let shouldUpload = !afterUpload || modelAdapters.contains(where: { $0.hasChanges })
+                let shouldUpload = !afterUpload
+                    || (lastUploadPerformedMutations && modelAdapters.contains(where: { $0.hasChanges }))
                 // The pending-state getter is a synchronous callback boundary.
                 try checkSynchronizationAttempt(attemptID)
                 if shouldUpload {
+                    lastUploadPerformedMutations = false
                     try await uploadChanges()
                     return
                 }
@@ -1332,6 +1403,7 @@ extension CloudKitSynchronizer {
         reportProgress("database-fetch-start")
 
         var pageCursor = serverChangeToken
+        var history = ChangeFeedCursorHistory()
         var changedZoneIDs = Set<CKRecordZone.ID>()
         var deletedZoneIDs = Set<CKRecordZone.ID>()
         var pageDeletions = [CloudKitZoneDeletion]()
@@ -1352,14 +1424,16 @@ extension CloudKitSynchronizer {
                 )
                 let constraints = CloudKitRetryConstraints(error)
                 try checkSynchronizationAttempt(attemptID)
-                if let context = activeRunContext,
-                   let disposition = classification.zoneDispositions[recordZoneID],
-                   !constraints.blocksAccountOperations {
+                if let context = activeRunContext, !constraints.blocksAccountOperations {
                     try checkRunContext(context)
-                    if constraints.isErrorGraphComplete {
+                    let disposition = classification.zoneDispositions[recordZoneID]
+                    // Expiry can trigger durable cursor recovery even when
+                    // CloudKit returned no zone loss. Fence that response too.
+                    if constraints.isErrorGraphComplete,
+                       constraints.requestsTokenRecovery || disposition != nil {
                         try await revalidateRunContext(context, preserving: error)
                     }
-                    if let lifecycleError = applyCloudKitLoss(
+                    if let disposition, let lifecycleError = applyCloudKitLoss(
                         disposition,
                         zoneID: recordZoneID,
                         context: context,
@@ -1373,6 +1447,10 @@ extension CloudKitSynchronizer {
                 throw error
             }
             try await revalidateActiveRunContext(for: attemptID)
+            guard history.accepts(page.cursor.serializedData, after: pageCursor?.serializedData,
+                                  moreComing: page.moreComing) else {
+                throw CloudKitPaginationError.databaseCursorDidNotAdvance
+            }
             changedZoneIDs.formUnion(page.changedZoneIDs)
             deletedZoneIDs.formUnion(page.deletions.map(\.zoneID))
             pageDeletions.append(contentsOf: page.deletions)
@@ -1388,23 +1466,35 @@ extension CloudKitSynchronizer {
         let deletionClassification = CloudKitLossClassifier.classify(
             deletions: pageDeletions
         )
+        let isRecreatedLocalRebootstrapZone =
+            activeChangeFeedMigration?.mode == .localDatasetRebootstrap
+                && changedZoneIDs.contains(configuredZoneID)
         if let disposition = deletionClassification
             .zoneDispositions[configuredZoneID],
            let context = activeRunContext {
-            let encryptedRecoveryWasActive =
-                isEncryptedDataResetRecoveryActive
-            if let lifecycleError = applyCloudKitLoss(
-                disposition,
-                zoneID: configuredZoneID,
-                context: context,
-                allowsEncryptedBootstrapAbsence:
-                    encryptedRecoveryWasActive
-            ) {
-                throw lifecycleError
-            }
-            if disposition == .encryptedDataReset,
-               encryptedRecoveryWasActive {
+            if isRecreatedLocalRebootstrapZone,
+               disposition != .encryptedDataReset {
+                // User-confirmed local-dataset-rebootstrap deleted and
+                // immediately recreated this zone. Ignore the prior deletion
+                // tombstone in nil-token database history so the recreated zone
+                // is not immediately classified as `.terminal(.deleted)`.
                 recoverableEncryptedZoneIDs.insert(configuredZoneID)
+            } else {
+                let encryptedRecoveryWasActive =
+                    isEncryptedDataResetRecoveryActive
+                if let lifecycleError = applyCloudKitLoss(
+                    disposition,
+                    zoneID: configuredZoneID,
+                    context: context,
+                    allowsEncryptedBootstrapAbsence:
+                        encryptedRecoveryWasActive
+                ) {
+                    throw lifecycleError
+                }
+                if disposition == .encryptedDataReset,
+                   encryptedRecoveryWasActive {
+                    recoverableEncryptedZoneIDs.insert(configuredZoneID)
+                }
             }
         }
 
@@ -1473,6 +1563,7 @@ extension CloudKitSynchronizer {
 
         for (zoneID, adapter) in adapters {
             var pageCursor = activeZoneTokens[zoneID]
+            var history = ChangeFeedCursorHistory()
             var pageIndex = 0
             func validateFetchOwner() throws {
                 try checkSynchronizationAttempt(attemptID)
@@ -1519,15 +1610,19 @@ extension CloudKitSynchronizer {
                         error: error,
                         defaultZoneID: zoneID
                     )
-                    guard let disposition = classification
-                        .zoneDispositions[zoneID] else {
-                        throw error
-                    }
+                    let disposition = classification.zoneDispositions[zoneID]
                     try validateFetchOwner()
-                    if constraints.isErrorGraphComplete {
+                    // Record-level failures from a returned page cannot prove
+                    // zone absence. Explicit terminal and encrypted losses
+                    // still go through the normal lifecycle handling.
+                    let hasRecordFailures = !classification.affectedRecordIDs.isEmpty
+                    let recordScopedMiss = disposition == .missing && hasRecordFailures
+                    if constraints.isErrorGraphComplete,
+                       constraints.requestsTokenRecovery || (disposition != nil && !recordScopedMiss) {
                         try await revalidateRunContext(context, preserving: error)
                     }
                     try validateFetchOwner()
+                    guard let disposition, !recordScopedMiss else { throw error }
                     if let lifecycleError = applyCloudKitLoss(
                         disposition,
                         zoneID: zoneID,
@@ -1541,8 +1636,9 @@ extension CloudKitSynchronizer {
                     }
                     try validateFetchOwner()
                     guard isChangeFeedMigrationActive,
+                          !hasRecordFailures,
                           constraints.isErrorGraphComplete,
-                          !constraints.requiresDeferredRetry,
+                          !constraints.blocksImmediateRetry,
                           !constraints.requestsTokenRecovery else { throw error }
                     // A never-established zone is an empty authoritative
                     // bootstrap. Reconcile local journal work, then let the
@@ -1552,6 +1648,10 @@ extension CloudKitSynchronizer {
                 }
                 try await revalidateActiveRunContext(for: attemptID)
                 try validateFetchOwner()
+                guard history.accepts(page.cursor.serializedData, after: pageCursor?.serializedData,
+                                      moreComing: page.moreComing) else {
+                    throw CloudKitPaginationError.recordZoneCursorDidNotAdvance
+                }
                 try ChangeRequestProcessor.validateInboundPageIdentities(
                     records: page.records,
                     deletedRecordIDs: page.deletedRecordIDs,
@@ -1647,16 +1747,16 @@ extension CloudKitSynchronizer {
                 var authoritativeOwnUploadResultIndex = 0
                 let normalizedLiveResults = page.records.enumerated().map {
                     ordinal, record in
-                    let disposition: InboundLiveDisposition
+                    let result: InboundLiveResult
                     if isAuthoritativeOwnUpload(record) {
-                        disposition = authoritativeOwnUploadResults[
+                        result = authoritativeOwnUploadResults[
                             authoritativeOwnUploadResultIndex
-                        ].disposition
+                        ]
                         authoritativeOwnUploadResultIndex += 1
                     } else {
-                        disposition = pageOutcomes.liveResults[
+                        result = pageOutcomes.liveResults[
                             acceptedResultIndex
-                        ].disposition
+                        ]
                         acceptedResultIndex += 1
                     }
                     return InboundLiveResult(
@@ -1665,7 +1765,8 @@ extension CloudKitSynchronizer {
                             entityType: record.recordType,
                             recordID: record.recordID
                         ),
-                        disposition: disposition
+                        disposition: result.disposition,
+                        identityQuarantineEvidence: result.identityQuarantineEvidence
                     )
                 }
                 let normalizedDeletionResults = zip(
@@ -1678,7 +1779,8 @@ extension CloudKitSynchronizer {
                             entityType: pair.1.event.entityType,
                             recordID: pair.0
                         ),
-                        disposition: pair.1.disposition
+                        disposition: pair.1.disposition,
+                        identityQuarantineEvidence: pair.1.identityQuarantineEvidence
                     )
                 }
                 // Establishment proof is durable before the zone cursor. If
@@ -1692,11 +1794,18 @@ extension CloudKitSynchronizer {
                             context.accountScopeIdentifier
                     )
                 }
-                // Receipt-and-token-last: a failed import or lifecycle write
-                // refetches this exact page. Realm-backed adapters bind the
-                // exact dispositions and proven quarantine supersessions to
-                // the cursor in one tracking-Realm transaction.
                 try validateFetchOwner()
+                let realmAdapter = adapter as? RealmSwiftAdapter
+                if realmAdapter == nil {
+                    // Other adapters can stage inbound changes in memory. The
+                    // default page commit only stores the cursor, so a failed
+                    // persistence call must leave this page available to replay.
+                    try await adapter.persistImportedChanges()
+                    try await revalidateActiveRunContext(for: attemptID)
+                    try validateFetchOwner()
+                }
+                // Realm binds exact dispositions and quarantine supersessions
+                // to the cursor in one tracking-Realm transaction.
                 try await adapter.commitInboundPage(InboundPageCommit(
                     previousCursor: pageCursor,
                     nextCursor: page.cursor,
@@ -1705,14 +1814,14 @@ extension CloudKitSynchronizer {
                 ))
                 try await revalidateActiveRunContext(for: attemptID)
                 try validateFetchOwner()
-                // Deferred relationships are already durable in the adapter's
-                // persistence Realm and were proven by commitInboundPage.
-                // Apply them only after the cursor commit so a successful
-                // application cannot erase the evidence that authorized this
-                // page to advance.
-                try await adapter.persistImportedChanges()
-                try await revalidateActiveRunContext(for: attemptID)
-                try validateFetchOwner()
+                if let realmAdapter {
+                    // The cursor commit proves the deferred intents are durable.
+                    // Applying them earlier could erase that proof.
+                    let didApplyRelationship = try await realmAdapter.persistImportedChangesReportingMutation()
+                    try await revalidateActiveRunContext(for: attemptID)
+                    try validateFetchOwner()
+                    if didApplyRelationship { synchronizationDrainDidImportChanges = true }
+                }
                 activeZoneTokens[zoneID] = page.cursor
                 pageCursor = page.cursor
                 moreComing = page.moreComing
@@ -1763,6 +1872,11 @@ extension CloudKitSynchronizer {
                 let constraints = CloudKitRetryConstraints(error)
                 try checkSynchronizationAttempt(attemptID)
                 guard activeRunContext == uploadContext else { throw CancellationError() }
+                // Account rejection is an ownership failure, including when
+                // wrapped with the transport error that prompted revalidation.
+                // It must reach the caller rather than look like a completed
+                // upload after failSynchronization handles its status.
+                if constraints.containsAccountChange { throw error }
                 if let context = uploadContext {
                     try checkRunContext(context)
                     if constraints.isErrorGraphComplete && !constraints.blocksAccountOperations {
@@ -1783,17 +1897,21 @@ extension CloudKitSynchronizer {
                 }
                 if constraints.isErrorGraphComplete,
                    !constraints.blocksAccountOperations,
-                   !constraints.requiresDeferredRetry,
+                   !constraints.blocksImmediateRetry,
                    !constraints.requestsTokenRecovery,
                    isZoneNotFoundOrDeletedError(error) {
                     for adapter in modelAdapters {
                         try await revalidateActiveRunContext(for: attemptID, preserving: error)
+                        preparedZoneIDsInCurrentRun.remove(adapter.recordZoneID)
                         activeZoneTokens[adapter.recordZoneID] = nil
                         try await adapter.saveToken(nil)
                         try await revalidateActiveRunContext(for: attemptID, preserving: error)
                     }
                 }
                 if shouldRetryUpload(for: error as NSError) {
+                    if isLimitExceededError(error as NSError) {
+                        reduceBatchSize()
+                    }
                     //                    print("# uploadChanges() failed, retrying via fetchChanges()")
                     uploadRetries += 1
                     logger.info("QSCloudKitSynchronizer >> Retrying upload due to error \((error as NSError).description.prefix(200)), beginning with fetching changes...")
@@ -1907,6 +2025,10 @@ extension CloudKitSynchronizer {
         completion: @Sendable @BigSyncBackgroundActor @escaping (Error?) async throws -> ()
     ) async throws {
         try checkSynchronizationAttempt(attemptID)
+        if preparedZoneIDsInCurrentRun.contains(adapter.recordZoneID) {
+            try await completion(nil)
+            return
+        }
         let shouldSetup = try await needsZoneSetup(adapter: adapter)
         try checkSynchronizationAttempt(attemptID)
         guard shouldSetup else {
@@ -1917,7 +2039,12 @@ extension CloudKitSynchronizer {
         try await setupRecordZoneID(
             adapter.recordZoneID,
             attemptID: attemptID,
-            completion: completion
+            completion: { [weak self] error in
+                if error == nil, self?.synchronizationAttemptID == attemptID {
+                    self?.preparedZoneIDsInCurrentRun.insert(adapter.recordZoneID)
+                }
+                try await completion(error)
+            }
         )
     }
     
@@ -1947,8 +2074,11 @@ extension CloudKitSynchronizer {
         do {
             // Validate immediately before and after each account-routed await.
             try await revalidateActiveRunContext(for: attemptID)
-            _ = try await zoneStore.recordZone(withID: zoneID)
+            let fetchedZone = try await zoneStore.recordZone(withID: zoneID)
             try await revalidateActiveRunContext(for: attemptID)
+            guard fetchedZone.zoneID == zoneID else {
+                throw CocoaError(.coderValueNotFound)
+            }
             if let context = activeRunContext {
                 try markConfiguredZoneEstablished(
                     zoneID,
@@ -1990,7 +2120,7 @@ extension CloudKitSynchronizer {
 
             try checkRunContext(context)
             guard constraints.isErrorGraphComplete,
-                  !constraints.requiresDeferredRetry,
+                  !constraints.blocksImmediateRetry,
                   !constraints.requestsTokenRecovery else { throw error }
             let newZone = CKRecordZone(zoneID: zoneID)
             do {
@@ -2072,6 +2202,18 @@ extension CloudKitSynchronizer {
     ) async throws {
         let attemptID = synchronizationAttemptID
         try checkSynchronizationAttempt(attemptID)
+#if DEBUG
+        let diagnosticCorrelationID = BigSyncDebugDiagnostics.currentOrNewCorrelationID()
+        let diagnosticStartedAt = DispatchTime.now().uptimeNanoseconds
+        BigSyncDebugDiagnostics.record(.inboundApplyStarted, correlationID: diagnosticCorrelationID)
+        defer {
+            BigSyncDebugDiagnostics.record(
+                .inboundApplySettled,
+                correlationID: diagnosticCorrelationID,
+                elapsedMilliseconds: (DispatchTime.now().uptimeNanoseconds - diagnosticStartedAt) / 1_000_000
+            )
+        }
+#endif
         let changeRequestProcessor = changeRequestProcessor
         try await changeRequestProcessor.finishProcessing(
             for: adapter,
@@ -2082,8 +2224,9 @@ extension CloudKitSynchronizer {
             changeRequestProcessor.clearErrors()
             throw firstError
         }
+        let didApplyRelationship: Bool
         do {
-            try await adapter.persistImportedChanges()
+            didApplyRelationship = try await persistImportedChanges(for: adapter)
         } catch {
             // A retired persistence callback cannot clear a successor's
             // processor errors, even when it returns an ordinary error.
@@ -2092,7 +2235,17 @@ extension CloudKitSynchronizer {
             throw error
         }
         try checkSynchronizationAttempt(attemptID)
+        if didApplyRelationship { synchronizationDrainDidImportChanges = true }
         changeRequestProcessor.clearErrors()
+    }
+
+    @BigSyncBackgroundActor
+    private func persistImportedChanges(for adapter: ModelAdapter) async throws -> Bool {
+        if let realmAdapter = adapter as? RealmSwiftAdapter {
+            return try await realmAdapter.persistImportedChangesReportingMutation()
+        }
+        try await adapter.persistImportedChanges()
+        return false
     }
 
     @BigSyncBackgroundActor

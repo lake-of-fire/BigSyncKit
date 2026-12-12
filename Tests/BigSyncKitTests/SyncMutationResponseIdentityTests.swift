@@ -183,7 +183,7 @@ private actor ResponseIdentityTransport: CloudKitRecordStore, CloudKitRecordFetc
     let route: ResponseRoute
     let alteration: ResponseAlteration
     let siblingError: CKError?
-    let conflictRetryAfter: TimeInterval?
+    let conflictRetryAfter: (any Sendable)?
     let repairUnderlyingError: Error?
     let sizeLimit: ResponseSizeLimit?
     let account: ResponseAccountProbe
@@ -191,7 +191,7 @@ private actor ResponseIdentityTransport: CloudKitRecordStore, CloudKitRecordFetc
     private(set) var attemptedMutationSizes = [Int]()
     private(set) var lookupCount = 0
     init(route: ResponseRoute, alteration: ResponseAlteration, siblingError: CKError?, account: ResponseAccountProbe,
-         conflictRetryAfter: TimeInterval?, repairUnderlyingError: Error? = nil,
+         conflictRetryAfter: (any Sendable)?, repairUnderlyingError: Error? = nil,
          sizeLimit: ResponseSizeLimit? = nil) {
         self.route = route; self.alteration = alteration; self.siblingError = siblingError; self.account = account
         self.conflictRetryAfter = conflictRetryAfter
@@ -323,8 +323,9 @@ private final class ResponseResultCapture { var calls = 0; var error: Error? }
 final class SyncMutationResponseIdentityTests: XCTestCase {
     @BigSyncBackgroundActor
     private func run(_ route: ResponseRoute, _ alteration: ResponseAlteration, sibling: CKError? = nil,
+                     expectedAccount: String = "identity-account",
                      acknowledgeFailure: Error? = nil, failsAccountAfterResult: Bool = false,
-                     conflictRetryAfter: TimeInterval? = nil,
+                     conflictRetryAfter: (any Sendable)? = nil,
                      repairUnderlyingError: Error? = nil,
                      preparationAlteration: ResponsePreparationAlteration = .none,
                      failAccountAfterResultCall: Int? = nil,
@@ -362,8 +363,8 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
         sync.compatibilityVersion = compatibilityVersion
         sync.accountScopeAuthorityFence.clear() // Controlled fixture starts with validated authority.
         sync.activeRunContext = .init(attemptID: sync.synchronizationAttemptID,
-            runID: sync.synchronizationRunID, accountIdentifier: "identity-account",
-            accountScopeIdentifier: CloudKitSynchronizer.accountScopeIdentifier(for: "identity-account"))
+            runID: sync.synchronizationRunID, accountIdentifier: expectedAccount,
+            accountScopeIdentifier: CloudKitSynchronizer.accountScopeIdentifier(for: expectedAccount))
         let result = ResponseResultCapture()
         if route.deletes {
             try await sync.uploadDeletionsUsingAsyncStore(adapter: adapter, restrictedToEntityType: nil,
@@ -525,6 +526,32 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
         XCTAssertTrue(adapter.imported.isEmpty)
         let count = await transport.mutationCount; XCTAssertEqual(count, 2)
     }
+    @BigSyncBackgroundActor
+    func testAccountChangedBeforeAcceptanceLookupSendsNoRecordIDs() async throws {
+        let (_, transport, _, error) = try await run(.lookup, .none, expectedAccount: "previous-account")
+        XCTAssertTrue(CloudKitRetryConstraints(try XCTUnwrap(error)).containsAccountChange)
+        let lookups = await transport.lookupCount
+        XCTAssertEqual(lookups, 0)
+    }
+
+    @BigSyncBackgroundActor
+    func testConfirmedAccountReplacementRevokesSuccessfulSiblingResults() async throws {
+        let stop = CKError(.notAuthenticated, userInfo: [
+            NSUnderlyingErrorKey: OneOffRecordZoneResetError.cloudKitAccountChanged as NSError
+        ])
+        for route in [ResponseRoute.lookup, .save, .deleteConflict] {
+            let (adapter, _, account, error) = try await run(route, .none, sibling: stop)
+            let constraints = CloudKitRetryConstraints(try XCTUnwrap(error))
+            XCTAssertTrue(constraints.containsAccountChange)
+            XCTAssertTrue(constraints.codes.contains(.notAuthenticated))
+            XCTAssertEqual(adapter.pending, ["target", "success", "other"])
+            XCTAssertTrue(adapter.imported.isEmpty && adapter.rebased.isEmpty)
+            XCTAssertTrue(adapter.uploaded.isEmpty && adapter.deleted.isEmpty)
+            let probes = await account.callsAfterResult
+            XCTAssertEqual(probes, 0)
+        }
+    }
+
     @BigSyncBackgroundActor
     func testMatchingLookupStillConsumesObservationWithoutSendingMutation() async throws {
         let (adapter, transport, _, error) = try await run(.lookup, .none)
@@ -719,6 +746,22 @@ extension SyncMutationResponseIdentityTests {
     @BigSyncBackgroundActor
     func testUploadConflictPreservesOwnRetryDeadline() async throws {
         try await requireDeferredRepair(.saveConflict, retryAfter: 73)
+    }
+
+    @BigSyncBackgroundActor
+    func testMalformedRetryDirectiveBlocksUploadConflictRepair() async throws {
+        let (adapter, transport, _, failure) = try await run(
+            .saveConflict, .none, conflictRetryAfter: "malformed"
+        )
+        let constraints = CloudKitRetryConstraints(try XCTUnwrap(failure))
+        XCTAssertTrue(constraints.hasRetryDirective)
+        XCTAssertFalse(constraints.requiresDeferredRetry)
+        XCTAssertTrue(adapter.pending.contains("target"))
+        XCTAssertTrue(adapter.imported.isEmpty)
+        XCTAssertTrue(adapter.rebased.isEmpty)
+        XCTAssertEqual(adapter.uploaded.map { $0.recordID.recordName }, ["success"])
+        let requests = await transport.mutationCount
+        XCTAssertEqual(requests, 1)
     }
     @BigSyncBackgroundActor
     func testUploadConflictPreservesNestedRateLimit() async throws {
@@ -2147,6 +2190,23 @@ extension SyncMutationResponseIdentityTests {
                     XCTAssertEqual(adapter.pending, ["success", "target"])
                 }
             }
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testMalformedRetryDirectiveBlocksSizeBatchSplitting() async throws {
+        for response: ResponseSizeLimit in [.thrown, .perItem] {
+            let (adapter, transport, _, failure) = try await run(
+                .save, .none, conflictRetryAfter: "malformed", sizeLimit: response
+            )
+            let constraints = CloudKitRetryConstraints(try XCTUnwrap(failure))
+            XCTAssertTrue(constraints.hasRetryDirective)
+            XCTAssertFalse(constraints.requiresDeferredRetry)
+            XCTAssertTrue(constraints.codes.contains(.limitExceeded))
+            XCTAssertEqual(adapter.preparationLimits.count, 1)
+            XCTAssertEqual(adapter.pending, ["success", "target"])
+            let requests = await transport.mutationCount
+            XCTAssertEqual(requests, 1)
         }
     }
 

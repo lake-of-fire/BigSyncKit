@@ -218,7 +218,12 @@ enum BackupDetection {
         eventWriter: ((URL, Data) throws -> Void)? = nil,
         markerWriter: ((URL, Data) throws -> Void)? = nil
     ) throws -> DetectionResult {
-        try withRestoreStateLock(
+        // Restore takes the registry before the state file. Keep invalidation
+        // outside the file lock, including on a failed sentinel replacement.
+        let leaseURL = sentinelURL.appendingPathExtension("lease")
+        BigSyncClientIdentityLeaseRegistry.invalidateInstallationIdentifier(at: leaseURL)
+        defer { BigSyncClientIdentityLeaseRegistry.invalidateInstallationIdentifier(at: leaseURL) }
+        return try withRestoreStateLock(
             sentinelURL: sentinelURL,
             fileManager: fileManager
         ) {
@@ -243,14 +248,24 @@ enum BackupDetection {
     ) throws -> DetectionResult {
         precondition(!namespace.isEmpty, "BackupDetection requires a durable client namespace")
 
-        let sentinelExists = fileManager.fileExists(atPath: sentinelURL.path)
+        let sentinelExists = try artifactExists(at: sentinelURL, fileManager: fileManager)
         let uncachedSentinelURL = URL(fileURLWithPath: sentinelURL.path)
-        let sentinelIsExcluded = sentinelExists
-            && (try? uncachedSentinelURL.resourceValues(
-                forKeys: [.isExcludedFromBackupKey]
-            ).isExcludedFromBackup) == true
+        let sentinelIsExcluded: Bool
+        if sentinelExists {
+            let values = try bigSyncRetryingInterruptedOperation {
+                try uncachedSentinelURL.resourceValues(
+                    forKeys: [.isExcludedFromBackupKey]
+                )
+            }
+            sentinelIsExcluded = values.isExcludedFromBackup == true
+        } else {
+            sentinelIsExcluded = false
+        }
         let markerURL = markerURL(sentinelURL: sentinelURL)
-        let markerExists = persistedMarkerExists(at: markerURL)
+        let markerExists = try persistedMarkerExists(
+            at: markerURL,
+            fileManager: fileManager
+        )
 
         let result: DetectionResult
         if sentinelIsExcluded {
@@ -286,7 +301,7 @@ enum BackupDetection {
                     fileManager: fileManager
                 )
             }
-        } else if installationIdentifier(
+        } else if try installationIdentifierThrowing(
             sentinelURL: sentinelURL,
             fileManager: fileManager
         ) == nil {
@@ -334,13 +349,17 @@ enum BackupDetection {
         )
     }
 
-    static func installationIdentifier(
+    private static func installationIdentifierThrowing(
         sentinelURL: URL,
         fileManager: FileManager = .default
-    ) -> String? {
-        guard fileManager.fileExists(atPath: sentinelURL.path),
-              let data = try? Data(contentsOf: sentinelURL),
-              let value = String(data: data, encoding: .utf8) else {
+    ) throws -> String? {
+        guard try artifactExists(at: sentinelURL, fileManager: fileManager) else {
+            return nil
+        }
+        let data = try bigSyncRetryingInterruptedOperation {
+            try Data(contentsOf: sentinelURL)
+        }
+        guard let value = String(data: data, encoding: .utf8) else {
             return nil
         }
         let lines = value.split(separator: "\n")
@@ -350,6 +369,16 @@ enum BackupDetection {
             return nil
         }
         return identifier.uuidString.lowercased()
+    }
+
+    static func installationIdentifier(
+        sentinelURL: URL,
+        fileManager: FileManager = .default
+    ) -> String? {
+        try? installationIdentifierThrowing(
+            sentinelURL: sentinelURL,
+            fileManager: fileManager
+        )
     }
 
     static func beginManualRestore(
@@ -663,16 +692,26 @@ enum BackupDetection {
         return .newTransaction
     }
 
+    // fileExists also returns false for inaccessible files. Only confirmed
+    // absence allows a new marker or sentinel to be published.
+    private static func artifactExists(at url: URL, fileManager: FileManager) throws -> Bool {
+        do {
+            _ = try bigSyncRetryingInterruptedOperation {
+                try fileManager.attributesOfItem(atPath: url.path)
+            }
+            return true
+        } catch let error as CocoaError where
+            error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return false
+        }
+    }
+
     private static func manualRestoreArtifactExists(
         at url: URL,
         fileManager: FileManager
     ) throws -> Bool {
         do {
-            _ = try fileManager.attributesOfItem(atPath: url.path)
-            return true
-        } catch let error as CocoaError where
-            error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-            return false
+            return try artifactExists(at: url, fileManager: fileManager)
         } catch {
             throw Error.manualRestoreStateAmbiguous
         }
@@ -1180,7 +1219,7 @@ enum BackupDetection {
             try? fileManager.removeItem(at: url)
             throw Error.markerPersistenceVerificationFailed
         }
-        guard persistedMarkerExists(at: url) else {
+        guard (try? persistedMarkerExists(at: url, fileManager: fileManager)) == true else {
             // A custom writer can leave a partial marker behind. Remove only
             // this tracking file so it cannot become a false restore signal.
             try? fileManager.removeItem(at: url)
@@ -1188,7 +1227,14 @@ enum BackupDetection {
         }
     }
 
-    private static func persistedMarkerExists(at url: URL) -> Bool {
-        (try? Data(contentsOf: url)) == markerData
+    private static func persistedMarkerExists(
+        at url: URL,
+        fileManager: FileManager
+    ) throws -> Bool {
+        guard try artifactExists(at: url, fileManager: fileManager) else { return false }
+        let data = try bigSyncRetryingInterruptedOperation {
+            try Data(contentsOf: url)
+        }
+        return data == markerData
     }
 }

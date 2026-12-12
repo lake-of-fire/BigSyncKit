@@ -1,7 +1,6 @@
 import CloudKit
 import Darwin
 import Foundation
-
 import RealmSwiftGaps
 
 /// A manual restore could otherwise replace an app-group Realm while an
@@ -489,6 +488,7 @@ enum BigSyncClientIdentityLeaseRegistry {
 /// must live beside the app-group state used by every process that can write
 /// the target Realms.
 public struct BigSyncClientIdentity: Sendable {
+    let recordTransport: BigSyncRecordTransport
     public let durableStateNamespace: String
     public let sharedStateBaseURL: URL
 
@@ -512,6 +512,8 @@ public struct BigSyncClientIdentity: Sendable {
         databaseScope: CKDatabase.Scope = .private,
         sharedStateBaseURL: URL
     ) {
+        recordTransport = .init(containerIdentifier: containerName,
+                                databaseScopeRawValue: databaseScope.rawValue, zoneID: recordZoneID)
         durableStateNamespace = CloudKitSynchronizer.makeDurableStateNamespace(
             identifier: synchronizerName,
             containerIdentifier: containerName,
@@ -674,13 +676,18 @@ public struct BigSyncClientIdentity: Sendable {
     }
 
     /// Creates a live journal-identity provider that reuses its thread-safe
-    /// replica-binding store. Every invocation still reloads and validates the
-    /// durable state, so another process's restore or binding rotation is
-    /// observed before a mutation is attributed. Reusing the reader only
-    /// avoids constructing a store (and its eager plist read) for every Realm
-    /// object mutation.
+    /// replica-binding store. Each invocation validates the durable snapshot
+    /// under the file guard, even when it can reuse the decoded identity.
     public func makeMutationJournalIdentityProvider()
         -> @Sendable () -> BigSyncMutationJournalIdentity? {
+        let provider = makeThrowingMutationJournalIdentityProvider()
+        return { try? provider() }
+    }
+
+    /// Mutation writers preserve storage/admission errors so the owning Realm
+    /// transaction can roll back instead of treating cancellation as corruption.
+    public func makeThrowingMutationJournalIdentityProvider()
+        -> @Sendable () throws -> BigSyncMutationJournalIdentity? {
         let reader = BigSyncMutationJournalIdentityReader(
             clientIdentity: self,
             store: FileKeyValueStore(
@@ -688,7 +695,7 @@ public struct BigSyncClientIdentity: Sendable {
             ),
             key: durableStateNamespace + ".ReplicaBinding.v1"
         )
-        return { reader.current() }
+        return { try reader.currentThrowing() }
     }
 
     /// Reads installation and replica-binding identity as one verified
@@ -1212,7 +1219,7 @@ public struct BigSyncReplicaPublicationAdmission: Sendable {
             try BigSyncReplicaPublicationReadScope.withValue(.init(
                 client: captured.identity, store: captured.store,
                 identity: .init(installationIdentifier: installationIdentifier,
-                                replicaBindingGenerationIdentifier: replicaBindingGenerationIdentifier),
+                                binding: captured.binding, transport: captured.identity.recordTransport),
                 binding: captured.binding, publicationEpoch: captured.publicationEpoch
             ), body)
         }

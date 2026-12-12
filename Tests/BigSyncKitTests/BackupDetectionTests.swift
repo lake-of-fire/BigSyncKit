@@ -313,6 +313,47 @@ final class BackupDetectionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: restored.path))
     }
 
+    func testInaccessibleBackupArtifactsCannotPublishAnotherInstallation() throws {
+        let sentinel = temporaryRoot().appendingPathComponent("installed")
+        let marker = BackupDetection.markerURL(sentinelURL: sentinel)
+        let namespace = "backup-inspection"
+        _ = try BackupDetection.run(store: store, namespace: namespace, sentinelURL: sentinel)
+        let original = try Data(contentsOf: sentinel)
+        let originalMarker = try Data(contentsOf: marker)
+        for artifact in [sentinel, marker] {
+            XCTAssertThrowsError(try BackupDetection.run(
+                store: store, namespace: namespace,
+                fileManager: InspectionErrorFileManager(failingPath: artifact.path),
+                sentinelURL: sentinel
+            )) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, .fileReadNoPermission)
+            }
+            XCTAssertEqual(try Data(contentsOf: sentinel), original)
+            XCTAssertEqual(try Data(contentsOf: marker), originalMarker)
+            XCTAssertNil(BackupDetection.restoreResetEventIdentifier(sentinelURL: sentinel))
+        }
+        XCTAssertEqual(try BackupDetection.run(store: store, namespace: namespace, sentinelURL: sentinel), .regularLaunch)
+    }
+
+    func testAutomaticRestoreInvalidatesPreparedInstallationAndJournalIdentity() throws {
+        let root = temporaryRoot()
+        let identity = BigSyncClientIdentity(synchronizerName: "cached-restore", containerName: "container",
+            recordZoneID: .init(zoneName: "zone"), sharedStateBaseURL: root)
+        _ = try identity.prepareReplicaBindingGenerationIdentifier()
+        let provider = identity.makeMutationJournalIdentityProvider()
+        let original = try XCTUnwrap(provider())
+        let sentinel = BackupDetection.defaultSentinelURL(namespace: identity.durableStateNamespace, sharedBaseURL: root)
+        try FileManager.default.moveItem(at: sentinel, to: root.appendingPathComponent("old-sentinel"))
+        XCTAssertEqual(try BackupDetection.run(
+            store: store, namespace: identity.durableStateNamespace, sentinelURL: sentinel
+        ), .restoredFromBackup)
+        let replacement = try XCTUnwrap(identity.currentInstallationIdentifier())
+        XCTAssertNotEqual(replacement, original.installationIdentifier)
+        XCTAssertNil(provider())
+        _ = try identity.prepareReplicaBindingGenerationIdentifier()
+        XCTAssertEqual(provider()?.installationIdentifier, replacement)
+    }
+
     func testInstallationIdentityIsStableUntilRestoreAndThenRotates() throws {
         let namespace = "container.private.owner.zone"
         let installed = temporaryRoot().appendingPathComponent("installed")

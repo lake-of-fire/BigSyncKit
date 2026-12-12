@@ -25,6 +25,7 @@ private actor SyncPhaseGate {
 private final class SyncPhaseProbe {
     let accountGate = SyncPhaseGate()
     var currentAccount = "sync-phase-account"
+    var currentAccountStatus: CKAccountStatus = .available
     var uploadsPending = false
     var deletionsPending = false
     var accountEntered: XCTestExpectation?
@@ -35,6 +36,7 @@ private final class SyncPhaseProbe {
     var phaseFinished = false
     var terminalBoundaryEntries = 0
     var importCount = 0
+    var liveImportCount = 0
     var cleanupCount = 0
     var persistenceCount = 0
     var uploadPreparationCount = 0
@@ -54,10 +56,11 @@ private final class SyncPhaseProbe {
     }
     func accountStatus() -> CKAccountStatus {
         accountStatusCalls += 1
-        return .available
+        return currentAccountStatus
     }
     func noteCleanup() { cleanupCount += 1 }
     func noteImport() { importCount += 1 }
+    func noteLiveImport() { liveImportCount += 1 }
     func persist() async throws {
         persistenceCount += 1
         try await onPersist?()
@@ -88,6 +91,7 @@ private class SyncPhaseAdapter: NSObject, ModelAdapter, @unchecked Sendable {
     func resetSyncCaches() async throws {}
     func hasChanges(record: CKRecord, object: Object) -> Bool { false }
     func saveChanges(in records: [CKRecord], forceSave: Bool) async throws -> [InboundLiveResult] {
+        await probe.noteLiveImport()
         if let error = await probe.recordError { throw error }
         return records.enumerated().map {
             .init(event: .init(ordinal: $0.offset, entityType: $0.element.recordType,
@@ -144,8 +148,10 @@ private final class LossBootstrapAdapter: SyncPhaseAdapter, ChangeFeedResetMigra
     func finishChangeFeedReset(accountScopeIdentifier: String, epoch: Int, mode: ChangeFeedResetMode) async throws { bootstrapping = false }
 }
 
-private final class SyncPhaseStore: NSObject, KeyValueStore {
+private final class SyncPhaseStore: NSObject, DurableKeyValueStore {
     private var values = [String: Any]()
+    var rejectedReadKey: String?
+    var rejectedWriteKey: String?
     var onDatabaseTokenWrite: (@Sendable () -> Void)?
     private(set) var databaseTokenWrites = 0
     var persistedPropertyLists: [[String: Any]] {
@@ -165,6 +171,17 @@ private final class SyncPhaseStore: NSObject, KeyValueStore {
     func set(boolValue: Bool, forKey key: String) { values[key] = boolValue }
     func removeObject(forKey key: String) { values.removeValue(forKey: key) }
     func synchronize() -> Bool { true }
+    func prepareForUse() throws {}
+    func validateDurability() throws {}
+    func durableObject(forKey key: String) throws -> Any? {
+        if key == rejectedReadKey { throw DurableKeyValueStoreError.unavailable }
+        return object(forKey: key)
+    }
+    func setDurably(value: Any?, forKey key: String) throws {
+        if key == rejectedWriteKey { throw DurableKeyValueStoreError.mutationNotDurable }
+        set(value: value, forKey: key)
+    }
+    func removeDurably(forKey key: String) throws { removeObject(forKey: key) }
 }
 private final class SyncPhaseDatabase: NSObject, CloudKitDatabaseAdapter {
     var databaseScope: CKDatabase.Scope { .private }
@@ -177,9 +194,13 @@ private actor SyncPhaseTransport: CloudKitChangeFeed, CloudKitSubscriptionStore,
     private(set) var zoneFetchCount = 0
     private(set) var zoneDeleteCount = 0
     private var zoneFailure: NSError?
+    private var fetchedZoneID: CKRecordZone.ID?
     private var zoneSaveFailure: NSError?
     private var zonePageFailure: NSError?
+    private var zonePageModifications: [CKRecord.ID: Result<CKRecord, Error>]?
     private var databaseFailure: NSError?
+    private var databasePages = [CloudKitDatabaseChangePage]()
+    private var zonePages = [CloudKitRecordZoneChangePage]()
     private(set) var zonePageCount = 0
     private var observeTransportFailure: (@Sendable () async -> Void)?
     func observeFailures(_ callback: @escaping @Sendable () async -> Void) {
@@ -188,11 +209,17 @@ private actor SyncPhaseTransport: CloudKitChangeFeed, CloudKitSubscriptionStore,
     func failMutation(_ error: NSError) { mutationFailure = error }
     func failDatabase(_ error: NSError) { databaseFailure = error }
     func failZonePage(_ error: NSError) { zonePageFailure = error }
+    func returnDatabasePages(_ pages: [CloudKitDatabaseChangePage]) { databasePages = pages }
+    func returnZonePages(_ pages: [CloudKitRecordZoneChangePage]) { zonePages = pages }
+    func returnZonePageModifications(_ results: [CKRecord.ID: Result<CKRecord, Error>]) {
+        zonePageModifications = results
+    }
     func failZoneSave(_ error: NSError) { zoneSaveFailure = error }
     private var mutationFailure: NSError?
     private var mutationEntered: XCTestExpectation?
     private var mutationGate: SyncPhaseGate?
     func failZoneFetch(_ error: NSError) { zoneFailure = error }
+    func returnZone(_ zoneID: CKRecordZone.ID) { fetchedZoneID = zoneID }
     func holdMutationFailure(_ error: NSError, entered: XCTestExpectation, gate: SyncPhaseGate) {
         mutationFailure = error; mutationEntered = entered; mutationGate = gate
     }
@@ -215,12 +242,23 @@ private actor SyncPhaseTransport: CloudKitChangeFeed, CloudKitSubscriptionStore,
             await failureGate?.wait()
             throw heldFailure
         }
+        if !databasePages.isEmpty { return databasePages.removeFirst() }
         return .init(cursor: .init(serializedData: Data("phase-db".utf8)),
                      changedZoneIDs: [], deletions: deletions, moreComing: false)
     }
     func recordZoneChanges(in: CKRecordZone.ID, since: RecordZoneChangeCursor?, desiredKeys: [CKRecord.FieldKey]?, resultsLimit: Int?) async throws -> CloudKitRecordZoneChangePage {
         zonePageCount += 1
         if let zonePageFailure { await observeTransportFailure?(); throw zonePageFailure }
+        if !zonePages.isEmpty { return zonePages.removeFirst() }
+        if let zonePageModifications {
+            return try CloudKitRecordZoneChangePage(
+                modificationResultsByID: zonePageModifications,
+                changeToken: nil,
+                deletedRecordIDs: [],
+                moreComing: false,
+                recordForModification: { $0 }
+            )
+        }
         XCTFail("No phase-ownership test should request a zone page")
         throw NSError(domain: "UnexpectedPhaseTransport", code: 1)
     }
@@ -230,7 +268,7 @@ private actor SyncPhaseTransport: CloudKitChangeFeed, CloudKitSubscriptionStore,
     func recordZone(withID id: CKRecordZone.ID) async throws -> CKRecordZone {
         zoneFetchCount += 1
         if let zoneFailure { await observeTransportFailure?(); throw zoneFailure }
-        return CKRecordZone(zoneID: id)
+        return CKRecordZone(zoneID: fetchedZoneID ?? id)
     }
     func save(recordZone: CKRecordZone) async throws -> CKRecordZone {
         zoneSaveCount += 1
@@ -584,7 +622,7 @@ final class SyncPhaseAttemptOwnershipTests: XCTestCase {
             }
             try await Self.expectCancellation { _ = try await sync.fetchDatabaseChanges() }
             XCTAssertTrue(observed)
-            XCTAssertNil(sync.configuredZoneTerminalState(sync.recordZoneID))
+            XCTAssertNil(try sync.configuredZoneTerminalState(sync.recordZoneID))
         }
     }
 
@@ -594,7 +632,7 @@ final class SyncPhaseAttemptOwnershipTests: XCTestCase {
             await transport.returnDeletion(in: sync.recordZoneID)
             do { _ = try await sync.fetchDatabaseChanges(); XCTFail("Expected current zone deletion") }
             catch let error as ChangeFeedMigrationError { XCTAssertEqual(error.deletionKind, .deleted) }
-            XCTAssertEqual(sync.configuredZoneTerminalState(sync.recordZoneID)?.deletionKind, .deleted)
+            XCTAssertEqual(try sync.configuredZoneTerminalState(sync.recordZoneID)?.deletionKind, .deleted)
         }
     }
 
@@ -1010,6 +1048,273 @@ extension SyncPhaseAttemptOwnershipTests {
     }
 
     @BigSyncBackgroundActor
+    private func requireRetryFloorAfterAccountStop(
+        _ code: CKError.Code, rejectPersistingDeadline: Bool = false
+    ) async throws {
+        let store = SyncPhaseStore()
+        try await withFixture(store: store) { sync, _, probe, transport in
+            if rejectPersistingDeadline {
+                store.rejectedWriteKey = sync.durableStateKey("TransientRetryState.v2")
+            }
+            let accountScope = CloudKitSynchronizer.accountScopeIdentifier(for: probe.currentAccount)
+            let original = CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: [
+                "account": CKError(code) as NSError,
+                "backoff": CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 137]) as NSError,
+            ]]) as NSError
+            await transport.failDatabase(original)
+            let started = Date()
+            do {
+                _ = try await sync.synchronize()
+                XCTFail("An account stop must end the current drain")
+            } catch {
+                let delivered = error as NSError
+                XCTAssertEqual(delivered.domain, original.domain)
+                XCTAssertEqual(delivered.code, original.code)
+                let constraints = CloudKitRetryConstraints(error)
+                XCTAssertEqual(constraints.codes, [.partialFailure, code, .requestRateLimited])
+                XCTAssertEqual(constraints.serverMinimum, 137)
+            }
+            XCTAssertNil(sync.synchronizationTask)
+            XCTAssertNil(sync.retrySleepUntil)
+            let persistedDeadline = sync._test_persistedTransientRetryNotBefore(
+                accountScopeIdentifier: accountScope
+            )
+            if rejectPersistingDeadline {
+                XCTAssertNil(persistedDeadline)
+            } else {
+                XCTAssertNotNil(persistedDeadline)
+            }
+            let health = try await sync.syncHealthSnapshot()
+            XCTAssertEqual(health?.category, code == .notAuthenticated
+                ? .notAuthenticated : .accountTemporarilyUnavailable)
+            XCTAssertNil(health?.retryNotBefore)
+
+            // A synchronization request revalidates the same account. Cancel
+            // the resumed worker once it parks at the known deadline.
+            sync.beginSynchronization()
+            let worker = try XCTUnwrap(sync.synchronizationTask)
+            let watchdog = ProcessInfo.processInfo.systemUptime + 3
+            while sync.retrySleepUntil == nil, sync.syncing,
+                  ProcessInfo.processInfo.systemUptime < watchdog {
+                await Task.yield()
+            }
+            XCTAssertGreaterThanOrEqual(sync.retrySleepUntil ?? .distantPast, started.addingTimeInterval(137))
+            if let persistedDeadline {
+                XCTAssertEqual(sync.retrySleepUntil, persistedDeadline)
+            }
+            let fetches = await transport.databaseFetchCount
+            let mutations = await transport.recordMutationCount
+            XCTAssertEqual(fetches, 1)
+            XCTAssertEqual(mutations, 0)
+            worker.cancel()
+            await worker.value
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testAuthenticationStopRetainsSiblingRetryFloorUntilSameAccountResumes() async throws {
+        try await requireRetryFloorAfterAccountStop(.notAuthenticated)
+    }
+
+    @BigSyncBackgroundActor
+    func testTemporaryAccountStopRetainsSiblingRetryFloorUntilSameAccountResumes() async throws {
+        try await requireRetryFloorAfterAccountStop(.accountTemporarilyUnavailable)
+    }
+
+    @BigSyncBackgroundActor
+    func testAccountStopRetainsRetryFloorWhenStorageRejectsWrite() async throws {
+        try await requireRetryFloorAfterAccountStop(.accountTemporarilyUnavailable, rejectPersistingDeadline: true)
+    }
+
+    @BigSyncBackgroundActor
+    func testCancelledBackoffRetainsRetryFloorWhenStorageRejectsWrite() async throws {
+        let store = SyncPhaseStore()
+        try await withFixture(store: store) { sync, _, _, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            store.rejectedWriteKey = sync.durableStateKey("TransientRetryState.v2")
+            let started = Date()
+            await sync.failSynchronization(
+                error: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 137]),
+                for: context.attemptID
+            )
+            let sleepingWorker = try XCTUnwrap(sync.synchronizationTask)
+            XCTAssertNotNil(sync.retrySleepUntil)
+            await sync.cancelSynchronizationAndWait()
+            await sleepingWorker.value
+            XCTAssertNil(sync._test_persistedTransientRetryNotBefore(
+                accountScopeIdentifier: context.accountScopeIdentifier
+            ))
+
+            sync.beginSynchronization()
+            let successor = try XCTUnwrap(sync.synchronizationTask)
+            let watchdog = ProcessInfo.processInfo.systemUptime + 3
+            while sync.retrySleepUntil == nil, sync.syncing,
+                  ProcessInfo.processInfo.systemUptime < watchdog {
+                await Task.yield()
+            }
+            XCTAssertGreaterThanOrEqual(sync.retrySleepUntil ?? .distantPast, started.addingTimeInterval(137))
+            let fetches = await transport.databaseFetchCount
+            let mutations = await transport.recordMutationCount
+            XCTAssertEqual(fetches, 0)
+            XCTAssertEqual(mutations, 0)
+            successor.cancel()
+            await successor.value
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testPendingRetryFloorBecomesDurableWhenStorageRecovers() async throws {
+        let store = SyncPhaseStore()
+        try await withFixture(store: store) { sync, _, _, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let deadline = Date().addingTimeInterval(137)
+            store.rejectedWriteKey = sync.durableStateKey("TransientRetryState.v2")
+            sync.persistTransientRetryState(context: context, notBefore: deadline, consecutiveFailures: 1)
+            XCTAssertNil(sync._test_persistedTransientRetryNotBefore(
+                accountScopeIdentifier: context.accountScopeIdentifier
+            ))
+
+            store.rejectedWriteKey = nil
+            sync.beginSynchronization()
+            let worker = try XCTUnwrap(sync.synchronizationTask)
+            let watchdog = ProcessInfo.processInfo.systemUptime + 3
+            while sync.retrySleepUntil == nil, sync.syncing,
+                  ProcessInfo.processInfo.systemUptime < watchdog {
+                await Task.yield()
+            }
+            XCTAssertEqual(sync.retrySleepUntil, deadline)
+            XCTAssertEqual(sync._test_persistedTransientRetryNotBefore(
+                accountScopeIdentifier: context.accountScopeIdentifier
+            ), deadline)
+            let fetches = await transport.databaseFetchCount
+            XCTAssertEqual(fetches, 0)
+            worker.cancel()
+            await worker.value
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testCancelledOldRetrySleepKeepsSuccessorDeadline() async throws {
+        try await withFixture { sync, _, _, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let deadline = Date().addingTimeInterval(137)
+            sync.persistTransientRetryState(context: context, notBefore: deadline, consecutiveFailures: 1)
+            let oldSleeper = Task { @BigSyncBackgroundActor in
+                try await sync.waitForPersistedTransientRetryIfNeeded(context: context)
+            }
+            defer { oldSleeper.cancel() }
+            let oldWatchdog = ProcessInfo.processInfo.systemUptime + 3
+            while sync.retrySleepUntil == nil, ProcessInfo.processInfo.systemUptime < oldWatchdog {
+                await Task.yield()
+            }
+            XCTAssertEqual(sync.retrySleepUntil, deadline)
+            await sync.cancelSynchronizationAndWait()
+
+            sync.beginSynchronization()
+            let successor = try XCTUnwrap(sync.synchronizationTask)
+            let watchdog = ProcessInfo.processInfo.systemUptime + 3
+            while sync.retrySleepUntil == nil, sync.syncing,
+                  ProcessInfo.processInfo.systemUptime < watchdog {
+                await Task.yield()
+            }
+            XCTAssertEqual(sync.retrySleepUntil, deadline)
+            oldSleeper.cancel()
+            try await Self.expectCancellation { try await oldSleeper.value }
+            XCTAssertEqual(sync.retrySleepUntil, deadline)
+            XCTAssertEqual(sync._test_persistedTransientRetryNotBefore(
+                accountScopeIdentifier: context.accountScopeIdentifier
+            ), deadline)
+            let fetches = await transport.databaseFetchCount
+            XCTAssertEqual(fetches, 0)
+            successor.cancel()
+            await successor.value
+        }
+    }
+
+    @BigSyncBackgroundActor
+    private func requireRetryStorageFailureBeforeFeed(rejectRead: Bool) async throws {
+        let store = SyncPhaseStore()
+        try await withFixture(store: store) { sync, _, _, transport in
+            let key = sync.durableStateKey("TransientRetryState.v2")
+            if rejectRead {
+                store.rejectedReadKey = key
+            } else {
+                store.set(value: ["notBefore": "malformed"], forKey: key)
+            }
+            do {
+                _ = try await sync.synchronize()
+                XCTFail("An unreadable retry floor must block CloudKit data work")
+            } catch {
+                if rejectRead {
+                    guard case .unavailable? = error as? DurableKeyValueStoreError else {
+                        return XCTFail("Expected the durable retry read error, got \(error)")
+                    }
+                } else {
+                    XCTAssertEqual((error as? CocoaError)?.code, .fileReadCorruptFile)
+                }
+            }
+            XCTAssertNil(sync.retrySleepUntil)
+            let fetches = await transport.databaseFetchCount
+            let mutations = await transport.recordMutationCount
+            XCTAssertEqual(fetches, 0)
+            XCTAssertEqual(mutations, 0)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testUnreadableDurableRetryStateBlocksFeed() async throws {
+        try await requireRetryStorageFailureBeforeFeed(rejectRead: true)
+    }
+
+    @BigSyncBackgroundActor
+    func testMalformedDurableRetryStateBlocksFeed() async throws {
+        try await requireRetryStorageFailureBeforeFeed(rejectRead: false)
+    }
+
+    @BigSyncBackgroundActor
+    func testTemporaryAccountPreflightStopPreservesExistingRetryFloor() async throws {
+        try await withFixture { sync, _, probe, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let deadline = Date().addingTimeInterval(137)
+            sync.persistTransientRetryState(context: context, notBefore: deadline, consecutiveFailures: 1)
+            sync.accountValidationRequired = true
+            probe.currentAccountStatus = .temporarilyUnavailable
+            do {
+                _ = try await sync.synchronize()
+                XCTFail("The unavailable account must stop before publishing a run context")
+            } catch let error as CKError {
+                XCTAssertEqual(error.code, .accountTemporarilyUnavailable)
+            }
+            XCTAssertNil(sync.activeRunContext)
+            XCTAssertNil(sync.retrySleepUntil)
+            XCTAssertNil(sync.synchronizationTask)
+            XCTAssertEqual(probe.accountStatusCalls, 1)
+            XCTAssertEqual(probe.accountIdentifierCalls, 0)
+            XCTAssertEqual(sync._test_persistedTransientRetryNotBefore(
+                accountScopeIdentifier: context.accountScopeIdentifier
+            ), deadline)
+            let fetches = await transport.databaseFetchCount
+            XCTAssertEqual(fetches, 0)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testAccountStopDoesNotShortenExistingSameScopeRetryFloor() async throws {
+        try await withFixture { sync, _, _, _ in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let laterDeadline = Date().addingTimeInterval(3_600)
+            sync.persistTransientRetryState(context: context, notBefore: laterDeadline, consecutiveFailures: 2)
+            let error = CKError(.accountTemporarilyUnavailable, userInfo: [CKErrorRetryAfterKey: 137])
+            await sync.failSynchronization(error: error, for: context.attemptID)
+            XCTAssertEqual(sync._test_persistedTransientRetryNotBefore(
+                accountScopeIdentifier: context.accountScopeIdentifier
+            ), laterDeadline)
+            XCTAssertNil(sync.retrySleepUntil)
+            XCTAssertNil(sync.synchronizationTask)
+        }
+    }
+
+    @BigSyncBackgroundActor
     func testExternalPoisonAtAccountStopHealthCancelsTwoWaiters() async throws {
         try await checkAccountStopSettlement(code: .notAuthenticated, wrapped: true,
                                              interruption: .externalPoison)
@@ -1115,6 +1420,7 @@ extension SyncPhaseAttemptOwnershipTests {
         _ error: Error,
         withoutRunContext: Bool = false,
         failAdapterTokenReset: Bool = false,
+        expectTokenRecovery: Bool = false,
         file: StaticString = #filePath,
         line: UInt = #line
     ) async throws {
@@ -1126,6 +1432,9 @@ extension SyncPhaseAttemptOwnershipTests {
             let delegate = SyncPhaseFailureDelegate()
             sync.delegate = delegate
             if withoutRunContext { sync.activeRunContext = nil }
+            if expectTokenRecovery {
+                sync.storedDatabaseToken = DatabaseChangeCursor(serializedData: Data("expired".utf8))
+            }
             if failAdapterTokenReset {
                 probe.onSave = {
                     throw NSError(domain: "RejectedRecoveryTokenWrite", code: 1)
@@ -1134,6 +1443,18 @@ extension SyncPhaseAttemptOwnershipTests {
 
             await sync.failSynchronization(error: error, for: attempt)
 
+            if expectTokenRecovery {
+                let store = try XCTUnwrap(sync.keyValueStore as? SyncPhaseStore)
+                XCTAssertTrue(store.persistedPropertyLists.contains {
+                    $0["mode"] as? String == ChangeFeedResetMode.serverReconciliation.rawValue
+                        && $0["phase"] as? String == "requested"
+                }, file: file, line: line)
+                XCTAssertNil(sync.storedDatabaseToken, file: file, line: line)
+                XCTAssertEqual(probe.savedTokens.count, 1, file: file, line: line)
+                if let savedToken = probe.savedTokens.first {
+                    XCTAssertNil(savedToken, file: file, line: line)
+                }
+            }
             if failAdapterTokenReset {
                 XCTAssertEqual(probe.savedTokens.count, 1,
                     "Must exercise the actual failing adapter reset", file: file, line: line)
@@ -1167,6 +1488,14 @@ extension SyncPhaseAttemptOwnershipTests {
     func testFailedTokenResetCannotRestartCoalescedLocalWork() async throws {
         try await requireNoCoalescedFailureRetry(
             CKError(.changeTokenExpired), failAdapterTokenReset: true
+        )
+    }
+
+    @BigSyncBackgroundActor
+    func testMalformedRetryDirectiveKeepsDurableTokenRecoveryWithoutRetrying() async throws {
+        try await requireNoCoalescedFailureRetry(
+            CKError(.changeTokenExpired, userInfo: [CKErrorRetryAfterKey: "malformed"]),
+            expectTokenRecovery: true
         )
     }
 
@@ -1249,7 +1578,7 @@ extension SyncPhaseAttemptOwnershipTests {
 extension SyncPhaseAttemptOwnershipTests {
     @BigSyncBackgroundActor
     private func lossFailure(reset: Bool = false, sibling: CKError? = nil,
-                             deadline: TimeInterval? = nil, malformed: Bool = false) -> NSError {
+                             deadline: Any? = nil, malformed: Bool = false) -> NSError {
         var info = [String: Any]()
         if reset { info[CKErrorUserDidResetEncryptedDataKey] = true }
         if let deadline { info[CKErrorRetryAfterKey] = deadline }
@@ -1273,6 +1602,7 @@ extension SyncPhaseAttemptOwnershipTests {
             let original = CloudKitRetryConstraints(error)
             let retained = CloudKitRetryConstraints(delivered)
             XCTAssertEqual(retained.serverMinimum, original.serverMinimum)
+            XCTAssertEqual(retained.hasRetryDirective, original.hasRetryDirective)
             XCTAssertEqual(retained.requestsTokenRecovery, original.requestsTokenRecovery)
             XCTAssertEqual(retained.isErrorGraphComplete, original.isErrorGraphComplete)
             let saves = await transport.zoneSaveCount
@@ -1283,7 +1613,7 @@ extension SyncPhaseAttemptOwnershipTests {
             }
             if encrypted {
                 let context = try XCTUnwrap(sync.activeRunContext)
-                XCTAssertTrue(sync.hasPendingEncryptedDataResetRecovery(context: context))
+                XCTAssertTrue(try sync.hasPendingEncryptedDataResetRecovery(context: context))
                 XCTAssertEqual((delivered as? ChangeFeedMigrationError)?.deletionKind, .encryptedDataReset)
             }
         }
@@ -1291,6 +1621,10 @@ extension SyncPhaseAttemptOwnershipTests {
 
     @BigSyncBackgroundActor
     func testMissingZoneDeadlineDoesNotCreateZone() async throws { try await requireSetupBlocked(lossFailure(deadline: 137)) }
+    @BigSyncBackgroundActor
+    func testMissingZoneMalformedRetryDirectiveDoesNotCreateZone() async throws {
+        try await requireSetupBlocked(lossFailure(deadline: "malformed"))
+    }
     @BigSyncBackgroundActor
     func testMissingZoneTransientSiblingDoesNotCreateZone() async throws { try await requireSetupBlocked(lossFailure(sibling: CKError(.networkFailure))) }
     @BigSyncBackgroundActor
@@ -1316,7 +1650,35 @@ extension SyncPhaseAttemptOwnershipTests {
             XCTAssertNil(failure)
             let saves = await transport.zoneSaveCount
             XCTAssertEqual(saves, 1)
-            XCTAssertTrue(sync.configuredZoneIsEstablished(adapter.recordZoneID))
+            XCTAssertTrue(try sync.configuredZoneIsEstablished(adapter.recordZoneID))
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testForeignFetchedZoneCannotEstablishOrCreateRequestedZone() async throws {
+        try await withFixture { sync, adapter, _, transport in
+            let requested = adapter.recordZoneID
+            let foreign = CKRecordZone.ID(zoneName: requested.zoneName, ownerName: "another-owner")
+            await transport.returnZone(foreign)
+            var failure: Error?
+            try await sync.setupRecordZoneID(requested,
+                attemptID: sync.synchronizationAttemptID) { failure = $0 }
+
+            XCTAssertEqual((failure as? CocoaError)?.code, .coderValueNotFound)
+            XCTAssertFalse(try sync.configuredZoneIsEstablished(requested))
+            XCTAssertFalse(try sync.configuredZoneIsEstablished(foreign))
+            let fetches = await transport.zoneFetchCount
+            let saves = await transport.zoneSaveCount
+            XCTAssertEqual(fetches, 1)
+            XCTAssertEqual(saves, 0)
+
+            await transport.returnZone(requested)
+            try await sync.setupRecordZoneID(requested,
+                attemptID: sync.synchronizationAttemptID) { failure = $0 }
+            XCTAssertNil(failure)
+            XCTAssertTrue(try sync.configuredZoneIsEstablished(requested))
+            let finalSaves = await transport.zoneSaveCount
+            XCTAssertEqual(finalSaves, 0)
         }
     }
 
@@ -1331,7 +1693,7 @@ extension SyncPhaseAttemptOwnershipTests {
             let deadline = try XCTUnwrap(sync.retrySleepUntil)
             let minimum = CloudKitRetryConstraints(error).serverMinimum ?? CloudKitRetryBackoff.initialFallbackDelay
             XCTAssertGreaterThanOrEqual(deadline.timeIntervalSince(start), minimum)
-            if token { XCTAssertTrue(sync.hasPendingEncryptedDataResetRecovery(context: context)) }
+            if token { XCTAssertTrue(try sync.hasPendingEncryptedDataResetRecovery(context: context)) }
             let saves = await transport.zoneSaveCount
             let mutations = await transport.recordMutationCount
             XCTAssertEqual(saves, 0); XCTAssertEqual(mutations, 0)
@@ -1341,6 +1703,29 @@ extension SyncPhaseAttemptOwnershipTests {
     }
     @BigSyncBackgroundActor
     func testConvertedEncryptedResetUsesServerRetryFloor() async throws { try await requireResetBackoff(lossFailure(reset: true, deadline: 137)) }
+    @BigSyncBackgroundActor
+    func testMalformedRetryDirectiveKeepsEncryptedResetIntentWithoutRetrying() async throws {
+        try await withFixture { sync, adapter, _, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let original = lossFailure(reset: true, deadline: "malformed")
+            await transport.failZoneFetch(original)
+            var delivered: Error?
+            try await sync.setupRecordZoneID(adapter.recordZoneID,
+                attemptID: context.attemptID) { delivered = $0 }
+            let failure = try XCTUnwrap(delivered)
+            XCTAssertTrue(CloudKitRetryConstraints(failure).hasRetryDirective)
+            XCTAssertTrue(try sync.hasPendingEncryptedDataResetRecovery(context: context))
+            XCTAssertEqual((failure as? ChangeFeedMigrationError)?.deletionKind, .encryptedDataReset)
+            sync.syncing = true
+            sync.synchronizationDrainIsActive = true
+            await sync.failSynchronization(error: failure, for: context.attemptID)
+            XCTAssertNil(sync.synchronizationTask)
+            XCTAssertNil(sync.retrySleepUntil)
+            if sync.synchronizationTask != nil { sync.cancelSynchronization() }
+            let requests = await transport.databaseFetchCount
+            XCTAssertEqual(requests, 0)
+        }
+    }
     @BigSyncBackgroundActor
     func testConvertedEncryptedResetUsesTransientBackoff() async throws { try await requireResetBackoff(lossFailure(reset: true, sibling: CKError(.networkFailure))) }
     @BigSyncBackgroundActor
@@ -1386,15 +1771,15 @@ extension SyncPhaseAttemptOwnershipTests {
                 }
                 XCTAssertEqual(NSArray(array: store.persistedPropertyLists), persistedBefore,
                     "Neither originating nor replacement account may acquire lifecycle evidence")
-                XCTAssertNil(sync.configuredZoneTerminalState(adapter.recordZoneID))
-                XCTAssertFalse(sync.hasPendingEncryptedDataResetRecovery(context: originalContext))
+                XCTAssertNil(try sync.configuredZoneTerminalState(adapter.recordZoneID))
+                XCTAssertFalse(try sync.hasPendingEncryptedDataResetRecovery(context: originalContext))
                 if interruption != .account { XCTAssertEqual(probe.accountIdentifierCalls, accountsAtThrow) }
             } else if stop {
                 XCTAssertEqual(probe.accountIdentifierCalls, accountsAtThrow)
-                XCTAssertNil(sync.configuredZoneTerminalState(adapter.recordZoneID))
+                XCTAssertNil(try sync.configuredZoneTerminalState(adapter.recordZoneID))
                 XCTAssertTrue(sync.cancelledDueToUnauthentication)
             } else {
-                XCTAssertEqual(sync.configuredZoneTerminalState(adapter.recordZoneID)?.deletionKind,
+                XCTAssertEqual(try sync.configuredZoneTerminalState(adapter.recordZoneID)?.deletionKind,
                                reset ? .encryptedDataReset : .deleted)
             }
             XCTAssertTrue(probe.uploadsPending || probe.deletionsPending)
@@ -1439,16 +1824,17 @@ extension SyncPhaseAttemptOwnershipTests {
     @BigSyncBackgroundActor
     private func requireConstrainedCallsite(_ route: LossCallsite, token: Bool = false,
                                            transient: Bool = false, reset: Bool = true,
-                                           bootstrap: Bool = false) async throws {
+                                           bootstrap: Bool = false, malformedDeadline: Bool = false) async throws {
         try await withFixture(migrating: bootstrap) { sync, adapter, probe, transport in
             let context = try XCTUnwrap(sync.activeRunContext)
             if bootstrap {
                 if reset { try sync.requestChangeFeedRecovery(context: context, mode: .encryptedDataReset) }
                 try await sync.beginChangeFeedMigrationIfNeeded(context: context)
             }
+            let deadline: Any? = malformedDeadline ? ("malformed" as Any) : (transient || token ? nil : 137)
             let error = lossFailure(reset: reset,
                 sibling: token ? CKError(.changeTokenExpired) : (transient ? CKError(.networkFailure) : nil),
-                deadline: transient || token ? nil : 137)
+                deadline: deadline)
             var failure: Error?
             switch route {
             case .database:
@@ -1467,14 +1853,15 @@ extension SyncPhaseAttemptOwnershipTests {
             XCTAssertTrue(retained.isErrorGraphComplete)
             XCTAssertEqual(retained.serverMinimum, CloudKitRetryConstraints(error).serverMinimum)
             XCTAssertEqual(retained.requestsTokenRecovery, token)
-            XCTAssertEqual(retained.requiresDeferredRetry, !token)
+            XCTAssertEqual(retained.requiresDeferredRetry, transient || (!token && !malformedDeadline))
+            XCTAssertEqual(retained.hasRetryDirective, deadline != nil)
             let mutations = await transport.recordMutationCount
             let deletes = await transport.zoneDeleteCount
             let saves = await transport.zoneSaveCount
             XCTAssertEqual(mutations, 0); XCTAssertEqual(deletes, 0)
             XCTAssertEqual(saves, route == .zoneSave ? 1 : 0)
             XCTAssertEqual(probe.persistenceCount, 0)
-            if reset { XCTAssertTrue(sync.hasPendingEncryptedDataResetRecovery(context: context)) }
+            if reset { XCTAssertTrue(try sync.hasPendingEncryptedDataResetRecovery(context: context)) }
         }
     }
     @BigSyncBackgroundActor
@@ -1498,9 +1885,351 @@ extension SyncPhaseAttemptOwnershipTests {
     @BigSyncBackgroundActor
     func testMissingBootstrapPageCannotConsumeDeadline() async throws { try await requireConstrainedCallsite(.zonePage, reset: false, bootstrap: true) }
     @BigSyncBackgroundActor
+    func testMissingBootstrapPageCannotConsumeMalformedRetryDirective() async throws {
+        try await requireConstrainedCallsite(.zonePage, reset: false, bootstrap: true, malformedDeadline: true)
+    }
+    @BigSyncBackgroundActor
     func testMissingBootstrapPageCannotConsumeTransientSibling() async throws { try await requireConstrainedCallsite(.zonePage, transient: true, reset: false, bootstrap: true) }
     @BigSyncBackgroundActor
     func testMissingBootstrapPageCannotConsumeTokenExpiry() async throws { try await requireConstrainedCallsite(.zonePage, token: true, reset: false, bootstrap: true) }
+
+    @BigSyncBackgroundActor
+    func testRecordFailureCannotCompleteBootstrapAsMissingZone() async throws {
+        for includesPermissionFailure in [false, true] {
+            try await withFixture(migrating: true) { sync, adapter, probe, transport in
+                let context = try XCTUnwrap(sync.activeRunContext)
+                try await sync.beginChangeFeedMigrationIfNeeded(context: context)
+                let zoneID = adapter.recordZoneID
+                let present = CKRecord.ID(recordName: "present", zoneID: zoneID)
+                let missing = CKRecord.ID(recordName: "missing", zoneID: zoneID)
+                var modifications: [CKRecord.ID: Result<CKRecord, Error>] = [
+                    present: .success(CKRecord(recordType: "SyncPhaseFixture", recordID: present)),
+                    missing: .failure(CKError(.zoneNotFound)),
+                ]
+                if includesPermissionFailure {
+                    let denied = CKRecord.ID(recordName: "denied", zoneID: zoneID)
+                    modifications[denied] = .failure(CKError(.permissionFailure))
+                }
+                await transport.returnZonePageModifications(modifications)
+
+                do {
+                    _ = try await sync.fetchDatabaseChanges()
+                    XCTFail("A failed record-zone page cannot return a database cursor")
+                } catch {
+                    let constraints = CloudKitRetryConstraints(error)
+                    XCTAssertTrue(constraints.codes.contains(.zoneNotFound))
+                    XCTAssertEqual(constraints.codes.contains(.permissionFailure), includesPermissionFailure)
+                }
+                let pageCount = await transport.zonePageCount
+                XCTAssertEqual(pageCount, 1)
+                XCTAssertEqual(probe.persistenceCount, 0)
+                XCTAssertNil(try sync.configuredZoneTerminalState(zoneID))
+            }
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testConstrainedRecordMissCannotPermanentlyDisableEstablishedZone() async throws {
+        try await withFixture { sync, adapter, _, _ in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let zone = adapter.recordZoneID
+            try sync.markConfiguredZoneEstablished(zone, accountScopeIdentifier: context.accountScopeIdentifier)
+            let error = CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: [
+                CKRecord.ID(recordName: "miss", zoneID: zone): CKError(.zoneNotFound),
+                CKRecord.ID(recordName: "retry", zoneID: zone): CKError(.networkFailure),
+            ]])
+            let failure = try XCTUnwrap(sync.applyCloudKitLoss(error: error, defaultZoneID: zone, context: context))
+            XCTAssertTrue(CloudKitRetryConstraints(failure).requiresDeferredRetry)
+            XCTAssertNil(try sync.configuredZoneTerminalState(zone))
+            XCTAssertTrue(try sync.configuredZoneIsEstablished(zone))
+
+            // A subsequent authoritative miss must still prevent recreation.
+            XCTAssertNotNil(sync.applyCloudKitLoss(error: CKError(.zoneNotFound), defaultZoneID: zone, context: context))
+            XCTAssertEqual(try sync.configuredZoneTerminalState(zone)?.deletionKind, .unknown)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testExpiredHistoryResponseFromReplacedAccountCannotResetCursors() async throws {
+        for database in [true, false] {
+            try await withFixture { sync, adapter, probe, transport in
+                let original = DatabaseChangeCursor(serializedData: Data("before-switch".utf8))
+                sync.serverChangeToken = original
+                try sync.persistDatabaseToken(original)
+                await transport.observeFailures { @BigSyncBackgroundActor in
+                    probe.currentAccount = "replacement-account"
+                }
+                let expired = CKError(.changeTokenExpired) as NSError
+                do {
+                    if database {
+                        await transport.failDatabase(expired)
+                        _ = try await sync.fetchDatabaseChanges()
+                    } else {
+                        await transport.failZonePage(expired)
+                        try await sync.fetchZoneChanges([adapter.recordZoneID])
+                    }
+                    XCTFail("Expired response must fail")
+                } catch {
+                    let constraints = CloudKitRetryConstraints(error)
+                    XCTAssertTrue(constraints.containsAccountChange)
+                    XCTAssertTrue(constraints.requestsTokenRecovery)
+                    await sync.failSynchronization(error: error, for: sync.synchronizationAttemptID)
+                }
+                XCTAssertEqual(try sync.readStoredDatabaseTokenDurably(), original)
+                XCTAssertTrue(probe.savedTokens.isEmpty)
+            }
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testDatabaseContinuationCycleCannotApplyDeletion() async throws {
+        try await checkDatabaseCycle(moreComing: true)
+        try await checkDatabaseCycle(moreComing: false)
+    }
+
+    @BigSyncBackgroundActor
+    private func checkDatabaseCycle(moreComing: Bool) async throws {
+        try await withFixture { sync, adapter, _, transport in
+            let zone = adapter.recordZoneID
+            let first = DatabaseChangeCursor(serializedData: Data("first".utf8))
+            let next = DatabaseChangeCursor(serializedData: Data("next".utf8))
+            sync.serverChangeToken = first
+            await transport.returnDatabasePages([
+                .init(cursor: next, changedZoneIDs: [], deletions: [], moreComing: true),
+                .init(cursor: first, changedZoneIDs: [], deletions: [.init(zoneID: zone, kind: .deleted)], moreComing: moreComing),
+            ])
+            do {
+                _ = try await sync.fetchDatabaseChanges()
+                XCTFail("Database continuation returned to its starting point")
+            } catch let error as CloudKitPaginationError {
+                XCTAssertEqual(error, .databaseCursorDidNotAdvance)
+            }
+            let requests = await transport.databaseFetchCount
+            XCTAssertEqual(requests, 2)
+            XCTAssertNil(try sync.configuredZoneTerminalState(zone))
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testZoneContinuationCycleStopsBeforeReimportingAPage() async throws {
+        try await checkZoneCycle(moreComing: true)
+        try await checkZoneCycle(moreComing: false)
+    }
+
+    @BigSyncBackgroundActor
+    private func checkZoneCycle(moreComing: Bool) async throws {
+        try await withFixture { sync, adapter, probe, transport in
+            let zone = adapter.recordZoneID
+            let first = try XCTUnwrap(sync.activeZoneTokens[zone])
+            let next = RecordZoneChangeCursor(serializedData: Data("next".utf8))
+            let record = CKRecord(recordType: "SyncPhaseFixture", recordID: .init(recordName: "cycle", zoneID: zone))
+            await transport.returnZonePages([
+                .init(cursor: next, records: [record], deletedRecordIDs: [], moreComing: true),
+                .init(cursor: first, records: [record], deletedRecordIDs: [], moreComing: moreComing),
+                .init(cursor: next, records: [], deletedRecordIDs: [], moreComing: false),
+            ])
+            do {
+                try await sync.fetchZoneChanges([zone])
+                XCTFail("Zone continuation returned to its starting point")
+            } catch let error as CloudKitPaginationError {
+                XCTAssertEqual(error, .recordZoneCursorDidNotAdvance)
+            }
+            XCTAssertEqual(probe.liveImportCount, 1)
+            XCTAssertEqual(probe.savedTokens, [next])
+            XCTAssertEqual(sync.activeZoneTokens[zone], next)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testDatabasePageWithUnusableContinuationCannotApplyZoneDeletion() async throws {
+        for (returnedCursorIsEmpty, moreComing) in [(false, true), (true, true), (true, false)] {
+            try await withFixture { sync, adapter, _, transport in
+                let original = DatabaseChangeCursor(serializedData: Data("committed-db".utf8))
+                let returned = returnedCursorIsEmpty
+                    ? DatabaseChangeCursor(serializedData: Data())
+                    : original
+                let zone = adapter.recordZoneID
+                sync.serverChangeToken = original
+                try sync.persistDatabaseToken(original)
+                await transport.returnDatabasePages([
+                    .init(cursor: returned, changedZoneIDs: [],
+                          deletions: [.init(zoneID: zone, kind: .deleted)], moreComing: moreComing),
+                ])
+
+                do {
+                    _ = try await sync.fetchDatabaseChanges()
+                    XCTFail("An invalid database continuation cannot yield a cursor")
+                } catch let error as CloudKitPaginationError {
+                    XCTAssertEqual(error, .databaseCursorDidNotAdvance)
+                }
+                let requests = await transport.databaseFetchCount
+                XCTAssertEqual(requests, 1)
+                XCTAssertEqual(try sync.readStoredDatabaseTokenDurably(), original)
+                XCTAssertNil(try sync.configuredZoneTerminalState(zone))
+            }
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testRecordZoneContinuationKeepsOnlyThePriorCommittedPage() async throws {
+        for (returnedCursorIsEmpty, moreComing) in [(false, true), (true, true), (true, false)] {
+            try await withFixture { sync, adapter, probe, transport in
+                let zone = adapter.recordZoneID
+                let committed = RecordZoneChangeCursor(serializedData: Data("first-page".utf8))
+                let invalid = returnedCursorIsEmpty
+                    ? RecordZoneChangeCursor(serializedData: Data())
+                    : committed
+                func record(_ name: String) -> CKRecord {
+                    CKRecord(recordType: "SyncPhaseFixture", recordID: .init(recordName: name, zoneID: zone))
+                }
+                await transport.returnZonePages([
+                    .init(cursor: committed, records: [record("first")], deletedRecordIDs: [], moreComing: true),
+                    .init(cursor: invalid, records: [record("stalled")], deletedRecordIDs: [], moreComing: moreComing),
+                    .init(cursor: committed, records: [], deletedRecordIDs: [], moreComing: false),
+                ])
+
+                do {
+                    try await sync.fetchZoneChanges([zone])
+                    XCTFail("An invalid zone continuation cannot complete")
+                } catch let error as CloudKitPaginationError {
+                    XCTAssertEqual(error, .recordZoneCursorDidNotAdvance)
+                }
+                let requests = await transport.zonePageCount
+                XCTAssertEqual(requests, 2)
+                XCTAssertEqual(probe.liveImportCount, 1)
+                XCTAssertEqual(probe.persistenceCount, 1)
+                XCTAssertEqual(probe.savedTokens, [committed])
+                XCTAssertEqual(sync.activeZoneTokens[zone], committed)
+            }
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testTerminalRecordZonePageMayReturnTheRequestedCursor() async throws {
+        try await withFixture { sync, adapter, _, transport in
+            let zone = adapter.recordZoneID
+            let cursor = try XCTUnwrap(sync.activeZoneTokens[zone])
+            await transport.returnZonePages([
+                .init(cursor: cursor, records: [], deletedRecordIDs: [], moreComing: false),
+            ])
+
+            try await sync.fetchZoneChanges([zone])
+
+            let requests = await transport.zonePageCount
+            XCTAssertEqual(requests, 1)
+            XCTAssertEqual(sync.activeZoneTokens[zone], cursor)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testMismatchedSameZoneRecordCannotImportPageOrAdvanceCursor() async throws {
+        try await withFixture(migrating: true) { sync, adapter, probe, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            try await sync.beginChangeFeedMigrationIfNeeded(context: context)
+            let zone = adapter.recordZoneID
+            let expected = CKRecord.ID(recordName: "expected", zoneID: zone)
+            let unexpected = CKRecord.ID(recordName: "unexpected", zoneID: zone)
+            let valid = CKRecord.ID(recordName: "valid", zoneID: zone)
+            let previous = await adapter.serverChangeToken
+            let tokenWrites = probe.savedTokens
+            await transport.returnZonePageModifications([
+                expected: .success(CKRecord(recordType: "SyncPhaseFixture", recordID: unexpected)),
+                valid: .success(CKRecord(recordType: "SyncPhaseFixture", recordID: valid)),
+            ])
+
+            do {
+                _ = try await sync.fetchDatabaseChanges()
+                XCTFail("An invalid zone page cannot return a database cursor")
+            } catch let error as CKError {
+                XCTAssertEqual(error.code, .partialFailure)
+                let items = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey] as? [CKRecord.ID: NSError])
+                XCTAssertEqual(Set(items.keys), [expected])
+            }
+            XCTAssertEqual(probe.liveImportCount, 0)
+            XCTAssertEqual(probe.persistenceCount, 0)
+            XCTAssertEqual(sync.activeZoneTokens[zone], previous)
+            XCTAssertEqual(probe.savedTokens, tokenWrites)
+            XCTAssertFalse(try sync.configuredZoneIsEstablished(zone))
+            let pages = await transport.zonePageCount
+            XCTAssertEqual(pages, 1)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testMismatchedZonePageRecordPreservesSiblingAccountAndRetryConstraints() async throws {
+        try await withFixture { sync, adapter, probe, transport in
+            let zone = adapter.recordZoneID
+            let expected = CKRecord.ID(recordName: "expected", zoneID: zone)
+            let unexpected = CKRecord.ID(recordName: "unexpected", zoneID: zone)
+            let account = CKRecord.ID(recordName: "account", zoneID: zone)
+            let retry = CKRecord.ID(recordName: "retry", zoneID: zone)
+            let previous = sync.activeZoneTokens[zone]
+            await transport.returnZonePageModifications([
+                expected: .success(CKRecord(recordType: "SyncPhaseFixture", recordID: unexpected)),
+                account: .failure(CKError(.notAuthenticated)),
+                retry: .failure(CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 137])),
+            ])
+
+            let accountReads = probe.accountIdentifierCalls
+            do {
+                try await sync.fetchZoneChanges([zone])
+                XCTFail("A page with item failures cannot publish changes")
+            } catch let error as CKError {
+                XCTAssertEqual(error.code, .partialFailure)
+                let items = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey] as? [CKRecord.ID: NSError])
+                XCTAssertEqual(Set(items.keys), [expected, account, retry])
+                XCTAssertEqual((items[account] as? CKError)?.code, .notAuthenticated)
+                XCTAssertEqual((items[retry] as? CKError)?.code, .requestRateLimited)
+                let constraints = CloudKitRetryConstraints(error)
+                XCTAssertTrue(constraints.blocksAccountOperations)
+                XCTAssertEqual(constraints.serverMinimum, 137)
+            }
+            XCTAssertEqual(probe.accountIdentifierCalls - accountReads, 1)
+            XCTAssertEqual(probe.liveImportCount, 0)
+            XCTAssertEqual(probe.persistenceCount, 0)
+            XCTAssertEqual(sync.activeZoneTokens[zone], previous)
+            XCTAssertTrue(probe.savedTokens.isEmpty)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testWholeOperationMissingZoneCanCompleteBootstrap() async throws {
+        try await withFixture(migrating: true) { sync, adapter, probe, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            try await sync.beginChangeFeedMigrationIfNeeded(context: context)
+            await transport.failZonePage(CKError(.zoneNotFound) as NSError)
+
+            let cursor = try await sync.fetchDatabaseChanges()
+            XCTAssertEqual(cursor?.serializedData, Data("phase-db".utf8))
+            let pageCount = await transport.zonePageCount
+            XCTAssertEqual(pageCount, 1)
+            XCTAssertEqual(probe.persistenceCount, 0)
+            XCTAssertNil(try sync.configuredZoneTerminalState(adapter.recordZoneID))
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testRecordEncryptedResetFencesZoneWithoutCompletingBootstrap() async throws {
+        try await withFixture(migrating: true) { sync, adapter, probe, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            try sync.requestChangeFeedRecovery(context: context, mode: .encryptedDataReset)
+            try await sync.beginChangeFeedMigrationIfNeeded(context: context)
+            let recordID = CKRecord.ID(recordName: "encrypted", zoneID: adapter.recordZoneID)
+            await transport.returnZonePageModifications([recordID: .failure(lossFailure(reset: true))])
+
+            do {
+                _ = try await sync.fetchDatabaseChanges()
+                XCTFail("An encrypted reset in a failed page cannot return a database cursor")
+            } catch {
+                XCTAssertTrue(CloudKitRetryConstraints(error).codes.contains(.zoneNotFound))
+            }
+            XCTAssertEqual(try sync.configuredZoneTerminalState(adapter.recordZoneID)?.deletionKind,
+                           .encryptedDataReset)
+            XCTAssertTrue(try sync.hasPendingEncryptedDataResetRecovery(context: context))
+            XCTAssertEqual(probe.persistenceCount, 0)
+        }
+    }
+
     @BigSyncBackgroundActor
     func testEncryptedBootstrapPageCannotConsumeDeadline() async throws { try await requireConstrainedCallsite(.zonePage, bootstrap: true) }
     @BigSyncBackgroundActor
@@ -1527,7 +2256,7 @@ extension SyncPhaseAttemptOwnershipTests {
             let retained = CloudKitRetryConstraints(try XCTUnwrap(error))
             XCTAssertEqual(retained.serverMinimum, CloudKitRetryConstraints(original).serverMinimum)
             XCTAssertEqual(retained.requestsTokenRecovery, token)
-            XCTAssertTrue(sync.hasPendingEncryptedDataResetRecovery(context: context))
+            XCTAssertTrue(try sync.hasPendingEncryptedDataResetRecovery(context: context))
             let saves = await transport.zoneSaveCount
             XCTAssertEqual(saves, 0)
         }
@@ -1544,8 +2273,8 @@ extension SyncPhaseAttemptOwnershipTests {
             let context = try XCTUnwrap(sync.activeRunContext)
             let error = lossFailure(reset: true, sibling: CKError(.changeTokenExpired), malformed: true)
             XCTAssertNil(sync.applyCloudKitLoss(error: error, defaultZoneID: adapter.recordZoneID, context: context))
-            XCTAssertFalse(sync.hasPendingEncryptedDataResetRecovery(context: context))
-            XCTAssertNil(sync.configuredZoneTerminalState(adapter.recordZoneID))
+            XCTAssertFalse(try sync.hasPendingEncryptedDataResetRecovery(context: context))
+            XCTAssertNil(try sync.configuredZoneTerminalState(adapter.recordZoneID))
             XCTAssertFalse(sync.shouldRetryUpload(for: error))
         }
     }
@@ -1560,7 +2289,7 @@ extension SyncPhaseAttemptOwnershipTests {
             XCTAssertFalse(CloudKitRetryConstraints(lifecycle).isErrorGraphComplete)
             XCTAssertEqual(CloudKitRetryConstraints(lifecycle).serverMinimum, 137)
             await sync.failSynchronization(error: lifecycle, for: sync.synchronizationAttemptID)
-            XCTAssertEqual(sync.configuredZoneTerminalState(adapter.recordZoneID)?.deletionKind, .deleted)
+            XCTAssertEqual(try sync.configuredZoneTerminalState(adapter.recordZoneID)?.deletionKind, .deleted)
             XCTAssertNil(sync.synchronizationTask)
         }
     }
@@ -1595,8 +2324,8 @@ extension SyncPhaseAttemptOwnershipTests {
             await probe.accountGate.open()
             let error = await operation.value
             XCTAssertTrue(error is CancellationError)
-            XCTAssertNil(sync.configuredZoneTerminalState(adapter.recordZoneID))
-            XCTAssertFalse(sync.hasPendingEncryptedDataResetRecovery(context: original))
+            XCTAssertNil(try sync.configuredZoneTerminalState(adapter.recordZoneID))
+            XCTAssertFalse(try sync.hasPendingEncryptedDataResetRecovery(context: original))
             probe.accountEntered = nil
         }
     }
@@ -1642,6 +2371,7 @@ extension SyncPhaseAttemptOwnershipTests {
             let mode: CloudKitSynchronizer.SynchronizeMode = downloadOnly ? .downloadOnly : .sync
             sync.syncMode = mode
             XCTAssertEqual(sync.activeSynchronizationMode, mode)
+            sync.lastUploadPerformedMutations = true
             if let cancelFromPending {
                 adapter.pendingStateRead = {
                     withUnsafeCurrentTask { $0?.cancel() }
@@ -1825,7 +2555,7 @@ extension SyncPhaseAttemptOwnershipTests {
             let retained = CloudKitRetryConstraints(try XCTUnwrap(delivered))
             XCTAssertFalse(retained.isErrorGraphComplete)
             XCTAssertFalse(retained.codes.contains(.notAuthenticated), "Do not invent an unseen stop")
-            XCTAssertEqual(sync.configuredZoneTerminalState(adapter.recordZoneID)?.deletionKind,
+            XCTAssertEqual(try sync.configuredZoneTerminalState(adapter.recordZoneID)?.deletionKind,
                 knownTerminal ? .deleted : nil)
             XCTAssertNil(sync.synchronizationTask)
             let saves = await transport.zoneSaveCount

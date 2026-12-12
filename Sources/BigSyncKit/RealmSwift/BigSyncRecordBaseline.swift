@@ -1,3 +1,4 @@
+import CloudKit
 import CryptoKit
 import Foundation
 import Realm
@@ -269,7 +270,25 @@ enum BigSyncRecordFingerprint {
 }
 
 
-struct BigSyncRecordRebaseContext: Sendable, Equatable {
+/// The journal reader and adapter must construct identical transport names.
+/// A replica binding alone does not identify an account, container or zone.
+struct BigSyncRecordTransport: Sendable {
+    let containerIdentifier: String
+    let databaseScopeRawValue: Int
+    let zoneID: CKRecordZone.ID
+
+    func context(account: String, binding: String) -> BigSyncRecordRebaseContext {
+        let parts = [account, containerIdentifier, String(databaseScopeRawValue),
+                     zoneID.ownerName, zoneID.zoneName, binding]
+        return .init(
+            namespace: parts.map { "\($0.utf8.count):\($0)" }.joined(),
+            account: account, binding: binding,
+            preservationNamespace: parts.dropLast().map { "\($0.utf8.count):\($0)" }.joined()
+        )
+    }
+}
+
+struct BigSyncRecordRebaseContext: Sendable, Equatable, Hashable {
     let namespace: String
     let account: String
     let binding: String
@@ -284,7 +303,7 @@ struct BigSyncRecordRebaseContext: Sendable, Equatable {
     }
 
     func validate(in realm: Realm) throws {
-        guard let identity = BigSyncMutationTracking.currentJournalIdentity(
+        guard let identity = try BigSyncMutationTracking.currentJournalIdentity(
             verifyingPendingMutationsFor: [Object](), in: realm
         ), identity.replicaBindingGenerationIdentifier == binding else {
             throw CancellationError()
@@ -361,7 +380,12 @@ extension BigSyncRecordBaseline {
         return true
     }
 
-    static func invalidate(recordName: String, in realm: Realm) {
+    static func invalidate(
+        recordName: String,
+        namespace: String? = nil,
+        schemaSignature: String? = nil,
+        in realm: Realm
+    ) {
         precondition(realm.isInWriteTransaction)
         guard isEnabled(in: realm) else { return }
         let existing = realm.object(ofType: Self.self, forPrimaryKey: recordName)
@@ -370,6 +394,8 @@ extension BigSyncRecordBaseline {
         // an older nil-based receipt install an ancestor from the previous life.
         let row = existing ?? Self()
         if existing == nil { row.recordName = recordName }
+        if let namespace { row.namespace = namespace }
+        if let schemaSignature { row.schemaSignature = schemaSignature }
         row.isComparisonInvalidated = true
         row.serverChangeTag = nil
         row.acceptedSystemFields = nil

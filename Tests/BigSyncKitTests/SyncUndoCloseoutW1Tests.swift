@@ -141,7 +141,7 @@ final class SyncUndoCloseoutW1Tests: XCTestCase {
         realmFixtureOwner.ownDirectory(directory)
         var target = Realm.Configuration()
         target.fileURL = directory.appendingPathComponent("target.realm")
-        target.objectTypes = [W1ContractNote.self, W1RetainedArticle.self,
+        target.objectTypes = [W1ContractNote.self, W1VersionedNote.self, W1AddressRow.self, W1RetainedArticle.self,
             W1LegacyRetainedArticle.self, W1UploadSnapshotRow.self, BigSyncPendingMutation.self]
         if enableRecordRebasing {
             BigSyncMutationPolicy.enableRecordRebasing(in: &target)
@@ -150,8 +150,12 @@ final class SyncUndoCloseoutW1Tests: XCTestCase {
             accountScopePropertyByClassName: accountScopePropertyByClassName
         ).install(configurations: [target],
             mutationJournalIdentityProvider: {
-                .init(installationIdentifier: "w1-local",
+                var identity = BigSyncMutationJournalIdentity(installationIdentifier: "w1-local",
                     replicaBindingGenerationIdentifier: replicaBindingGenerationIdentifier)
+                identity.recordAuthority = (BigSyncRecordTransport(containerIdentifier: "iCloud.test.w1-closeout",
+                    databaseScopeRawValue: CKDatabase.Scope.private.rawValue, zoneID: .init(zoneName: "w1-closeout")),
+                    "w1-account")
+                return identity
             })
         var tracking = RealmSwiftAdapter.defaultPersistenceConfiguration()
         tracking.fileURL = directory.appendingPathComponent("tracking.realm")
@@ -204,6 +208,30 @@ final class SyncUndoCloseoutW1Tests: XCTestCase {
             $0.namespace == adapter.recordRebaseContext?.namespace
         }.isEmpty)
         XCTAssertFalse(try adapter.hasPendingChangesAtTerminalBoundary())
+    }
+
+    @BigSyncBackgroundActor
+    func testUploadSelectionSurvivesSuspendingStagingAcrossRealmEnumerationBatches() async throws {
+        let (adapter, realm) = try await fixture()
+        let texts = (0..<35).map { "offline note \($0)" }
+        try realm.write {
+            for text in texts {
+                let note = W1VersionedNote()
+                note.text = text
+                realm.add(note)
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        // Each first-time submission acquires its own asynchronous target
+        // write. Reading the rest of a lazy Realm sequence after that wait
+        // would resume a native enumerator whose autorelease pool has drained.
+        let staged = try await adapter.preparedRecordsToUpload(limit: 50, restrictedToEntityType: nil)
+        XCTAssertEqual(staged.count, texts.count)
+        XCTAssertEqual(Set(staged.compactMap { $0.record["text"] as? String }), Set(texts))
+        XCTAssertEqual(Set(staged.map { $0.record.recordID }).count, texts.count)
+        try await adapter.didUpload(savedRecords: staged.map(\.record), matchingPreparedUploads: staged)
+        try await quiet(adapter, realm: realm)
     }
 
     @BigSyncBackgroundActor
@@ -1583,6 +1611,85 @@ extension SyncUndoCloseoutW1Tests {
             forPrimaryKey: evidence.lineage))
         XCTAssertNil(f.realm.object(ofType: BigSyncPendingMutation.self,
             forPrimaryKey: recordID.recordName))
+    }
+
+    @BigSyncBackgroundActor
+    func testUploadPreparationWithholdsSelectionSupersededByCommittedEdit() async throws {
+        let (adapter, realm) = try await fixture()
+        let object = W1UploadSnapshotRow()
+        try realm.write {
+            realm.add(object)
+            object.title = "first generation"
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let firstGeneration = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first?.generation)
+        adapter._testBeforePreparedMutationGenerationRecheck = {
+            adapter._testBeforePreparedMutationGenerationRecheck = nil
+            try realm.write {
+                object.title = "successor generation"
+                object.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }
+        defer { adapter._testBeforePreparedMutationGenerationRecheck = nil }
+
+        let stale = try await adapter.preparedRecordsToUpload(limit: 50, restrictedToEntityType: nil)
+        XCTAssertTrue(stale.isEmpty)
+        let successor = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first?.generation)
+        XCTAssertNotEqual(successor, firstGeneration)
+        try await adapter.didFinishImport()
+        let fresh = try await adapter.prepareUploadBatch(limit: 50)
+        let record = try XCTUnwrap(fresh.records.first)
+        XCTAssertEqual(fresh.matchingGenerations[record.recordID.recordName], successor)
+        XCTAssertEqual(record["title"] as? String, "successor generation")
+        let accepted = try tagged(record, "accepted-successor")
+        try await adapter.acknowledgeUploadedRecords([accepted], from: fresh)
+        try await quiet(adapter, realm: realm)
+    }
+
+    @BigSyncBackgroundActor
+    func testDeletionPreparationWithholdsSelectionSupersededByResurrection() async throws {
+        let (adapter, realm) = try await fixture()
+        let object = W1UploadSnapshotRow()
+        try realm.write {
+            realm.add(object)
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let upload = try await adapter.prepareUploadBatch(limit: 50)
+        XCTAssertEqual(upload.records.count, 1)
+        let saved = try tagged(XCTUnwrap(upload.records.first), "prior-save")
+        try await adapter.acknowledgeUploadedRecords([saved], from: upload)
+        try realm.write {
+            object.isDeleted = true
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let selected = try await adapter.preparedRecordDeletions(limit: 50, restrictedToEntityType: nil)
+        XCTAssertEqual(selected.count, 1)
+        let deletionGeneration = try XCTUnwrap(selected.first?.generation)
+        adapter._testBeforePreparedMutationGenerationRecheck = {
+            adapter._testBeforePreparedMutationGenerationRecheck = nil
+            try realm.write {
+                object.isDeleted = false
+                object.title = "resurrected"
+                object.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }
+        defer { adapter._testBeforePreparedMutationGenerationRecheck = nil }
+
+        let stale = try await adapter.preparedRecordDeletions(limit: 50, restrictedToEntityType: nil)
+        XCTAssertTrue(stale.isEmpty)
+        let successor = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first?.generation)
+        XCTAssertNotEqual(successor, deletionGeneration)
+        try await adapter.didFinishImport()
+        let fresh = try await adapter.prepareUploadBatch(limit: 50)
+        let record = try XCTUnwrap(fresh.records.first)
+        XCTAssertEqual(fresh.matchingGenerations[record.recordID.recordName], successor)
+        XCTAssertEqual(record["title"] as? String, "resurrected")
+        let accepted = try tagged(record, "accepted-resurrection")
+        try await adapter.acknowledgeUploadedRecords([accepted], from: fresh)
+        try await quiet(adapter, realm: realm)
     }
 
     @BigSyncBackgroundActor

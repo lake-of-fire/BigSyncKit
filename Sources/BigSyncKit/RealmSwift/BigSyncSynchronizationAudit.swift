@@ -124,7 +124,9 @@ extension RealmSwiftAdapter {
         func committedSnapshot(_ realm: Realm) -> Realm {
             let identity = ObjectIdentifier(ObjectiveCSupport.convert(object: realm))
             if let snapshot = committedSnapshots[identity] { return snapshot }
-            if !realm.isFrozen && !realm.isInWriteTransaction { realm.refresh() }
+            if !realm.isFrozen && !realm.isInWriteTransaction, realm.refresh() {
+                invalidateEvidenceInspectionCache(for: realm)
+            }
             let snapshot = realm.freeze()
             committedSnapshots[identity] = snapshot
             return snapshot
