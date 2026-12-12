@@ -194,7 +194,12 @@ public final class RealmSwiftAdapter: @unchecked Sendable {
     var _testBeforeRemoteDeletionTargetWrite: (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
     var _testBeforeMissingServerTargetWrite: (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
     init(target: Realm, tracking: Realm) { realmProvider = RealmProvider(target: target, tracking: tracking) }
-    func decodedComparisonObject(_ record: CKRecord, type: Object.Type) -> Object { type.init() }
+    func decodedComparisonObject(_ record: CKRecord, type: Object.Type) throws -> Object {
+        try Self.decodeComparisonRecord(record, type: type, adapter: self)
+    }
+    static func decodeComparisonRecord(
+        _ record: CKRecord, type: Object.Type, adapter: RealmSwiftAdapter? = nil
+    ) throws -> Object { type.init() }
     func getObjectIdentifier(recordName: String, entityType: String) -> String? {
         let prefix = entityType + "."; guard recordName.hasPrefix(prefix) else { return nil }
         return String(recordName.dropFirst(prefix.count))

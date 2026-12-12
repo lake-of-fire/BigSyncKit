@@ -5787,6 +5787,7 @@ public final class RealmSwiftAdapter:
                     namespace,
                     cancellationGeneration: expectedCancellationGeneration
                 )
+                let tracksProofs = targetRealm.schema[BigSyncRecordConflict.className()] != nil
                 for restoredMutation in restoredMutations {
                     guard let liveMutation = targetRealm.object(
                         ofType: BigSyncPendingMutation.self,
@@ -5798,6 +5799,9 @@ public final class RealmSwiftAdapter:
                             realm: targetRealm
                         ) else {
                         continue
+                    }
+                    if tracksProofs {
+                        BigSyncRecordEvidenceStore.discardPendingDeletion(for: liveMutation, in: targetRealm)
                     }
                     targetRealm.delete(liveMutation)
                 }
@@ -11535,13 +11539,9 @@ extension RealmSwiftAdapter {
               let account = activeAccountScopeIdentifier,
               let binding = activeReplicaBindingGenerationIdentifier,
               !activeContainerIdentifier.isEmpty else { return nil }
-        let parts = [account, activeContainerIdentifier, String(activeDatabaseScopeRawValue),
-                     recordZoneID.ownerName, recordZoneID.zoneName, binding]
-        return .init(
-            namespace: parts.map { "\($0.utf8.count):\($0)" }.joined(),
-            account: account, binding: binding,
-            preservationNamespace: parts.dropLast().map { "\($0.utf8.count):\($0)" }.joined()
-        )
+        return BigSyncRecordTransport(containerIdentifier: activeContainerIdentifier,
+            databaseScopeRawValue: activeDatabaseScopeRawValue, zoneID: recordZoneID)
+            .context(account: account, binding: binding)
     }
 
     @BigSyncBackgroundActor

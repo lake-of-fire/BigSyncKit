@@ -3,6 +3,24 @@ import Foundation
 import RealmSwift
 import RealmSwiftGaps
 
+extension BigSyncRecordSubmission {
+    /// Use the same archive checks when retiring a draft offline as when
+    /// validating it for retry. The caller also verifies its zone and scope.
+    func validatedFields(
+        of record: CKRecord, type: Object.Type, adapter: RealmSwiftAdapter? = nil
+    ) throws -> [String: Data] {
+        guard record.recordID.recordName == recordName, record.recordType == type.className() else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
+        }
+        let object = try RealmSwiftAdapter.decodeComparisonRecord(record, type: type, adapter: adapter)
+        let decoded = try BigSyncRecordFingerprint.fields(of: object)
+        guard decoded == fields.reduce(into: [String: Data](), { $0[$1.key] = $1.value }) else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
+        }
+        return decoded
+    }
+}
+
 /// A queued target/tracking write must still belong to this transport attempt.
 /// This is a local fence, not another coordinator or durable work queue.
 struct BigSyncRecordEvidenceCut: Sendable {

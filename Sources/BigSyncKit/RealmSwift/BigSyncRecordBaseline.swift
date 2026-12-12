@@ -1,3 +1,4 @@
+import CloudKit
 import CryptoKit
 import Foundation
 import Realm
@@ -268,6 +269,24 @@ enum BigSyncRecordFingerprint {
     }
 }
 
+
+/// The journal reader and adapter must construct identical transport names.
+/// A replica binding alone does not identify an account, container or zone.
+struct BigSyncRecordTransport: Sendable {
+    let containerIdentifier: String
+    let databaseScopeRawValue: Int
+    let zoneID: CKRecordZone.ID
+
+    func context(account: String, binding: String) -> BigSyncRecordRebaseContext {
+        let parts = [account, containerIdentifier, String(databaseScopeRawValue),
+                     zoneID.ownerName, zoneID.zoneName, binding]
+        return .init(
+            namespace: parts.map { "\($0.utf8.count):\($0)" }.joined(),
+            account: account, binding: binding,
+            preservationNamespace: parts.dropLast().map { "\($0.utf8.count):\($0)" }.joined()
+        )
+    }
+}
 
 struct BigSyncRecordRebaseContext: Sendable, Equatable, Hashable {
     let namespace: String

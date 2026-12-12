@@ -150,8 +150,12 @@ final class SyncUndoCloseoutW1Tests: XCTestCase {
             accountScopePropertyByClassName: accountScopePropertyByClassName
         ).install(configurations: [target],
             mutationJournalIdentityProvider: {
-                .init(installationIdentifier: "w1-local",
+                var identity = BigSyncMutationJournalIdentity(installationIdentifier: "w1-local",
                     replicaBindingGenerationIdentifier: replicaBindingGenerationIdentifier)
+                identity.recordAuthority = (BigSyncRecordTransport(containerIdentifier: "iCloud.test.w1-closeout",
+                    databaseScopeRawValue: CKDatabase.Scope.private.rawValue, zoneID: .init(zoneName: "w1-closeout")),
+                    "w1-account")
+                return identity
             })
         var tracking = RealmSwiftAdapter.defaultPersistenceConfiguration()
         tracking.fileURL = directory.appendingPathComponent("tracking.realm")

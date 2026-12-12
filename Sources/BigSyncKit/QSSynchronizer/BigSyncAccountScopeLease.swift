@@ -198,6 +198,21 @@ public enum BigSyncReplicaBindingError: Error, LocalizedError, Equatable {
 /// Sampling these fields together prevents a restore from pairing an old
 /// installation with a newly rotated replica binding.
 public struct BigSyncMutationJournalIdentity: Sendable, Equatable {
+    /// Only a verified activation can authorize offline retirement of a staged
+    /// archive. Never infer this authority from the archive being inspected.
+    var recordAuthority: (transport: BigSyncRecordTransport, account: String)?
+    var recordContext: BigSyncRecordRebaseContext? {
+        guard let recordAuthority, let binding = replicaBindingGenerationIdentifier else { return nil }
+        return recordAuthority.transport.context(account: recordAuthority.account, binding: binding)
+    }
+
+    // Authority is sampled alongside the journal identity. It does not
+    // change the installation and binding encoded into mutation generations.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.installationIdentifier == rhs.installationIdentifier
+            && lhs.replicaBindingGenerationIdentifier == rhs.replicaBindingGenerationIdentifier
+    }
+
     public let installationIdentifier: String
     public let replicaBindingGenerationIdentifier: String?
 
@@ -702,11 +717,14 @@ final class BigSyncMutationJournalIdentityReader: @unchecked Sendable {
             cacheLock.withLock { cachedIdentity = nil }
             return nil
         }
-        let identity = BigSyncMutationJournalIdentity(
+        var identity = BigSyncMutationJournalIdentity(
             installationIdentifier: installationBefore,
             replicaBindingGenerationIdentifier:
                 binding.mutationGenerationIdentifier
         )
+        if binding.pendingPort == nil, let account = binding.activeAccountScopeIdentifier {
+            identity.recordAuthority = (clientIdentity.recordTransport, account)
+        }
         if let fingerprintBeforeRead,
            let fingerprintAfterRead = currentStoreFileFingerprint(),
            fingerprintBeforeRead == fingerprintAfterRead {

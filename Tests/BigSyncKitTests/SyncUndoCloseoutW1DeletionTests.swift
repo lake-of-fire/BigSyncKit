@@ -302,8 +302,10 @@ extension SyncUndoCloseoutW1Tests {
 
     @BigSyncBackgroundActor
     func testOfflineDeleteLeavesForeignSubmissionWithSameRecordNameAndGenerationUntouched() async throws {
-        let (adapter, realm, note, _) = try await versionedNoteFixture()
+        let (adapter, realm) = try await fixture()
+        let note = W1VersionedNote()
         try realm.write {
+            realm.add(note)
             note.text = "current draft"
             try note.refreshChangeMetadataThrowing(explicitlyModified: true)
         }
@@ -322,11 +324,42 @@ extension SyncUndoCloseoutW1Tests {
         }
         let name = item.record.recordID.recordName
         let identity = try XCTUnwrap(store.submission(recordName: name)?.candidateIdentity)
+        XCTAssertNil(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name))
+        XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).count, 2)
         try realm.write { try note.deleteVersionedNote() }
         XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).count, 1)
         XCTAssertEqual(store.submission(recordName: name)?.candidateIdentity, identity)
         _ = try await drain(adapter, realm: realm)
         XCTAssertEqual(store.submission(recordName: name)?.candidateIdentity, identity)
+    }
+
+    @BigSyncBackgroundActor
+    func testBackupRestoreRetiresOnlyTheHistoricalDeletionProof() async throws {
+        let (adapter, realm) = try await fixture()
+        let restored = W1VersionedNote()
+        let current = W1VersionedNote()
+        func authorDeletion(_ note: W1VersionedNote) throws {
+            try realm.write {
+                note.text = "private"
+                realm.add(note)
+                try note.deleteVersionedNote()
+            }
+        }
+        let policy = BigSyncMutationPolicy(excludedClassNames: [])
+        policy.install(configurations: [realm.configuration], mutationJournalIdentityProvider: {
+            .init(installationIdentifier: "old-install", replicaBindingGenerationIdentifier: "old-binding")
+        })
+        try authorDeletion(restored)
+        policy.install(configurations: [realm.configuration], mutationJournalIdentityProvider: {
+            .init(installationIdentifier: "w1-local", replicaBindingGenerationIdentifier: "w1-binding")
+        })
+        try authorDeletion(current)
+        let active = try XCTUnwrap(BigSyncRecordIdentity.recordName(for: current))
+        XCTAssertEqual(realm.objects(BigSyncRecordConflict.self).count, 2)
+        try await adapter.prepareChangeFeedReset(accountScopeIdentifier: "w1-account", epoch: 81, mode: .backupRestore)
+        realm.refresh()
+        XCTAssertEqual(Array(realm.objects(BigSyncPendingMutation.self).map(\.recordName)), [active])
+        XCTAssertEqual(Array(realm.objects(BigSyncRecordConflict.self).map(\.recordName)), [active])
     }
 
     @BigSyncBackgroundActor

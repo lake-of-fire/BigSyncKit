@@ -17,22 +17,6 @@ public final class BigSyncRecordSubmission: Object {
     @Persisted public var fields: Map<String, Data>
     @Persisted public var payload = Data()
 
-    /// Use the same archive checks when retiring a draft offline as when
-    /// validating it for retry. The caller also verifies its zone and scope.
-    func validatedFields(
-        of record: CKRecord, type: Object.Type, adapter: RealmSwiftAdapter? = nil
-    ) throws -> [String: Data] {
-        guard record.recordID.recordName == recordName, record.recordType == type.className() else {
-            throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
-        }
-        let object = try RealmSwiftAdapter.decodeComparisonRecord(record, type: type, adapter: adapter)
-        let decoded = try BigSyncRecordFingerprint.fields(of: object)
-        guard decoded == fields.reduce(into: [String: Data](), { $0[$1.key] = $1.value }) else {
-            throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
-        }
-        return decoded
-    }
-
     /// Include the exact persisted archive (record type, full ID/zone and CAS
     /// tag), comparison revision, generation and digests. Equal user values in
     /// a recreated lifetime are not the same submitted candidate.
@@ -462,68 +446,68 @@ struct BigSyncRecordEvidenceStore {
         let recordDigest: String
     }
 
-    /// Revoke an uncertain live save in the author's transaction. It may
-    /// already have reached CloudKit, but its archive must not survive the
-    /// deletion. No account/zone is admitted here. Each archived digest can
-    /// only be promoted back into the exact namespace it came from.
+    /// Use the journal's durable account and zone authority even for the
+    /// first upload, when no accepted baseline exists. During a port, or
+    /// with a custom provider lacking that authority, leave unverified
+    /// archives for the next authorized adapter pass.
     static func recordNoteDeletion(
         _ note: Object, digest: Data?, mutation: BigSyncPendingMutation, in realm: Realm
     ) throws {
         precondition(realm.isInWriteTransaction)
-        let name = mutation.recordName
         let type = type(of: note)
-        let tables = Set(realm.schema.objectSchema.map(\.className))
-        guard tables.contains(BigSyncRecordSubmission.className()), tables.contains(BigSyncRecordConflict.className()) else {
+        guard realm.schema[BigSyncRecordSubmission.className()] != nil,
+              realm.schema[BigSyncRecordConflict.className()] != nil else {
             throw BigSyncRecordContractError.missingEvidenceSchema(type.className())
         }
-        let submissions = realm.objects(BigSyncRecordSubmission.self).where { $0.recordName == name }
-        var superseded = [SupersededNote]()
-        if !submissions.isEmpty, let binding = mutation.replicaBindingGenerationIdentifier {
+        let name = mutation.recordName
+        var archivedDigests = Data()
+        if !realm.objects(BigSyncRecordSubmission.self).where({ $0.recordName == name }).isEmpty {
             guard let identity = try BigSyncMutationTracking.currentJournalIdentity(
                 verifyingPendingMutationsFor: [note], in: realm
-            ), let contract = try BigSyncCompiledRecordContract.compile(note) else { throw CancellationError() }
-            let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
-            let bindingSuffix = "\(binding.utf8.count):\(binding)"
-            for row in Array(submissions) {
-                try Task.checkCancellation()
-                guard row.namespace.hasSuffix(bindingSuffix) else { continue }
-                if let account = mutation.accountScopeIdentifier,
-                   !row.namespace.hasPrefix("\(account.utf8.count):\(account)") { continue }
-                if let base, base.namespace.hasSuffix(bindingSuffix), base.namespace != row.namespace { continue }
-                guard row.id == BigSyncRecordPayload.identity([row.namespace, name]),
-                      BigSyncPendingMutation.wasCreatedInMutationJournalIdentity(row.generation, identity: identity)
-                else {
-                    throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+            ) else { throw CancellationError() }
+            if let context = identity.recordContext, context.binding == mutation.replicaBindingGenerationIdentifier,
+               mutation.accountScopeIdentifier == nil || mutation.accountScopeIdentifier == context.account {
+                let store = BigSyncRecordEvidenceStore(context: context, realm: realm)
+                if let row = store.submission(recordName: name),
+                   let prior = try store.retireLiveNote(row, note: note, name: name, identity: identity) {
+                    archivedDigests = try PropertyListEncoder().encode(prior)
                 }
-                let revision = base.flatMap {
-                    ($0.namespace == row.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
-                        ? $0.revision : nil
-                }
-                // Match upload preparation's retirement of obsolete schemas
-                // and superseded comparisons without granting replay rights.
-                guard contract.acceptsBaselineSignature(row.schemaSignature), row.comparisonRevision == revision else {
-                    realm.delete(row)
-                    continue
-                }
-                let record = try BigSyncRecordPayload.decode(row.payload)
-                let zone = record.recordID.zoneID
-                let suffix = [zone.ownerName, zone.zoneName, binding].map { "\($0.utf8.count):\($0)" }.joined()
-                guard row.namespace.hasSuffix(suffix) else {
-                    throw BigSyncRecordRebaseError.inconsistentReceipt(name)
-                }
-                let fields = try row.validatedFields(of: record, type: type)
-                guard let text = fields["text"] else {
-                    throw BigSyncRecordRebaseError.inconsistentReceipt(name)
-                }
-                guard record["isDeleted"] as? Bool != true else { continue }
-                superseded.append(.init(namespace: row.namespace, schemaSignature: row.schemaSignature,
-                    comparisonRevision: revision, textDigest: text, recordDigest: BigSyncRecordPayload.noteDigest(fields)))
-                realm.delete(row)
             }
         }
-        guard digest != nil || !superseded.isEmpty else { return }
-        let archivedDigests = superseded.isEmpty ? Data() : try PropertyListEncoder().encode(superseded)
+        guard digest != nil || !archivedDigests.isEmpty else { return }
         rememberPendingDeletion(digest ?? Data(), mutation: mutation, in: realm, archivedDigests: archivedDigests)
+    }
+
+    private func retireLiveNote(
+        _ row: BigSyncRecordSubmission, note: Object, name: String, identity: BigSyncMutationJournalIdentity
+    ) throws -> SupersededNote? {
+        try Task.checkCancellation()
+        guard row.recordName == name, row.namespace.utf8.elementsEqual(context.namespace.utf8),
+              BigSyncPendingMutation.wasCreatedInMutationJournalIdentity(row.generation, identity: identity),
+              let contract = try BigSyncCompiledRecordContract.compile(note) else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+        }
+        let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
+        let revision = base.flatMap {
+            ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
+                ? $0.revision : nil
+        }
+        // Retire obsolete candidates without granting them replay rights.
+        guard contract.acceptsBaselineSignature(row.schemaSignature), row.comparisonRevision == revision else {
+            realm.delete(row)
+            return nil
+        }
+        let record = try BigSyncRecordPayload.decode(row.payload)
+        guard let zoneID = identity.recordAuthority?.transport.zoneID, record.recordID.zoneID == zoneID else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+        }
+        let fields = try row.validatedFields(of: record, type: type(of: note))
+        guard let text = fields["text"] else { throw BigSyncRecordRebaseError.inconsistentReceipt(name) }
+        guard record["isDeleted"] as? Bool != true else { return nil }
+        let prior = SupersededNote(namespace: context.namespace, schemaSignature: row.schemaSignature,
+            comparisonRevision: revision, textDigest: text, recordDigest: BigSyncRecordPayload.noteDigest(fields))
+        realm.delete(row)
+        return prior
     }
 
     static func rememberPendingDeletion(
@@ -578,8 +562,8 @@ struct BigSyncRecordEvidenceStore {
             guard receipt.incomingPayload.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes else {
                 throw BigSyncRecordContractError.evidenceCapacityExceeded
             }
-            let entries = try PropertyListDecoder().decode([SupersededNote].self, from: receipt.incomingPayload)
-            if let entry = entries.first(where: { $0.namespace == context.namespace }),
+            let entry = try PropertyListDecoder().decode(SupersededNote.self, from: receipt.incomingPayload)
+            if entry.namespace.utf8.elementsEqual(context.namespace.utf8),
                contract?.acceptsBaselineSignature(entry.schemaSignature) == true,
                entry.comparisonRevision == revision {
                 guard entry.textDigest.count == 32,

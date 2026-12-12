@@ -474,6 +474,7 @@ enum BigSyncClientIdentityLeaseRegistry {
 /// must live beside the app-group state used by every process that can write
 /// the target Realms.
 public struct BigSyncClientIdentity: Sendable {
+    let recordTransport: BigSyncRecordTransport
     public let durableStateNamespace: String
     public let sharedStateBaseURL: URL
 
@@ -497,6 +498,8 @@ public struct BigSyncClientIdentity: Sendable {
         databaseScope: CKDatabase.Scope = .private,
         sharedStateBaseURL: URL
     ) {
+        recordTransport = .init(containerIdentifier: containerName,
+                                databaseScopeRawValue: databaseScope.rawValue, zoneID: recordZoneID)
         durableStateNamespace = CloudKitSynchronizer.makeDurableStateNamespace(
             identifier: synchronizerName,
             containerIdentifier: containerName,

@@ -199,16 +199,24 @@ final class InjectedBindingStoreIdentityTests: XCTestCase {
             let original = try identity.prepareReplicaBindingGenerationIdentifier(store: store)
             let provider = identity.makeMutationJournalIdentityProvider(store: store)
             let key = identity.durableStateNamespace + ".ReplicaBinding.v1"
+            XCTAssertNil(provider()?.recordContext)
             _ = try BigSyncReplicaBindingStateStore.bindInitialAccount("account-a", store: store, key: key)
+            let bound = try XCTUnwrap(provider())
+            XCTAssertEqual(bound.recordContext, identity.recordTransport.context(account: "account-a", binding: original))
+            XCTAssertEqual(bound, BigSyncMutationJournalIdentity(installationIdentifier: bound.installationIdentifier,
+                replicaBindingGenerationIdentifier: original))
             let pending = try BigSyncReplicaBindingStateStore.requirePort(
                 sourceAccountScopeIdentifier: "account-a", destinationAccountScopeIdentifier: "account-b",
                 store: store, key: key
             )
             XCTAssertNotEqual(pending.bindingGenerationIdentifier, original)
             XCTAssertEqual(provider()?.replicaBindingGenerationIdentifier, pending.bindingGenerationIdentifier)
+            XCTAssertNil(provider()?.recordContext)
             XCTAssertEqual(try identity.prepareReplicaBindingGenerationIdentifier(store: store), pending.bindingGenerationIdentifier)
             _ = try BigSyncReplicaBindingStateStore.activatePort(pending, store: store, key: key)
             XCTAssertEqual(provider()?.replicaBindingGenerationIdentifier, pending.bindingGenerationIdentifier)
+            XCTAssertEqual(provider()?.recordContext, identity.recordTransport.context(
+                account: "account-b", binding: pending.bindingGenerationIdentifier))
         }
     }
 
