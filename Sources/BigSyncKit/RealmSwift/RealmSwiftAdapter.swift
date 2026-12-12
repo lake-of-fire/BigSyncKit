@@ -5521,10 +5521,10 @@ public final class RealmSwiftAdapter:
             )
             // A provisional current edit must not hide committed backup debt
             // that returns if its owner rolls back. Carry detached identities only.
-            let restoredMutations: [(recordName: String, generation: String)] = {
+            let restoredMutations: [(recordName: String, generation: String)] = try {
                 let snapshot = committedRealmReadSnapshot(in: targetRealm)
-                return snapshot.objects(BigSyncPendingMutation.self).compactMap { mutation in
-                    guard !BigSyncMutationTrackingRegistry
+                return try snapshot.objects(BigSyncPendingMutation.self).compactMap { mutation in
+                    guard try !BigSyncMutationTrackingRegistry
                         .mutationWasCreatedInCurrentTransportIdentity(
                             mutation, realm: snapshot
                         ) else { return nil }
@@ -5548,7 +5548,7 @@ public final class RealmSwiftAdapter:
                         ofType: BigSyncPendingMutation.self,
                         forPrimaryKey: restoredMutation.recordName
                     ), liveMutation.generation == restoredMutation.generation,
-                       !BigSyncMutationTrackingRegistry
+                       try !BigSyncMutationTrackingRegistry
                         .mutationWasCreatedInCurrentTransportIdentity(
                             liveMutation,
                             realm: targetRealm
@@ -5842,7 +5842,7 @@ public final class RealmSwiftAdapter:
                             // revival while this write waited owns its new
                             // generation and must remain pending.
                             if let existingMutation,
-                               !BigSyncMutationTrackingRegistry
+                               try !BigSyncMutationTrackingRegistry
                                 .mutationWasCreatedInCurrentTransportIdentity(
                                     existingMutation,
                                     realm: targetRealm
@@ -5852,7 +5852,7 @@ public final class RealmSwiftAdapter:
                             continue
                         }
                         if let existingMutation {
-                            guard !BigSyncMutationTrackingRegistry
+                            guard try !BigSyncMutationTrackingRegistry
                                 .mutationWasCreatedInCurrentTransportIdentity(
                                     existingMutation,
                                     realm: targetRealm
@@ -5862,7 +5862,7 @@ public final class RealmSwiftAdapter:
                             targetRealm.delete(existingMutation)
                         }
                         let mutationGeneration =
-                            BigSyncMutationTrackingRegistry
+                            try BigSyncMutationTrackingRegistry
                                 .makeMutationGeneration(in: targetRealm)
                         targetRealm.add(BigSyncPendingMutation(
                             recordName: candidate.identifier,

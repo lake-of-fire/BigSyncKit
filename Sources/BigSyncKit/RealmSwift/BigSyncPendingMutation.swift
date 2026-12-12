@@ -319,7 +319,7 @@ enum BigSyncMutationTrackingRegistry {
 
     static func makeMutationGeneration(
         in realm: Realm
-    ) -> (
+    ) throws -> (
         generation: String,
         replicaBindingGenerationIdentifier: String?
     ) {
@@ -338,23 +338,7 @@ enum BigSyncMutationTrackingRegistry {
                     registration?.mutationJournalIdentityProvider
             )
         }
-        return makeMutationGeneration(context: context)
-    }
-
-    static func makeMutationGeneration(
-        context: MutationContext
-    ) -> (
-        generation: String,
-        replicaBindingGenerationIdentifier: String?
-    ) {
-        do {
-            return try makeMutationGenerationThrowing(context: context)
-        } catch {
-            if context.mutationJournalIdentityProvider != nil {
-                fatalError("BigSync mutation identity is unavailable for a registered target Realm")
-            }
-            fatalError("BigSync installation identity is unavailable for a registered target Realm")
-        }
+        return try makeMutationGenerationThrowing(context: context)
     }
 
     static func makeMutationGenerationThrowing(
@@ -393,7 +377,7 @@ enum BigSyncMutationTrackingRegistry {
                 context.installationIdentifierProvider else {
             return (BigSyncPendingMutation.makeGeneration(), nil)
         }
-        guard let installationIdentifier = installationProvider() else {
+        guard let installationIdentifier = installationProvider(), !installationIdentifier.isEmpty else {
             throw BigSyncMutationIdentityError.unavailable
         }
         return (
@@ -426,10 +410,12 @@ enum BigSyncMutationTrackingRegistry {
         return value
     }
 
-    static func generationWasCreatedInCurrentInstallation(
-        _ generation: String,
+    /// Restore must distinguish a known foreign mutation from a temporarily
+    /// unreadable identity. Only the former can be retired safely.
+    static func mutationWasCreatedInCurrentTransportIdentity(
+        _ mutation: BigSyncPendingMutation,
         realm: Realm
-    ) -> Bool {
+    ) throws -> Bool {
         let provider = lock.withLock {
             let registration = registrationsByRealm[
                 identity(for: realm.configuration)
@@ -440,46 +426,30 @@ enum BigSyncMutationTrackingRegistry {
             )
         }
         if let combinedProvider = provider.0 {
-            guard let identity = combinedProvider() else { return false }
+            guard let identity = combinedProvider(),
+                  !identity.installationIdentifier.isEmpty,
+                  identity.replicaBindingGenerationIdentifier?.isEmpty != true else {
+                throw BigSyncMutationIdentityError.unavailable
+            }
+            // Legacy unbound rows cannot belong to a newly bound replica,
+            // even if both were written by the same installation.
+            guard mutation.replicaBindingGenerationIdentifier
+                    == identity.replicaBindingGenerationIdentifier else { return false }
             return BigSyncPendingMutation.wasCreatedInInstallation(
-                generation,
+                mutation.generation,
                 installationIdentifier: identity.installationIdentifier
             )
         }
+        guard mutation.replicaBindingGenerationIdentifier == nil else { return false }
         guard let installationProvider = provider.1 else {
-            return BigSyncPendingMutation.wasCreatedInCurrentProcess(generation)
+            return BigSyncPendingMutation.wasCreatedInCurrentProcess(mutation.generation)
         }
-        guard let installationIdentifier = installationProvider() else {
-            return false
+        guard let installationIdentifier = installationProvider(), !installationIdentifier.isEmpty else {
+            throw BigSyncMutationIdentityError.unavailable
         }
-        return BigSyncPendingMutation.wasCreatedInInstallation(
-            generation,
-            installationIdentifier: installationIdentifier
-        )
-    }
-
-    static func mutationWasCreatedInCurrentTransportIdentity(
-        _ mutation: BigSyncPendingMutation,
-        realm: Realm
-    ) -> Bool {
-        guard let mutationBinding =
-                mutation.replicaBindingGenerationIdentifier else {
-            return generationWasCreatedInCurrentInstallation(
-                mutation.generation,
-                realm: realm
-            )
-        }
-        let provider = lock.withLock {
-            registrationsByRealm[
-                identity(for: realm.configuration)
-            ]?.mutationJournalIdentityProvider
-        }
-        guard let identity = provider?(),
-              identity.replicaBindingGenerationIdentifier
-                == mutationBinding else { return false }
         return BigSyncPendingMutation.wasCreatedInInstallation(
             mutation.generation,
-            installationIdentifier: identity.installationIdentifier
+            installationIdentifier: installationIdentifier
         )
     }
 

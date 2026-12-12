@@ -30,6 +30,44 @@ final class HotfixMutationDrainTailTests: XCTestCase {
         return configuration
     }
 
+    func testRestoreDistinguishesLegacyMutationsFromUnavailableIdentity() throws {
+        let configuration = metadataConfiguration()
+        func install(_ identity: BigSyncMutationJournalIdentity?) {
+            BigSyncMutationTracking.install(
+                configurations: [configuration], excludedClassNames: [],
+                mutationJournalIdentityProvider: { identity }
+            )
+        }
+        install(.init(installationIdentifier: "installation", replicaBindingGenerationIdentifier: nil))
+        let realm = try Realm(configuration: configuration)
+        let object = HotfixMutationDrainTailObject()
+        object.id = "legacy"
+        try realm.write {
+            realm.add(object)
+            try object.refreshChangeMetadataThrowing(explicitlyModified: true, at: Date())
+        }
+        let row = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first)
+        let original = row.generation
+        func isCurrent() throws -> Bool {
+            try BigSyncMutationTrackingRegistry.mutationWasCreatedInCurrentTransportIdentity(row, realm: realm)
+        }
+        XCTAssertTrue(try isCurrent())
+        install(.init(installationIdentifier: "installation", replicaBindingGenerationIdentifier: "destination"))
+        XCTAssertFalse(try isCurrent())
+
+        // Rebootstrap must roll back retirement if the replacement cannot be issued.
+        XCTAssertThrowsError(try realm.write {
+            realm.delete(row)
+            install(nil)
+            _ = try BigSyncMutationTrackingRegistry.makeMutationGeneration(in: realm)
+        }) { XCTAssertEqual($0 as? BigSyncMutationIdentityError, .unavailable) }
+        let retained = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first)
+        XCTAssertEqual(retained.generation, original)
+        XCTAssertThrowsError(try BigSyncMutationTrackingRegistry.mutationWasCreatedInCurrentTransportIdentity(
+            retained, realm: realm
+        )) { XCTAssertEqual($0 as? BigSyncMutationIdentityError, .unavailable) }
+    }
+
     func testThrowingMetadataRollsBackOrdinaryAndPreparedWritesWhenIdentityIsUnavailable() throws {
         let configuration = metadataConfiguration()
         BigSyncMutationTracking.install(
@@ -64,6 +102,9 @@ final class HotfixMutationDrainTailTests: XCTestCase {
             excludedClassNames: [],
             mutationJournalIdentityProvider: { nil }
         )
+        XCTAssertThrowsError(try BigSyncMutationTrackingRegistry.mutationWasCreatedInCurrentTransportIdentity(
+            originalMutation, realm: realm
+        )) { XCTAssertEqual($0 as? BigSyncMutationIdentityError, .unavailable) }
         for usesPreparedWrite in [false, true] {
             let editedTimestamp = originalTimestamp.addingTimeInterval(1)
             XCTAssertThrowsError(try realm.write {
