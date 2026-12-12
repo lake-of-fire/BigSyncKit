@@ -6,6 +6,110 @@ import XCTest
 @testable import BigSyncKit
 
 final class InjectedBindingStoreIdentityTests: XCTestCase {
+    func testPendingBackupMatchesDestinationWithoutGrantingPublicationOrBorrowingIdentity() throws {
+        try withResources { identity, store, root in
+            let generation = try identity.prepareReplicaBindingGenerationIdentifier(store: store)
+            let key = identity.durableStateNamespace + ".ReplicaBinding.v1"
+            let unbound = try identity.captureLocalBackupAdmission(store: store)
+            XCTAssertNil(unbound.accountScopeIdentifier)
+            XCTAssertEqual(unbound.replicaBindingGenerationIdentifier, generation)
+            _ = try BigSyncReplicaBindingStateStore.bindInitialAccount("source", store: store, key: key)
+            XCTAssertThrowsError(try unbound.withCurrent {})
+            let previous = try identity.capturePublicationAdmission(store: store)
+            let bound = try identity.captureLocalBackupAdmission(store: store)
+            XCTAssertEqual(bound.accountScopeIdentifier, "source")
+            let provider = identity.makeMutationJournalIdentityProvider(store: store)
+            let pending = try BigSyncReplicaBindingStateStore.requirePort(
+                sourceAccountScopeIdentifier: "source", destinationAccountScopeIdentifier: "destination",
+                store: store, key: key
+            )
+            XCTAssertThrowsError(try bound.withCurrent {})
+            XCTAssertThrowsError(try identity.capturePublicationAdmission(store: store))
+            let backup = try identity.captureLocalBackupAdmission(store: store)
+            XCTAssertEqual(backup.installationIdentifier, previous.installationIdentifier)
+            XCTAssertEqual(backup.accountScopeIdentifier, pending.destinationAccountScopeIdentifier)
+            XCTAssertEqual(backup.replicaBindingGenerationIdentifier, pending.bindingGenerationIdentifier)
+            let descriptor = Darwin.open(root.appendingPathComponent("bigsync-state.plist.lock").path, O_RDWR)
+            guard descriptor >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            defer { Darwin.close(descriptor) }
+            try backup.withCurrent {
+                XCTAssertNotEqual(bigSyncFlock(descriptor, LOCK_EX | LOCK_NB), 0)
+                XCTAssertNil(provider())
+                XCTAssertNil(identity.currentMutationJournalIdentity(storeURL: store.fileURL))
+                XCTAssertThrowsError(try previous.validateHeldPublication())
+                XCTAssertThrowsError(try identity.capturePublicationAdmission(store: store)) { error in
+                    XCTAssertEqual(error as? BigSyncReplicaPublicationError, .reentrantPublication)
+                }
+                XCTAssertThrowsError(try backup.withCurrent {})
+                XCTAssertThrowsError(try identity.withManualBackupRestore(transactionIdentifier: UUID()) {
+                    XCTFail("Restore entered during local backup handoff")
+                })
+            }
+            XCTAssertEqual(bigSyncFlock(descriptor, LOCK_EX | LOCK_NB), 0)
+            XCTAssertEqual(bigSyncFlock(descriptor, LOCK_UN), 0)
+            XCTAssertEqual(provider()?.replicaBindingGenerationIdentifier, pending.bindingGenerationIdentifier)
+            XCTAssertThrowsError(try identity.capturePublicationAdmission(store: store))
+            let peer = FileKeyValueStore(fileURL: store.fileURL)
+            _ = try BigSyncReplicaBindingStateStore.activatePort(pending, store: peer, key: key)
+            let active = try identity.captureLocalBackupAdmission(store: peer)
+            XCTAssertEqual(active.accountScopeIdentifier, backup.accountScopeIdentifier)
+            XCTAssertEqual(active.replicaBindingGenerationIdentifier, backup.replicaBindingGenerationIdentifier)
+            XCTAssertThrowsError(try backup.withCurrent {}) { error in
+                XCTAssertEqual(error as? BigSyncReplicaPublicationError, .superseded)
+            }
+            XCTAssertEqual(try active.withCurrent { 42 }, 42)
+        }
+    }
+
+    func testLocalBackupRejectsCanceledPortAndRestoredInstallation() throws {
+        try withResources { identity, store, _ in
+            _ = try identity.prepareReplicaBindingGenerationIdentifier(store: store)
+            let key = identity.durableStateNamespace + ".ReplicaBinding.v1"
+            _ = try BigSyncReplicaBindingStateStore.bindInitialAccount("a", store: store, key: key)
+            let original = try identity.captureLocalBackupAdmission(store: store)
+            let port = try BigSyncReplicaBindingStateStore.requirePort(
+                sourceAccountScopeIdentifier: "a", destinationAccountScopeIdentifier: "b",
+                store: store, key: key
+            )
+            let pending = try identity.captureLocalBackupAdmission(store: store)
+            _ = try BigSyncReplicaBindingStateStore.cancelPort(port, store: store, key: key)
+            XCTAssertThrowsError(try pending.withCurrent {})
+            XCTAssertThrowsError(try original.withCurrent {})
+            let renewed = try identity.captureLocalBackupAdmission(store: store)
+            XCTAssertEqual(renewed.replicaBindingGenerationIdentifier, original.replicaBindingGenerationIdentifier)
+            let receipt = try identity.withManualBackupRestore(transactionIdentifier: UUID()) {}
+            XCTAssertThrowsError(try renewed.withCurrent {})
+            XCTAssertThrowsError(try identity.captureLocalBackupAdmission(store: store))
+            _ = try identity.prepareReplicaBindingGenerationIdentifier(store: store)
+            let restored = try identity.captureLocalBackupAdmission(store: store)
+            XCTAssertEqual(restored.installationIdentifier, receipt.newInstallationIdentifier)
+            XCTAssertEqual(restored.accountScopeIdentifier, "a")
+        }
+    }
+
+    func testLocalBackupDoesNotBorrowEvenWhenReplicaPublicationIsAvailable() throws {
+        enum Failure: Error { case handoff }
+        try withResources { identity, store, _ in
+            _ = try identity.prepareReplicaBindingGenerationIdentifier(store: store)
+            let publication = try identity.capturePublicationAdmission(store: store)
+            let backup = try identity.captureLocalBackupAdmission(store: store)
+            let provider = identity.makeMutationJournalIdentityProvider(store: store)
+            XCTAssertThrowsError(try backup.withCurrent { () -> Void in
+                XCTAssertNil(provider())
+                XCTAssertThrowsError(try publication.validateHeldPublication())
+                XCTAssertThrowsError(try publication.withCurrent {})
+                throw Failure.handoff
+            }) { XCTAssertTrue($0 is Failure) }
+            try publication.withCurrent {
+                XCTAssertNotNil(provider())
+                XCTAssertNoThrow(try publication.validateHeldPublication())
+                XCTAssertThrowsError(try backup.withCurrent {})
+                XCTAssertThrowsError(try identity.captureLocalBackupAdmission(store: store))
+            }
+            XCTAssertEqual(try backup.withCurrent { 7 }, 7)
+        }
+    }
+
     func testCanceledPortDoesNotRevivePublicationAcrossPeerStoreABA() throws {
         try withResources { identity, store, root in
             _ = try identity.prepareReplicaBindingGenerationIdentifier(store: store)
@@ -89,6 +193,9 @@ final class InjectedBindingStoreIdentityTests: XCTestCase {
             XCTAssertThrowsError(try identity.capturePublicationAdmission(store: store)) { error in
                 XCTAssertEqual(error as? BigSyncReplicaPublicationError, .unavailable)
             }
+            XCTAssertThrowsError(try identity.captureLocalBackupAdmission(store: store)) { error in
+                XCTAssertEqual(error as? BigSyncReplicaPublicationError, .unavailable)
+            }
             XCTAssertEqual(try identity.prepareReplicaBindingGenerationIdentifier(store: store), generation)
             let current = try identity.capturePublicationAdmission(store: store)
             XCTAssertEqual(current.replicaBindingGenerationIdentifier, generation)
@@ -109,6 +216,9 @@ final class InjectedBindingStoreIdentityTests: XCTestCase {
             malformed["publicationEpoch"] = "not-a-uuid"
             try store.setDurably(value: malformed, forKey: key)
             XCTAssertThrowsError(try identity.capturePublicationAdmission(store: store)) { error in
+                XCTAssertEqual(error as? BigSyncReplicaBindingError, .corrupt)
+            }
+            XCTAssertThrowsError(try identity.captureLocalBackupAdmission(store: store)) { error in
                 XCTAssertEqual(error as? BigSyncReplicaBindingError, .corrupt)
             }
             XCTAssertThrowsError(try identity.prepareReplicaBindingGenerationIdentifier(store: store))

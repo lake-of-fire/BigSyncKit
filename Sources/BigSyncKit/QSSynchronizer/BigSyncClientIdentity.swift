@@ -1022,6 +1022,16 @@ public struct BigSyncClientIdentity: Sendable {
     /// Captures publication authority from the exact store used by the worker.
     /// Custom non-file stores cannot establish cross-process admission.
     public func capturePublicationAdmission(store: FileKeyValueStore? = nil) throws -> BigSyncReplicaPublicationAdmission {
+        try BigSyncReplicaPublicationAdmission(captureBinding(store: store))
+    }
+
+    /// Captures the durable binding that a local archive must still match at handoff.
+    /// A pending transition may be backed up while replica publication remains blocked.
+    public func captureLocalBackupAdmission(store: FileKeyValueStore? = nil) throws -> BigSyncLocalBackupAdmission {
+        try BigSyncLocalBackupAdmission(captureBinding(store: store))
+    }
+
+    private func captureBinding(store: FileKeyValueStore?) throws -> BigSyncCapturedBinding {
         guard !BigSyncReplicaPublicationReadScope.isActive else {
             throw BigSyncReplicaPublicationError.reentrantPublication
         }
@@ -1035,10 +1045,9 @@ public struct BigSyncClientIdentity: Sendable {
                 guard let raw = values[key] else { throw BigSyncReplicaPublicationError.unavailable }
                 let binding = try BigSyncReplicaBindingStateStore.decode(raw)
                 guard let epoch = try BigSyncReplicaBindingStateStore.publicationEpoch(from: raw),
-                      binding.pendingPort == nil,
                       binding.installationIdentityDigest == BigSyncReplicaBindingStateStore.installationIdentityDigest(for: installation)
                 else { throw BigSyncReplicaPublicationError.unavailable }
-                return BigSyncReplicaPublicationAdmission(identity: self, store: store,
+                return BigSyncCapturedBinding(identity: self, store: store,
                     installationIdentifier: installation, binding: binding, publicationEpoch: epoch)
             }
         }
@@ -1095,37 +1104,98 @@ enum BigSyncReplicaPublicationReadScope {
         return value
     }
     static func withValue<Value>(_ value: Borrowed, _ body: () throws -> Value) throws -> Value {
-        guard Thread.current.threadDictionary[key] == nil else { throw BigSyncReplicaPublicationError.reentrantPublication }
-        Thread.current.threadDictionary[key] = value
+        try withGuard(value, body)
+    }
+
+    // Backups install only a reentry guard. Journal readers see no borrowed
+    // identity and must not recursively open a second handle on the same store.
+    static func withoutBorrowing<Value>(_ body: () throws -> Value) throws -> Value {
+        try withGuard(NSNull(), body)
+    }
+
+    private static func withGuard<Value>(_ marker: NSObject, _ body: () throws -> Value) throws -> Value {
+        guard !isActive else { throw BigSyncReplicaPublicationError.reentrantPublication }
+        Thread.current.threadDictionary[key] = marker
         defer { Thread.current.threadDictionary.removeObject(forKey: key) }
         return try body()
     }
 }
 
+/// Both admission types pin the same restore boundary, exact binding and
+/// durable epoch. Only the publication type can lend a journal identity.
+/// The retained FileKeyValueStore serializes access in withDurableSnapshot.
+fileprivate struct BigSyncCapturedBinding: @unchecked Sendable {
+    let identity: BigSyncClientIdentity
+    let store: FileKeyValueStore
+    let installationIdentifier: String
+    let binding: BigSyncReplicaBindingSnapshot
+    let publicationEpoch: String
+
+    func withCurrent<Value>(_ body: () throws -> Value) throws -> Value {
+        guard !BigSyncReplicaPublicationReadScope.isActive else {
+            throw BigSyncReplicaPublicationError.reentrantPublication
+        }
+        return try identity.withPublication {
+            guard identity.publicationInstallationIdentifier() == installationIdentifier else {
+                throw BigSyncReplicaPublicationError.superseded
+            }
+            return try store.withDurableSnapshot { values in
+                guard let raw = values[identity.durableStateNamespace + ".ReplicaBinding.v1"],
+                      try BigSyncReplicaBindingStateStore.decode(raw) == binding,
+                      try BigSyncReplicaBindingStateStore.publicationEpoch(from: raw) == publicationEpoch else {
+                    throw BigSyncReplicaPublicationError.superseded
+                }
+                return try body()
+            }
+        }
+    }
+}
+
+public struct BigSyncLocalBackupAdmission: Sendable {
+    private let captured: BigSyncCapturedBinding
+
+    fileprivate init(_ captured: BigSyncCapturedBinding) { self.captured = captured }
+
+    public var installationIdentifier: String { captured.installationIdentifier }
+
+    /// The account whose admission raised the conflict. During a port this
+    /// is the destination. A first account may still be unbound on disk.
+    public var accountScopeIdentifier: String? {
+        captured.binding.pendingPort?.destinationAccountScopeIdentifier
+            ?? captured.binding.datasetOwnerAccountScopeIdentifier
+    }
+
+    public var replicaBindingGenerationIdentifier: String { captured.binding.mutationGenerationIdentifier }
+
+    /// Return only the already-prepared local archive inside this synchronous
+    /// check. Enter after SQL and account admission, without opening stores,
+    /// writing data, or starting synchronization inside the callback.
+    public func withCurrent<Value>(_ body: () throws -> Value) throws -> Value {
+        try captured.withCurrent {
+            try BigSyncReplicaPublicationReadScope.withoutBorrowing(body)
+        }
+    }
+}
+
 /// Pins the accepted installation and complete binding state, including owner.
 /// Pending port generations are journal attribution, not publication authority.
-public struct BigSyncReplicaPublicationAdmission: @unchecked Sendable {
-    private let identity: BigSyncClientIdentity
-    private let store: FileKeyValueStore
-    public let installationIdentifier: String
-    public var replicaBindingGenerationIdentifier: String { binding.activeGenerationIdentifier }
-    private let binding: BigSyncReplicaBindingSnapshot
-    private let publicationEpoch: String
+public struct BigSyncReplicaPublicationAdmission: Sendable {
+    private let captured: BigSyncCapturedBinding
+    public var installationIdentifier: String { captured.installationIdentifier }
+    public var replicaBindingGenerationIdentifier: String { captured.binding.activeGenerationIdentifier }
 
-    fileprivate init(identity: BigSyncClientIdentity, store: FileKeyValueStore,
-        installationIdentifier: String, binding: BigSyncReplicaBindingSnapshot, publicationEpoch: String) {
-        self.identity = identity; self.store = store
-        self.installationIdentifier = installationIdentifier; self.binding = binding
-        self.publicationEpoch = publicationEpoch
+    fileprivate init(_ captured: BigSyncCapturedBinding) throws {
+        guard captured.binding.pendingPort == nil else { throw BigSyncReplicaPublicationError.unavailable }
+        self.captured = captured
     }
 
     /// For a composed inner consumer already enclosed by withCurrent(). This
     /// checks exact authority without recursively entering replica/store locks.
     public func validateHeldPublication() throws {
-        guard let borrowed = BigSyncReplicaPublicationReadScope.current(identity: identity),
-              borrowed.storeURL == store.fileURL.standardizedFileURL,
+        guard let borrowed = BigSyncReplicaPublicationReadScope.current(identity: captured.identity),
+              borrowed.storeURL == captured.store.fileURL.standardizedFileURL,
               borrowed.identity.installationIdentifier == installationIdentifier,
-              borrowed.binding == binding, borrowed.publicationEpoch == publicationEpoch else {
+              borrowed.binding == captured.binding, borrowed.publicationEpoch == captured.publicationEpoch else {
             throw BigSyncReplicaPublicationError.superseded
         }
     }
@@ -1138,23 +1208,13 @@ public struct BigSyncReplicaPublicationAdmission: @unchecked Sendable {
     /// journal may read the already-held identity via its read-only borrowed
     /// scope; nested publication admission is rejected before acquiring locks.
     public func withCurrent<Value>(_ body: () throws -> Value) throws -> Value {
-        guard !BigSyncReplicaPublicationReadScope.isActive else {
-            throw BigSyncReplicaPublicationError.reentrantPublication
-        }
-        return try identity.withPublication {
-            guard identity.publicationInstallationIdentifier() == installationIdentifier else {
-                throw BigSyncReplicaPublicationError.superseded
-            }
-            return try store.withDurableSnapshot { values in
-                guard let raw = values[identity.durableStateNamespace + ".ReplicaBinding.v1"],
-                      try BigSyncReplicaBindingStateStore.decode(raw) == binding,
-                      try BigSyncReplicaBindingStateStore.publicationEpoch(from: raw) == publicationEpoch,
-                      binding.pendingPort == nil else { throw BigSyncReplicaPublicationError.superseded }
-                return try BigSyncReplicaPublicationReadScope.withValue(.init(client: identity, store: store,
-                    identity: .init(installationIdentifier: installationIdentifier,
-                        replicaBindingGenerationIdentifier: replicaBindingGenerationIdentifier),
-                    binding: binding, publicationEpoch: publicationEpoch), body)
-            }
+        try captured.withCurrent {
+            try BigSyncReplicaPublicationReadScope.withValue(.init(
+                client: captured.identity, store: captured.store,
+                identity: .init(installationIdentifier: installationIdentifier,
+                                replicaBindingGenerationIdentifier: replicaBindingGenerationIdentifier),
+                binding: captured.binding, publicationEpoch: captured.publicationEpoch
+            ), body)
         }
     }
 }
