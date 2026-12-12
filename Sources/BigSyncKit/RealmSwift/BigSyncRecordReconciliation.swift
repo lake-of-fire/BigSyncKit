@@ -31,9 +31,9 @@ enum BigSyncRecordReconciliationPlanner {
             ? try BigSyncLifetimeID.prefersIncoming(local: localLifetime, incoming: remoteLifetime)
             : nil
 
-        // A note UUID is single-use. Keep the deletion intact (including its
-        // context) and preserve any concurrent live text separately. Never
-        // combine a deleted flag with the other side's live note fields.
+        // A note UUID is single-use. Keep the deletion intact and preserve
+        // concurrent live text separately. Never combine a deleted flag with
+        // the other side's live note fields.
         // A legacy client can rebase a live edit onto an acknowledged
         // deletion after our journal cleared. Only the exact accepted marker
         // has that authority. An unbased restore must still follow the server.

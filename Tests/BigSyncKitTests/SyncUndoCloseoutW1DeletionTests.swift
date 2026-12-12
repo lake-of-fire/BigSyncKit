@@ -12,7 +12,9 @@ final class W1VersionedNote: Object, ChangeMetadataRecordable, BigSyncRecordCont
         policy: .independentFields, deletion: .versionedNote, preserveConflictingFields: ["text"])
     @Persisted(primaryKey: true) var id = UUID()
     @Persisted var text = ""
-    @Persisted var attachment = ""
+    @Persisted var attachment: String?
+    @Persisted var privateURL: String?
+    @Persisted var isDone: Bool?
     @Persisted var createdAt = Date()
     @Persisted var modifiedAt = Date()
     @Persisted var explicitlyModifiedAt: Date?
@@ -27,6 +29,8 @@ extension SyncUndoCloseoutW1Tests {
         note.id = noteID
         note.text = "base"
         note.attachment = "base context"
+        note.privateURL = "https://example.org/private"
+        note.isDone = true
         let id = CKRecord.ID(recordName: W1VersionedNote.className() + "." + noteID.uuidString,
                              zoneID: adapter.recordZoneID)
         let original = try tagged(BigSyncRecordPayload.record(from: note, recordID: id), "base-tag")
@@ -49,6 +53,12 @@ extension SyncUndoCloseoutW1Tests {
         let tombstone = try XCTUnwrap(staged.first?.record)
         XCTAssertEqual(tombstone.recordChangeTag, "base-tag")
         XCTAssertEqual(tombstone["text"] as? String, "")
+        XCTAssertNil(tombstone["attachment"])
+        XCTAssertNil(tombstone["privateURL"])
+        XCTAssertNil(tombstone["isDone"])
+        XCTAssertNil(note.attachment)
+        XCTAssertNil(note.privateURL)
+        XCTAssertNil(note.isDone)
         XCTAssertEqual(tombstone["isDeleted"] as? Bool, true)
         XCTAssertEqual(note.text, "")
         let edit = try tagged(original, "edit-tag")
@@ -67,10 +77,99 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertEqual(copies.count, 1)
         XCTAssertEqual(copies.first?.text, "concurrent edit")
         XCTAssertEqual(copies.first?.attachment, "edited context")
+        XCTAssertEqual(copies.first?.privateURL, "https://example.org/private")
         let (reopened, target) = try await restart(adapter)
         let saved = try await drain(reopened, realm: target)
         XCTAssertEqual(saved.count, 2)
         XCTAssertEqual(saved.first { $0.recordID == original.recordID }?.recordChangeTag, "edit-tag")
+    }
+
+    @BigSyncBackgroundActor
+    func testOfflineEditorDeleteScrubsImmediatelyAndPromotesOnlyItsGenerationDigest() async throws {
+        for stageFirst in [false, true] {
+            let (adapter, realm, note, original) = try await versionedNoteFixture()
+            try realm.write {
+                BigSyncRecordBaseline.invalidate(recordName: original.recordID.recordName, in: realm)
+                try note.deleteVersionedNote()
+            }
+            XCTAssertTrue(note.isDeleted)
+            XCTAssertEqual(note.text, "")
+            XCTAssertNil(note.privateURL)
+            XCTAssertNil(note.attachment)
+            XCTAssertNil(note.isDone)
+            let pending = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first)
+            let receipt = try XCTUnwrap(realm.objects(BigSyncRecordConflict.self).first)
+            XCTAssertEqual(receipt.generation, pending.generation)
+            XCTAssertEqual(receipt.localPayload.count, 32)
+            try await adapter.didFinishImport()
+            if stageFirst {
+                _ = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            }
+            let (reopened, target) = try await restart(adapter)
+            _ = try await deliver([original], to: reopened)
+            let records = try await drain(reopened, realm: target)
+            XCTAssertEqual(records.map(\.recordID), [original.recordID])
+            XCTAssertEqual(records.first?["text"] as? String, "")
+            XCTAssertTrue(target.objects(W1VersionedNote.self).where { !$0.isDeleted }.isEmpty)
+            XCTAssertTrue(target.objects(BigSyncRecordConflict.self).allSatisfy {
+                $0.localPayload.isEmpty && $0.incomingPayload.isEmpty
+            })
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testLegacyOfflineDeletionDoesNotRecoverItsOwnBodyWithAnInvalidatedBase() async throws {
+        for stageFirst in [false, true] {
+            let (adapter, realm, note, original) = try await versionedNoteFixture()
+            try realm.write {
+                note.isDeleted = true
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+                // Released physical-deletion clients fence the former base.
+                BigSyncRecordBaseline.invalidate(recordName: original.recordID.recordName, in: realm)
+            }
+            try await adapter.didFinishImport()
+            if stageFirst {
+                _ = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            }
+            let (reopened, target) = try await restart(adapter)
+            _ = try await deliver([original], to: reopened)
+            let records = try await drain(reopened, realm: target)
+            XCTAssertEqual(records.map(\.recordID), [original.recordID])
+            XCTAssertNil(records.first?["privateURL"])
+            XCTAssertEqual(records.first?["text"] as? String, "")
+            XCTAssertTrue(target.objects(W1VersionedNote.self).where { !$0.isDeleted }.isEmpty)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testPeerDeleteOfPendingRecoveryCopyOnlyPreservesAFurtherTextEdit() async throws {
+        for edited in [false, true] {
+            let (adapter, realm, note, original) = try await versionedNoteFixture()
+            let context = try XCTUnwrap(adapter.recordRebaseContext)
+            try realm.write {
+                try BigSyncRecordEvidenceStore(context: context, realm: realm)
+                    .preserveNoteCopy(losingObject: note, record: original, fieldNames: ["text"])
+            }
+            let copy = try XCTUnwrap(realm.objects(W1VersionedNote.self).first { $0.id != note.id })
+            let id = CKRecord.ID(recordName: W1VersionedNote.className() + "." + copy.id.uuidString,
+                                 zoneID: adapter.recordZoneID)
+            let peer = try tagged(BigSyncRecordPayload.record(from: copy, recordID: id), "peer-deletion")
+            peer["isDeleted"] = true as CKRecordValue
+            peer["text"] = "" as CKRecordValue
+            peer["attachment"] = nil
+            peer["privateURL"] = nil
+            peer["isDone"] = nil
+            if edited {
+                try realm.write {
+                    copy.text = "new edit"
+                    try copy.refreshChangeMetadataThrowing(explicitlyModified: true)
+                }
+            }
+            _ = try await deliver([peer], to: adapter)
+            XCTAssertTrue(copy.isDeleted)
+            let live = realm.objects(W1VersionedNote.self).filter { !$0.isDeleted && $0.id != note.id }
+            XCTAssertEqual(Array(live.map(\.text)), edited ? ["new edit"] : [])
+        }
     }
 
     @BigSyncBackgroundActor
@@ -113,6 +212,9 @@ extension SyncUndoCloseoutW1Tests {
                 let marker = try tagged(original, "peer-deletion")
                 marker["isDeleted"] = true as CKRecordValue
                 marker["text"] = "" as CKRecordValue
+                marker["attachment"] = nil
+                marker["privateURL"] = nil
+                marker["isDone"] = nil
                 _ = try await deliver([marker], to: adapter)
                 try await quiet(adapter, realm: realm)
             }
@@ -129,6 +231,56 @@ extension SyncUndoCloseoutW1Tests {
             XCTAssertEqual(saved.first?.recordChangeTag, "late-attachment")
             XCTAssertEqual(saved.first?["text"] as? String, "")
             XCTAssertEqual(saved.first?["isDeleted"] as? Bool, true)
+            XCTAssertTrue(target.objects(W1VersionedNote.self).where { !$0.isDeleted }.isEmpty)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testLegacyMarkerWithContextIsReplacedAndAcknowledgedOnce() async throws {
+        for legacySubmission in [false, true] {
+            let (adapter, realm, note, original) = try await versionedNoteFixture()
+            let context = try XCTUnwrap(adapter.recordRebaseContext)
+            let originalBase = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
+            let legacy = try tagged(original, legacySubmission ? "base-tag" : "legacy-marker")
+            legacy["isDeleted"] = true as CKRecordValue
+            legacy["text"] = "" as CKRecordValue
+            if legacySubmission {
+                try realm.write {
+                    note.isDeleted = true
+                    note.text = ""
+                    try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+                    let journal = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first)
+                    let proof = BigSyncPreparedRecordBase(context: context, revision: originalBase.revision,
+                        fields: try BigSyncRecordFingerprint.fields(of: note),
+                        schemaSignature: originalBase.schemaSignature)
+                    try BigSyncRecordEvidenceStore(context: context, realm: realm)
+                        .stage(record: legacy, generation: journal.generation, proof: proof)
+                }
+            } else {
+                _ = try await deliver([legacy], to: adapter)
+                _ = try await deliver([legacy], to: adapter)
+                XCTAssertEqual(originalBase.serverChangeTag, "legacy-marker")
+                XCTAssertNil(note.privateURL)
+            }
+            let (reopened, target) = try await restart(adapter)
+            try await reopened.didFinishImport()
+            let prepared = try await reopened.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            let marker = try XCTUnwrap(prepared.first?.record)
+            XCTAssertEqual(prepared.count, 1)
+            XCTAssertEqual(marker.recordChangeTag, legacy.recordChangeTag)
+            XCTAssertFalse(try XCTUnwrap(prepared.first).requiresAcceptanceCheck)
+            XCTAssertNil(marker["attachment"])
+            XCTAssertNil(marker["privateURL"])
+            XCTAssertNil(marker["isDone"])
+            let saved = try tagged(marker, "scrubbed-marker")
+            try await reopened.didUpload(savedRecords: [saved], matchingPreparedUploads: prepared)
+            _ = try await deliver([saved], to: reopened)
+            try await quiet(reopened, realm: target)
+            let tombstone = try XCTUnwrap(target.object(ofType: W1VersionedNote.self, forPrimaryKey: noteID))
+            let base = try XCTUnwrap(target.objects(BigSyncRecordBaseline.self).first)
+            XCTAssertEqual(base.serverChangeTag, "scrubbed-marker")
+            XCTAssertEqual(base.fieldDigests, try BigSyncRecordFingerprint.fields(of: tombstone))
+            XCTAssertTrue(tombstone.isDeleted)
             XCTAssertTrue(target.objects(W1VersionedNote.self).where { !$0.isDeleted }.isEmpty)
         }
     }
@@ -159,6 +311,36 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertEqual(replay.first?.generation, candidate.generation)
         XCTAssertEqual(replay.first?.requiresAcceptanceCheck, true)
         XCTAssertEqual(replay.first?.record["text"] as? String, "")
+    }
+
+    @BigSyncBackgroundActor
+    func testLateAttachmentEditDoesNotRecoverASupersededLocalDraft() async throws {
+        for stageFirst in [false, true] {
+            let (adapter, realm, note, _) = try await versionedNoteFixture()
+            try realm.write {
+                note.text = "superseded draft"
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            try await adapter.didFinishImport()
+            let live = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            let late = try tagged(XCTUnwrap(live.first?.record), "late-attachment")
+            late["attachment"] = "a peer changed the attachment" as CKRecordValue
+            try realm.write {
+                note.text = "working draft at deletion"
+                note.isDeleted = true
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+            }
+            try await adapter.didFinishImport()
+            if stageFirst {
+                _ = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+            }
+            let (reopened, target) = try await restart(adapter)
+            _ = try await deliver([late], to: reopened)
+            _ = try await deliver([late], to: reopened)
+            let saved = try await drain(reopened, realm: target)
+            XCTAssertEqual(saved.map(\.recordID), [late.recordID])
+            XCTAssertTrue(target.objects(W1VersionedNote.self).where { !$0.isDeleted }.isEmpty)
+        }
     }
 
     @BigSyncBackgroundActor
@@ -262,25 +444,30 @@ extension SyncUndoCloseoutW1Tests {
 
     @BigSyncBackgroundActor
     func testVersionedNoteIncomingDeletePreservesOnlyChangedLocalTextOnce() async throws {
-        for edited in [true, false] {
+        for editedText in [nil, "", "my offline edit"] {
             let (adapter, realm, note, original) = try await versionedNoteFixture()
             try realm.write {
-                if edited { note.text = "my offline edit" }
+                if let editedText { note.text = editedText }
                 note.attachment = "local context"
                 try note.refreshChangeMetadataThrowing(explicitlyModified: true)
             }
             let deletion = try tagged(original, "delete-tag")
             deletion["isDeleted"] = true as CKRecordValue
             deletion["text"] = "" as CKRecordValue
+            deletion["attachment"] = nil
+            deletion["privateURL"] = nil
+            deletion["isDone"] = nil
             _ = try await deliver([deletion], to: adapter)
             _ = try await deliver([deletion], to: adapter)
             XCTAssertTrue(note.isDeleted)
             XCTAssertEqual(note.text, "")
             let copies = realm.objects(W1VersionedNote.self).where { !$0.isDeleted }
-            XCTAssertEqual(copies.count, edited ? 1 : 0)
-            if edited {
-                XCTAssertEqual(copies.first?.text, "my offline edit")
+            if let editedText, !editedText.isEmpty {
+                XCTAssertEqual(copies.count, 1)
+                XCTAssertEqual(copies.first?.text, editedText)
                 XCTAssertEqual(copies.first?.attachment, "local context")
+            } else {
+                XCTAssertTrue(copies.isEmpty)
             }
             _ = try await drain(adapter, realm: realm)
         }

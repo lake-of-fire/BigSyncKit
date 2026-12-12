@@ -54,6 +54,28 @@ public extension BigSyncRecordContractProviding {
     }
 }
 
+public extension ChangeMetadataRecordable where Self: Object {
+    /// Author a user deletion in the caller's Realm transaction, even offline.
+    /// Older queued deletes are sanitized separately by upload preparation.
+    func deleteVersionedNote(at date: Date = Date()) throws {
+        guard let realm, realm.isInWriteTransaction,
+              BigSyncRecordLifecycle.usesVersionedNoteDeletion(type(of: self)) else {
+            throw BigSyncRecordContractError.invalidDeclaration(objectSchema.className)
+        }
+        guard !isDeleted else { return }
+        let digest = (self["text"] as? String)?.isEmpty == false
+            ? try BigSyncRecordFingerprint.fields(of: self)["text"] : nil
+        isDeleted = true
+        BigSyncRecordLifecycle.scrubDeletedNote(self)
+        try refreshChangeMetadataThrowing(explicitlyModified: true, at: date)
+        if let digest, BigSyncRecordBaseline.isEnabled(in: realm),
+           let name = BigSyncRecordIdentity.recordName(for: self),
+           let mutation = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name) {
+            BigSyncRecordEvidenceStore.rememberPendingDeletion(digest, mutation: mutation, in: realm)
+        }
+    }
+}
+
 /// All local evidence is registered and excluded together. The target journal
 /// remains the only source of latest upload work; these tables never upload.
 public enum BigSyncLocalRecordEvidence {
@@ -82,6 +104,37 @@ public enum BigSyncRecordContractError: Error, Equatable {
 enum BigSyncRecordLifecycle {
     static func usesVersionedNoteDeletion(_ type: Object.Type) -> Bool {
         (type as? BigSyncRecordContractProviding.Type)?.bigSyncRecordContract.deletion == .versionedNote
+    }
+
+    // Reader note attachments and task status are optional scalars. Keep
+    // server identity, lifecycle and clocks so a conditional delete can still
+    // win against a stale client. Avoid retaining user context on the marker.
+    static func noteContextToClear(_ object: Object) -> Set<String> {
+        guard (object as? SoftDeletable)?.isDeleted == true,
+              usesVersionedNoteDeletion(type(of: object)) else { return [] }
+        return Set(BigSyncRecordFingerprint.properties(of: object).compactMap { property in
+            guard property.isOptional, !property.isArray, !property.isMap, !property.isSet,
+                  property.name != "isDeleted", property.name != "text" else { return nil }
+            return property.name
+        })
+    }
+
+    @discardableResult
+    static func scrubDeletedNote(_ object: Object) -> Bool {
+        guard (object as? SoftDeletable)?.isDeleted == true,
+              usesVersionedNoteDeletion(type(of: object)) else { return false }
+        var changed = false
+        if (object["text"] as? String)?.isEmpty == false {
+            object.setValue("", forKey: "text")
+            changed = true
+        }
+        for field in noteContextToClear(object) {
+            if let value = object[field], !(value is NSNull) {
+                object.setValue(nil, forKey: field)
+                changed = true
+            }
+        }
+        return changed
     }
 
     static func retainsTombstone(_ type: Object.Type) -> Bool {

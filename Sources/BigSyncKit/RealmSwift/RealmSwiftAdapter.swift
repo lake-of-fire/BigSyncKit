@@ -6943,7 +6943,7 @@ public final class RealmSwiftAdapter:
             try validator.validateOutboundSemanticObject(in: targetRealm)
         }
 
-        if let contract = try BigSyncCompiledRecordContract.compile(object) {
+        if try BigSyncCompiledRecordContract.compile(object) != nil {
             try requireRecordEvidenceSchema(in: object.realm!, entityType: object.objectSchema.className)
             guard recordRebaseContext != nil else {
                 throw BigSyncRecordContractError.invalidDeclaration(object.objectSchema.className)
@@ -11683,6 +11683,8 @@ extension RealmSwiftAdapter {
         let remoteObject = try decodedComparisonObject(record, type: objectType)
         let remote = try BigSyncRecordFingerprint.fields(of: remoteObject)
         let local = try BigSyncRecordFingerprint.fields(of: object)
+        let localDeleted = (object as? SoftDeletable)?.isDeleted == true
+        let remoteDeleted = (remoteObject as? SoftDeletable)?.isDeleted == true
         let stored = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
         let currentNamespaceBase = stored.flatMap {
             ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
@@ -11695,14 +11697,18 @@ extension RealmSwiftAdapter {
             }) == true
             ? currentNamespaceBase?.fieldDigests : nil
         var base = acceptedBase
+        var submittedLiveNoteText: Data?
         if let contract, let submitted = matchingSubmission(recordName: name, context: context, in: realm),
            contract.acceptsBaselineSignature(submitted.schemaSignature),
            submitted.comparisonRevision == currentNamespaceBase?.revision {
+            if contract.declaration.deletion == .versionedNote, localDeleted,
+               submitted.fields["isDeleted"] != local["isDeleted"] {
+                submittedLiveNoteText = submitted.fields["text"]
+            }
             if Dictionary(uniqueKeysWithValues: submitted.fields.map { ($0.key, $0.value) }) == remote {
                 base = remote
             } else if contract.declaration.deletion == .versionedNote,
-                      (object as? SoftDeletable)?.isDeleted == true,
-                      (remoteObject as? SoftDeletable)?.isDeleted == false,
+                      localDeleted, !remoteDeleted,
                       submitted.fields["isDeleted"] == local["isDeleted"],
                       submitted.payload.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes,
                       try PropertyListDecoder().decode(BigSyncRecordPayload.self, from: submitted.payload)
@@ -11741,8 +11747,6 @@ extension RealmSwiftAdapter {
             }
             return .preservedPendingLocal(generation: pending.generation)
         }
-        let localDeleted = (object as? SoftDeletable)?.isDeleted == true
-        let remoteDeleted = (remoteObject as? SoftDeletable)?.isDeleted == true
         let decision = try BigSyncRecordReconciliationPlanner.plan(
             base: base, local: local, remote: remote, policy: policy,
             contract: contract?.declaration, pending: pending != nil,
@@ -11778,6 +11782,18 @@ extension RealmSwiftAdapter {
         case let .commit(transition):
             if contract?.declaration.deletion == .versionedNote, localDeleted || remoteDeleted {
                 let evidence = BigSyncRecordEvidenceStore(context: context, realm: realm)
+                // The authored deletion covers the working text and any
+                // superseded local save, even when the first server delivery
+                // changes only its attachment fields or precedes staging.
+                if localDeleted, let pending {
+                    try evidence.admitPendingDeletion(record: record, generation: pending.generation)
+                    if (object["text"] as? String)?.isEmpty == false, let text = local["text"] {
+                        try evidence.rememberDeletedNoteText(text, record: record)
+                    }
+                    if let submittedLiveNoteText {
+                        try evidence.rememberDeletedNoteText(submittedLiveNoteText, record: record)
+                    }
+                }
                 // A marker can arrive before upload preparation, or through a
                 // peer. Remember only an accepted live ancestor, never the
                 // unconfirmed local or remote edit under consideration.
@@ -11790,12 +11806,14 @@ extension RealmSwiftAdapter {
                 // blank tombstone. An unbased edit cannot be proven redundant.
                 // The same transaction journals the copy and accepts the new
                 // tag. Redelivery and other devices derive the same copy UUID.
+                let liveObject = localDeleted ? remoteObject : object
                 if pending != nil || (localDeleted && base == local),
                    localDeleted != remoteDeleted,
-                   (localDeleted ? remote : local)["text"] != base?["text"] {
-                    try evidence.preserveNoteCopy(
-                        losingObject: localDeleted ? remoteObject : object,
-                        record: record, fieldNames: ["text"])
+                   (liveObject["text"] as? String)?.isEmpty == false,
+                   (localDeleted ? remote : local)["text"] != base?["text"],
+                   !(remoteDeleted && base == nil
+                        && evidence.isUneditedRecoveryCopy(object, record: record, fields: local)) {
+                    try evidence.preserveNoteCopy(losingObject: liveObject, record: record, fieldNames: ["text"])
                 }
             } else if let contract, let base {
                 try preserveConflictingTextIfNeeded(object: object, remoteObject: remoteObject,
@@ -11867,6 +11885,12 @@ extension RealmSwiftAdapter {
             // copies, target fields, accepted evidence and journal roll back.
             guard try BigSyncRecordFingerprint.fields(of: object) == merged else {
                 throw BigSyncIncomingRepresentationError.actualValueMismatch(recordName: record.recordID.recordName)
+            }
+            // Keep the actual received fields as the server baseline.
+            // A legacy marker carrying private context then journals one
+            // clean replacement using that exact server tag.
+            if BigSyncRecordLifecycle.scrubDeletedNote(object) {
+                merged = try BigSyncRecordFingerprint.fields(of: object)
             }
         }
         let schemaSignature = try BigSyncCompiledRecordContract.compile(object)?.signature ?? ""
@@ -12804,14 +12828,13 @@ extension RealmSwiftAdapter {
                   !BigSyncRecordLifecycle.isPhysicalDeletion(object) else {
                 throw RealmSwiftInboundTargetChangedError(recordName: name)
             }
-            // Keep an offline deletion's text available to its local editor
-            // until admission. Scrub it atomically with staging the blank
-            // representation, including deletes journaled by older clients.
+            // Upgraded clients can still have a queued deletion with its old
+            // text or context. Scrub it atomically with staging the marker.
             let deletingNote = (object as? SoftDeletable)?.isDeleted == true
                 && BigSyncRecordLifecycle.usesVersionedNoteDeletion(type)
-            if deletingNote, (object["text"] as? String)?.isEmpty == false {
-                object.setValue("", forKey: "text")
-            }
+            let deletedText = deletingNote && (object["text"] as? String)?.isEmpty == false
+                ? try BigSyncRecordFingerprint.fields(of: object)["text"] : nil
+            if deletingNote { BigSyncRecordLifecycle.scrubDeletedNote(object) }
             guard try BigSyncRecordFingerprint.fields(of: object) == proof.fields else {
                 throw RealmSwiftInboundTargetChangedError(recordName: name)
             }
@@ -12825,10 +12848,16 @@ extension RealmSwiftAdapter {
             }
             let compiledContract = try BigSyncCompiledRecordContract.compile(object)
             let store = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
+            if deletingNote {
+                try store.admitPendingDeletion(record: record, generation: generation)
+            }
             if deletingNote, let base, !base.isComparisonInvalidated,
                compiledContract?.acceptsBaselineSignature(base.schemaSignature) == true,
                base.fields["isDeleted"] != proof.fields["isDeleted"], let text = base.fields["text"] {
                 try store.rememberDeletedNoteText(text, record: record)
+            }
+            if let deletedText {
+                try store.rememberDeletedNoteText(deletedText, record: record)
             }
             var supersededNoteDigest: String?
             if let submitted = store.submission(recordName: name) {
@@ -12836,21 +12865,31 @@ extension RealmSwiftAdapter {
                     ?? (submitted.schemaSignature == proof.schemaSignature)
                 // A prior live save may have reached the server. Retain just
                 // enough evidence to recognize it if its reply was lost.
-                let supersededLiveNote = deletingNote && submitted.fields["isDeleted"] != proof.fields["isDeleted"]
+                let submittedFields = Dictionary(uniqueKeysWithValues: submitted.fields.map { ($0.key, $0.value) })
+                let supersededLiveNote = deletingNote && submittedFields["isDeleted"] != proof.fields["isDeleted"]
                 if supersededLiveNote, signatureMatches, submitted.comparisonRevision == base?.revision {
                     _ = try validatedSubmissionRecord(submitted, recordID: record.recordID,
                         type: type, context: proof.context)
-                    supersededNoteDigest = BigSyncRecordPayload.noteDigest(
-                        Dictionary(uniqueKeysWithValues: submitted.fields.map { ($0.key, $0.value) }))
+                    supersededNoteDigest = BigSyncRecordPayload.noteDigest(submittedFields)
+                    if let text = submittedFields["text"] {
+                        try store.rememberDeletedNoteText(text, record: record)
+                    }
                 }
-                if !supersededLiveNote, signatureMatches,
+                let outdatedMarker = deletingNote && !supersededLiveNote && submittedFields != proof.fields
+                if outdatedMarker, signatureMatches, submitted.comparisonRevision == base?.revision,
+                   submitted.payload.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes {
+                    // Replacing a prior marker must retain evidence of a
+                    // superseded save whose successful reply may still arrive.
+                    supersededNoteDigest = try? PropertyListDecoder()
+                        .decode(BigSyncRecordPayload.self, from: submitted.payload).supersededNoteDigest
+                }
+                if !supersededLiveNote, !outdatedMarker, signatureMatches,
                    submitted.comparisonRevision == base?.revision {
                     let candidate = try validatedSubmissionRecord(submitted, recordID: record.recordID,
                         type: type, context: proof.context, materializeAssets: true)
-                    let fields = submitted.fields.reduce(into: [String: Data]()) { $0[$1.key] = $1.value }
                     result = .init(record: candidate, generation: submitted.generation,
                         comparisonBase: .init(context: proof.context, revision: submitted.comparisonRevision,
-                                              fields: fields, schemaSignature: submitted.schemaSignature,
+                                              fields: submittedFields, schemaSignature: submitted.schemaSignature,
                                               submissionIdentity: submitted.candidateIdentity),
                         requiresAcceptanceCheck: true)
                     try validateOwner()
