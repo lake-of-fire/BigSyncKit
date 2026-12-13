@@ -12170,7 +12170,7 @@ extension RealmSwiftAdapter {
                         // or re-establish a receipt for the retired submission.
                         if BigSyncRecordLifecycle.usesVersionedNoteDeletion(item.type),
                            (object as? SoftDeletable)?.isDeleted == true,
-                           saved["isDeleted"] as? Bool == false,
+                           saved["isDeleted"] as? Bool != true,
                            matchingSubmission(recordName: name, context: proof.context, in: realm)?.candidateIdentity
                                 != proof.submissionIdentity { continue }
                         BigSyncRecordBaseline.install(recordName: name, namespace: proof.context.namespace,
@@ -12915,7 +12915,8 @@ extension RealmSwiftAdapter {
                 }
                 let outdatedMarker = deletingNote && !supersededLiveNote && submittedFields != proof.fields
                 if outdatedMarker, signatureMatches, submitted.comparisonRevision == base?.revision,
-                   submitted.payload.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes {
+                   submitted.payload.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes,
+                   supersededNoteDigest == nil {
                     // Replacing a prior marker must retain evidence of a
                     // superseded save whose successful reply may still arrive.
                     supersededNoteDigest = try? PropertyListDecoder()

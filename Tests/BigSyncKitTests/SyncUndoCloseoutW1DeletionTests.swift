@@ -1039,4 +1039,105 @@ extension SyncUndoCloseoutW1Tests {
         try await adapter.cleanUp()
         try await quiet(adapter, realm: realm)
     }
+
+    @BigSyncBackgroundActor
+    func testOfflineDeleteSucceedsWhenUnboundWithExistingSubmissionAndPreservesArchive() async throws {
+        let (adapter, realm, note, original) = try await versionedNoteFixture()
+        try realm.write {
+            note.text = "staged before sign-out"
+            try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let live = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        XCTAssertEqual(live.count, 1)
+        let name = original.recordID.recordName
+        let priorSubmissionID = try XCTUnwrap(
+            realm.objects(BigSyncRecordSubmission.self).where { $0.recordName == name }.first?.candidateIdentity
+        )
+
+        BigSyncMutationPolicy(excludedClassNames: []).install(
+            configurations: [realm.configuration],
+            mutationJournalIdentityProvider: {
+                .init(installationIdentifier: "w1-local", replicaBindingGenerationIdentifier: nil)
+            }
+        )
+
+        try realm.write {
+            note.text = "deleted while signed out"
+            try note.deleteVersionedNote()
+        }
+        XCTAssertTrue(note.isDeleted)
+        XCTAssertEqual(note.text, "")
+        XCTAssertNil(note.attachment)
+        XCTAssertNil(note.privateURL)
+        XCTAssertNil(note.isDone)
+        let pending = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name))
+        XCTAssertNil(pending.replicaBindingGenerationIdentifier)
+        let receipt = try XCTUnwrap(realm.objects(BigSyncRecordConflict.self).where {
+            $0.recordName == name && $0.reason == "note-pending-deletion"
+        }.first)
+        XCTAssertEqual(receipt.generation, pending.generation)
+        XCTAssertEqual(receipt.localPayload.count, 32)
+        XCTAssertTrue(receipt.incomingPayload.isEmpty)
+        XCTAssertEqual(
+            realm.objects(BigSyncRecordSubmission.self).where { $0.recordName == name }.first?.candidateIdentity,
+            priorSubmissionID,
+            "Unbound offline deletion must leave unverified submission archives for the next authorized pass"
+        )
+    }
+
+    @BigSyncBackgroundActor
+    func testOfflineDeleteFailsClosedOnBoundMidTransactionBindingRotation() async throws {
+        let (adapter, realm, note, original) = try await versionedNoteFixture()
+        try realm.write {
+            note.text = "staged while bound"
+            try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let live = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        XCTAssertEqual(live.count, 1)
+        let name = original.recordID.recordName
+        let priorGeneration = try XCTUnwrap(
+            realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation
+        )
+        let priorSubmissionID = try XCTUnwrap(
+            realm.objects(BigSyncRecordSubmission.self).where { $0.recordName == name }.first?.candidateIdentity
+        )
+
+        final class RotatingIdentityBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls = 0
+            func next() -> BigSyncMutationJournalIdentity {
+                lock.withLock {
+                    calls += 1
+                    return .init(
+                        installationIdentifier: "w1-local",
+                        replicaBindingGenerationIdentifier: calls == 1 ? "w1-binding" : "rotated-binding"
+                    )
+                }
+            }
+        }
+        let box = RotatingIdentityBox()
+        BigSyncMutationPolicy(excludedClassNames: []).install(
+            configurations: [realm.configuration],
+            mutationJournalIdentityProvider: { box.next() }
+        )
+
+        do {
+            try realm.write { try note.deleteVersionedNote() }
+            XCTFail("Expected mid-transaction binding rotation to fail closed with CancellationError")
+        } catch is CancellationError { }
+
+        XCTAssertFalse(note.isDeleted)
+        XCTAssertEqual(note.text, "staged while bound")
+        XCTAssertEqual(
+            realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation,
+            priorGeneration
+        )
+        XCTAssertEqual(
+            realm.objects(BigSyncRecordSubmission.self).where { $0.recordName == name }.first?.candidateIdentity,
+            priorSubmissionID
+        )
+        XCTAssertTrue(realm.objects(BigSyncRecordConflict.self).isEmpty)
+    }
 }

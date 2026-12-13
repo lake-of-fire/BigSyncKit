@@ -461,11 +461,12 @@ struct BigSyncRecordEvidenceStore {
         }
         let name = mutation.recordName
         var archivedDigests = Data()
-        if !realm.objects(BigSyncRecordSubmission.self).where({ $0.recordName == name }).isEmpty {
+        if let binding = mutation.replicaBindingGenerationIdentifier, !binding.isEmpty,
+           !realm.objects(BigSyncRecordSubmission.self).where({ $0.recordName == name }).isEmpty {
             guard let identity = try BigSyncMutationTracking.currentJournalIdentity(
                 verifyingPendingMutationsFor: [note], in: realm
             ) else { throw CancellationError() }
-            if let context = identity.recordContext, context.binding == mutation.replicaBindingGenerationIdentifier,
+            if let context = identity.recordContext, context.binding == binding,
                mutation.accountScopeIdentifier == nil || mutation.accountScopeIdentifier == context.account {
                 let store = BigSyncRecordEvidenceStore(context: context, realm: realm)
                 if let row = store.submission(recordName: name),
