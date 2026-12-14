@@ -8617,10 +8617,13 @@ public final class RealmSwiftAdapter:
                     let appliedRecordNames = importResult.appliedRecordNames
                     let retiredPendingGenerations = importResult.retiredPendingGenerations
                     let identityQuarantines = importResult.identityQuarantines
-                    let quarantinedNames = Set(identityQuarantines.map(\.recordName))
+                    var quarantinedNames = Set(identityQuarantines.map(\.recordName))
                     for (recordName, disposition) in importResult
                         .preservedDispositionsByRecordName {
                         dispositionsByRecordName[recordName] = disposition
+                        if case .quarantined = disposition {
+                            quarantinedNames.insert(recordName)
+                        }
                     }
                     recordsWithDeferredRelationships.formUnion(
                         relationshipRequests.map(\.syncedEntityID)

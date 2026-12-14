@@ -497,6 +497,73 @@ final class SyncRetainedRecordContractTests: XCTestCase {
         XCTAssertEqual(try adapter.unresolvedRecordConflicts().count, 1)
     }
 
+    private func tagged(_ record: CKRecord, _ tag: String) throws -> CKRecord {
+        let copy = try BigSyncRecordPayload.decode(BigSyncRecordPayload.encode(record))
+        guard copy.responds(to: NSSelectorFromString("setRecordChangeTag:")) else {
+            throw NSError(domain: "RetainedContractFixture", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "CloudKit SDK cannot set test recordChangeTag"])
+        }
+        _ = copy.perform(NSSelectorFromString("setRecordChangeTag:"), with: tag as NSString)
+        let decoded = try BigSyncRecordPayload.decode(BigSyncRecordPayload.encode(copy))
+        XCTAssertEqual(decoded.recordChangeTag, tag)
+        return decoded
+    }
+
+    @BigSyncBackgroundActor
+    func testUnresolvedComparisonConflictDoesNotSynthesizeSyncedEntityOrOverwriteEncodedRecord() async throws {
+        // Case 1: Unbased conflict on a never-uploaded local row must not synthesize
+        // a `.synced` SyncedEntity or store the unaccepted remote record's system fields.
+        do {
+            let (adapter, realm) = try await fixture()
+            let object = RetainedContractRow()
+            try realm.write {
+                realm.add(object)
+                object.title = "mine"
+                object.refreshChangeMetadata(explicitlyModified: true)
+            }
+            let conflicting = try tagged(record(adapter, title: "theirs"), "conflicting-unbased")
+            let outcomes = try await deliver([conflicting], to: adapter)
+            guard case let .quarantined(lineage) = outcomes.first?.disposition else {
+                return XCTFail("Expected unresolved conflict to quarantine incoming record")
+            }
+            let tracking = try XCTUnwrap(adapter.realmProvider?.persistenceRealm)
+            XCTAssertNotNil(tracking.object(ofType: BigSyncInboundSemanticQuarantine.self, forPrimaryKey: lineage))
+            XCTAssertEqual(try adapter.unresolvedRecordConflicts().count, 1)
+            let tracked = try XCTUnwrap(tracking.object(ofType: SyncedEntity.self, forPrimaryKey: conflicting.recordID.recordName))
+            XCTAssertEqual(tracked.entityState, .new)
+            XCTAssertNil(tracked.encodedRecord, "Unaccepted conflicting server record must not populate SyncedEntity.encodedRecord")
+        }
+
+        // Case 2: Unresolved conflict on a previously synced row must preserve
+        // the prior accepted SyncedEntity.encodedRecord and change tag.
+        do {
+            let (adapter, realm) = try await fixture()
+            let accepted = try tagged(record(adapter, title: "original"), "accepted-tag")
+            _ = try await deliver([accepted], to: adapter)
+            let tracking = try XCTUnwrap(adapter.realmProvider?.persistenceRealm)
+            let tracked = try XCTUnwrap(tracking.object(ofType: SyncedEntity.self, forPrimaryKey: accepted.recordID.recordName))
+            XCTAssertEqual(tracked.entityState, .synced)
+            let originalEncoded = try XCTUnwrap(tracked.encodedRecord)
+            XCTAssertEqual(adapter.getRecord(for: tracked)?.recordChangeTag, "accepted-tag")
+
+            let object = try value(realm)
+            try realm.write {
+                realm.objects(BigSyncRecordBaseline.self).first?.schemaSignature = "old-codec"
+                object.title = "mine"
+                object.refreshChangeMetadata(explicitlyModified: true)
+            }
+            let conflicting = try tagged(record(adapter, title: "remote"), "conflicting-tag")
+            let outcomes = try await deliver([conflicting], to: adapter)
+            guard case let .quarantined(lineage) = outcomes.first?.disposition else {
+                return XCTFail("Expected unresolved schema-mismatch conflict to quarantine incoming record")
+            }
+            XCTAssertNotNil(tracking.object(ofType: BigSyncInboundSemanticQuarantine.self, forPrimaryKey: lineage))
+            XCTAssertEqual(try adapter.unresolvedRecordConflicts().count, 1)
+            XCTAssertEqual(tracked.encodedRecord, originalEncoded, "Conflicting server record must not overwrite prior accepted encodedRecord")
+            XCTAssertEqual(adapter.getRecord(for: tracked)?.recordChangeTag, "accepted-tag")
+        }
+    }
+
     @BigSyncBackgroundActor
     func testIndependentNoteTextAndTaskDoNotCreateRecoveryCopy() async throws {
         let (adapter, realm) = try await fixture()
