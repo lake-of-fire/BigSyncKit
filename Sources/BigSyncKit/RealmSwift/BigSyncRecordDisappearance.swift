@@ -305,6 +305,18 @@ extension RealmSwiftAdapter {
                 }
                 try (type as? BigSyncInboundSemanticDeletionValidating.Type)?
                     .validateInboundSemanticDeletion(recordID, existingObject: object)
+                // A legacy client can remove an accepted versioned marker.
+                // Read its deletion evidence before invalidating the tag,
+                // then requeue the marker in the same target write.
+                var replacesAcceptedNoteMarker = false
+                if mutation == nil, let object, (object as? SoftDeletable)?.isDeleted == true,
+                   BigSyncRecordLifecycle.usesVersionedNoteDeletion(type),
+                   let base = target.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name),
+                   base.namespace == cut.context.namespace, !base.isComparisonInvalidated,
+                   let contract = try BigSyncCompiledRecordContract.compile(object),
+                   contract.acceptsBaselineSignature(base.schemaSignature) {
+                    replacesAcceptedNoteMarker = try base.fieldDigests == BigSyncRecordFingerprint.fields(of: object)
+                }
                 guard let fence = try commitPhysicalDisappearance(recordID: recordID, type: type, cut: cut,
                     expectedRevision: revision, expectedSubmissionIdentity: submissionIdentity, in: target) else {
                     // A newer accepted observation/submission acquired this ID
@@ -314,15 +326,20 @@ extension RealmSwiftAdapter {
                 // Older adapter tracking may contain dirty work before its journal
                 // is forwarded. Preserve that value through the existing journal
                 // API, without re-authoring timestamps or inventing a second outbox.
-                if mutation == nil, let object,
-                   let tracking = provider?.persistenceRealm {
-                    let hasCommittedLocalWork = withCommittedDisappearanceSnapshot(in: tracking) { snapshot in
-                        let state = snapshot.object(ofType: SyncedEntity.self, forPrimaryKey: name)?.entityState
-                        return state == .new || state == .changed || state == .deletedLocally
-                    }
-                    if hasCommittedLocalWork {
+                if mutation == nil, let object {
+                    let hasCommittedLocalWork = provider?.persistenceRealm.map { tracking in
+                        withCommittedDisappearanceSnapshot(in: tracking) { snapshot in
+                            let state = snapshot.object(ofType: SyncedEntity.self, forPrimaryKey: name)?.entityState
+                            return state == .new || state == .changed || state == .deletedLocally
+                        }
+                    } ?? false
+                    if replacesAcceptedNoteMarker || hasCommittedLocalWork {
                         try (object as? ChangeMetadataRecordable)?.journalCurrentValuePreservingChangeMetadata(at: Date())
                         mutation = target.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)
+                        if replacesAcceptedNoteMarker,
+                           mutation.map({ pendingMutationIsEligibleForActiveTransport($0) }) != true {
+                            throw CancellationError()
+                        }
                     }
                 }
                 if let mutation {
