@@ -24,11 +24,26 @@ public extension BigSyncMutationPolicy {
     /// Call before opening every target Realm used by writers or the adapter.
     /// Undeclared records remain indivisible; models may declare independent
     /// fields or an epoch bundle without implementing reconciliation callbacks.
+    static func objectTypesWithRecordRebasing(
+        _ objectTypes: [ObjectBase.Type]
+    ) -> [ObjectBase.Type] {
+        var result = objectTypes
+        var existingNames = Set(objectTypes.map { $0.className() })
+        for type in BigSyncLocalRecordEvidence.objectTypes {
+            if existingNames.insert(type.className()).inserted {
+                result.append(type)
+            }
+        }
+        return result
+    }
+
     static func enableRecordRebasing(in configuration: inout Realm.Configuration) {
-        precondition(configuration.objectTypes != nil)
-        for type in BigSyncLocalRecordEvidence.objectTypes where
-            configuration.objectTypes?.contains(where: { $0.className() == type.className() }) != true {
-            configuration.objectTypes?.append(type)
+        guard let currentTypes = configuration.objectTypes else {
+            preconditionFailure("enableRecordRebasing requires explicit objectTypes")
+        }
+        let updatedTypes = objectTypesWithRecordRebasing(currentTypes)
+        if updatedTypes.count != currentTypes.count {
+            configuration.objectTypes = updatedTypes
         }
     }
 }
@@ -150,18 +165,27 @@ enum BigSyncRecordFingerprint {
     ]
 
     static func properties(of object: Object) -> [Property] {
-        let skipped = (object as? SyncSkippablePropertiesModel)?
-            .skipSyncingProperties() ?? []
-        return object.objectSchema.properties.filter {
-            $0.name != object.objectSchema.primaryKeyProperty?.name
+        let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
+        return properties(of: object, schema: object.objectSchema, skipped: skipped)
+    }
+
+    static func properties(of object: Object, schema: ObjectSchema, skipped: Set<String>) -> [Property] {
+        let primaryKeyName = schema.primaryKeyProperty?.name
+        let metadataFields = BigSyncRecordLifecycle.metadataFields(for: object)
+        return schema.properties.filter {
+            $0.name != primaryKeyName
                 && $0.type != .linkingObjects
                 && !skipped.contains($0.name)
-                && !BigSyncRecordLifecycle.metadataFields(for: object).contains($0.name)
+                && !metadataFields.contains($0.name)
         }
     }
 
     static func supports(_ object: Object) -> Bool {
-        properties(of: object).allSatisfy {
+        supports(properties: properties(of: object))
+    }
+
+    static func supports(properties: [Property]) -> Bool {
+        properties.allSatisfy {
             switch $0.type {
             case .int, .bool, .float, .double, .string, .date, .data, .UUID:
                 true

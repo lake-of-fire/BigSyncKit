@@ -194,7 +194,8 @@ struct BigSyncCompiledRecordContract: Sendable {
 
     private struct CacheKey: Hashable {
         let typeIdentifier: ObjectIdentifier
-        let skippedProperties: [String]
+        let skippedProperties: Set<String>
+        let stringIntegers: Set<String>
     }
 
     private final class Cache: @unchecked Sendable {
@@ -204,36 +205,54 @@ struct BigSyncCompiledRecordContract: Sendable {
     private static let cache = Cache()
 
     static func compile(_ type: Object.Type) throws -> Self? {
-        guard let provider = type as? BigSyncRecordContractProviding.Type else {
+        guard type is BigSyncRecordContractProviding.Type else {
             return nil
         }
         return try compile(type.init())
     }
 
     static func compile(_ object: Object) throws -> Self? {
+        try compile(object, validatingFields: false)
+    }
+
+    fileprivate static func compile(_ object: Object, validatingFields: Bool) throws -> Self? {
         let objectType = type(of: object)
         guard let provider = objectType as? BigSyncRecordContractProviding.Type else {
             return nil
         }
         let contract = provider.bigSyncRecordContract
-        let skipped = ((object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []).sorted()
-        let key = CacheKey(typeIdentifier: ObjectIdentifier(objectType), skippedProperties: skipped)
-        if let cached = cache.lock.withLock({ cache.entries[key] }),
-           cached.declaration == contract {
-            return cached
+        let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
+        let stringIntegers = (objectType as? BigSyncStringEncodedIntegerModel.Type)?
+            .bigSyncStringEncodedIntegerPropertyNames ?? []
+        let key = CacheKey(typeIdentifier: ObjectIdentifier(objectType),
+                           skippedProperties: skipped, stringIntegers: stringIntegers)
+        let cached = cache.lock.withLock { cache.entries[key] }.flatMap {
+            $0.declaration == contract ? $0 : nil
         }
-        let compiled = try compileUncached(object, provider: provider, contract: contract)
+        if !validatingFields, let cached { return cached }
+
+        // Configuration validation must check field support even on a cache hit.
+        let schema = object.objectSchema
+        let properties = BigSyncRecordFingerprint.properties(of: object, schema: schema, skipped: skipped)
+        if validatingFields && !BigSyncRecordFingerprint.supports(properties: properties) {
+            throw BigSyncRecordContractError.invalidDeclaration(schema.className)
+        }
+        if let cached { return cached }
+        let compiled = try compileUncached(
+            object, schema: schema, fields: Set(properties.map(\.name)), key: key, contract: contract
+        )
         cache.lock.withLock { cache.entries[key] = compiled }
         return compiled
     }
 
     private static func compileUncached(
         _ object: Object,
-        provider: BigSyncRecordContractProviding.Type,
+        schema: ObjectSchema,
+        fields: Set<String>,
+        key: CacheKey,
         contract: BigSyncRecordContract
     ) throws -> Self {
-        let name = object.objectSchema.className
-        let fields = Set(BigSyncRecordFingerprint.properties(of: object).map(\.name))
+        let name = schema.className
         guard contract.policy != .disabled,
               contract.semanticMetadataFields.isSubset(of: BigSyncRecordFingerprint.metadata),
               !contract.semanticMetadataFields.contains("modifiedAt"),
@@ -265,13 +284,13 @@ struct BigSyncCompiledRecordContract: Sendable {
         if contract.deletion == .versionedNote {
             guard object is ChangeMetadataRecordable, fields.contains("isDeleted"),
                   contract.preserveConflictingFields == ["text"],
-                  let text = object.objectSchema.properties.first(where: { $0.name == "text" }),
+                  let text = schema.properties.first(where: { $0.name == "text" }),
                   text.type == .string, !text.isOptional, !text.isArray, !text.isMap, !text.isSet else {
                 throw BigSyncRecordContractError.invalidDeclaration(name)
             }
         }
         if !contract.preserveConflictingFields.isEmpty {
-            guard object.objectSchema.primaryKeyProperty?.type == .UUID,
+            guard schema.primaryKeyProperty?.type == .UUID,
                   contract.policy == .independentFields,
                   contract.deletion != .retained else {
                 throw BigSyncRecordContractError.invalidDeclaration(name)
@@ -290,9 +309,8 @@ struct BigSyncCompiledRecordContract: Sendable {
         for group in contract.atomicFieldGroups.map({ $0.sorted() }).sorted(by: {
             $0.lexicographicallyPrecedes($1)
         }) { contractBodyParts += ["group"] + group }
-        let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
-        let stringIntegers = (type(of: object) as? BigSyncStringEncodedIntegerModel.Type)?
-            .bigSyncStringEncodedIntegerPropertyNames ?? []
+        let properties = schema.properties.sorted { $0.name < $1.name }
+        let hasSkippedProperties = properties.contains { key.skippedProperties.contains($0.name) }
         // Exclude local-only skipped properties from the contract signature so
         // adding or evolving unsynced local fields does not invalidate existing
         // CloudKit comparison baselines on upgrade. Keep `"bigsync-record-contract-v2"`
@@ -305,26 +323,38 @@ struct BigSyncCompiledRecordContract: Sendable {
             includeSkippedFlag: Bool,
             deletion: BigSyncRecordDeletionBehavior
         ) -> String {
-            var allParts = [versionPrefix, name, deletion.rawValue] + contractBodyParts
-            for property in object.objectSchema.properties
-                .filter({ includeSkippedProperties || !skipped.contains($0.name) })
-                .sorted(by: { $0.name < $1.name }) {
-                allParts += [property.name, String(describing: property.type),
-                             String(property.isOptional), String(property.isArray),
-                             String(property.isSet), String(property.isMap)]
-                if includeSkippedFlag {
-                    allParts.append(String(skipped.contains(property.name)))
-                }
-                allParts.append(String(stringIntegers.contains(property.name)))
+            // Keep the released length-prefixed UTF-8 framing. Hash one buffer
+            // instead of allocating two Data values per component.
+            var bytes = Data()
+            func append(_ part: String) {
+                var size = UInt64(part.utf8.count).bigEndian
+                withUnsafeBytes(of: &size) { bytes.append(contentsOf: $0) }
+                bytes.append(contentsOf: part.utf8)
             }
-            var hash = SHA256()
-            for part in allParts {
-                let bytes = Data(part.utf8)
-                var size = UInt64(bytes.count).bigEndian
-                withUnsafeBytes(of: &size) { hash.update(data: Data($0)) }
-                hash.update(data: bytes)
+            append(versionPrefix)
+            append(name)
+            append(deletion.rawValue)
+            contractBodyParts.forEach(append)
+            for property in properties {
+                let skipped = key.skippedProperties.contains(property.name)
+                if skipped && !includeSkippedProperties { continue }
+                append(property.name)
+                append(String(describing: property.type))
+                append(String(property.isOptional))
+                append(String(property.isArray))
+                append(String(property.isSet))
+                append(String(property.isMap))
+                if includeSkippedFlag { append(String(skipped)) }
+                append(String(key.stringIntegers.contains(property.name)))
             }
-            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+            let digits = Array("0123456789abcdef".utf8)
+            var hex = [UInt8]()
+            hex.reserveCapacity(SHA256.Digest.byteCount * 2)
+            for byte in SHA256.hash(data: bytes) {
+                hex.append(digits[Int(byte >> 4)])
+                hex.append(digits[Int(byte & 15)])
+            }
+            return String(decoding: hex, as: UTF8.self)
         }
         func signatures(_ deletion: BigSyncRecordDeletionBehavior) -> [String] {
             func hash(_ version: String, skipped: Bool, flag: Bool) -> String {
@@ -332,11 +362,19 @@ struct BigSyncCompiledRecordContract: Sendable {
                               includeSkippedProperties: skipped, includeSkippedFlag: flag,
                               deletion: deletion)
             }
-            return [hash("v2", skipped: false, flag: true),
+            let v2Filtered = hash("v2", skipped: false, flag: true)
+            let v2NoFlag = hash("v2", skipped: false, flag: false)
+            let v1Filtered = hash("v1", skipped: false, flag: false)
+            if hasSkippedProperties {
+                return [
+                    v2Filtered,
                     hash("v2", skipped: true, flag: true),
-                    hash("v2", skipped: false, flag: false),
-                    hash("v1", skipped: false, flag: false),
-                    hash("v1", skipped: true, flag: false)]
+                    v2NoFlag,
+                    v1Filtered,
+                    hash("v1", skipped: true, flag: false),
+                ]
+            }
+            return [v2Filtered, v2NoFlag, v1Filtered]
         }
         let current = signatures(contract.deletion)
         let filteredSignature = current[0]
@@ -369,11 +407,7 @@ public extension BigSyncRecordContract {
                   BigSyncLocalRecordEvidence.objectTypes.allSatisfy({ names.contains($0.className()) }) else {
                 throw BigSyncRecordContractError.missingEvidenceSchema(type.className())
             }
-            let object = type.init()
-            guard BigSyncRecordFingerprint.supports(object) else {
-                throw BigSyncRecordContractError.invalidDeclaration(type.className())
-            }
-            _ = try BigSyncCompiledRecordContract.compile(object)
+            _ = try BigSyncCompiledRecordContract.compile(type.init(), validatingFields: true)
         }
     }
 }
