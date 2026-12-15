@@ -1,4 +1,7 @@
 import XCTest
+#if os(iOS)
+import UIKit
+#endif
 import CloudKit
 import CoreFoundation
 import CryptoKit
@@ -1187,6 +1190,17 @@ private actor ReevaluationHeldCompletion {
 }
 
 final class BigSyncKitTests: XCTestCase {
+#if os(iOS)
+    override func setUp() async throws {
+        try await super.setUp()
+        // The lightweight XCTest host skips Reader startup. Synchronization
+        // still needs a real UIKit assertion for each durable Realm write.
+        await MainActor.run {
+            BigSyncDurableWriteExecution.installApplicationPolicy(application: .shared)
+        }
+    }
+#endif
+
     func testAsyncGateReleasesEveryRegisteredWaiter() async {
         let gate = AsyncGate()
         addTeardownBlock { await gate.open() }
