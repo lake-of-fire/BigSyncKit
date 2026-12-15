@@ -53,7 +53,47 @@ private final class RebaseControl: Object, ChangeMetadataRecordable,
     @Persisted var isDeleted = false
 }
 
+@objc(RebaseIntegerTransportFixture)
+private final class RebaseIntegerTransportFixture: Object, BigSyncRecordContractProviding,
+    BigSyncStringEncodedIntegerModel {
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+    @Persisted(primaryKey: true) var id = ""
+    @Persisted var count = 0
+
+    @TaskLocal static var encodeAsString = false
+    static var bigSyncStringEncodedIntegerPropertyNames: Set<String> {
+        encodeAsString ? ["count"] : []
+    }
+    static var bigSyncRecordContract: BigSyncRecordContract {
+        .init(policy: .independentFields)
+    }
+}
+
 final class SyncRecordRebaseTests: XCTestCase {
+    func testContractCacheDistinguishesIntegerWireRepresentations() throws {
+        let row = RebaseIntegerTransportFixture()
+        let numeric = try XCTUnwrap(BigSyncCompiledRecordContract.compile(row))
+        let string = try RebaseIntegerTransportFixture.$encodeAsString.withValue(true) {
+            try XCTUnwrap(BigSyncCompiledRecordContract.compile(row))
+        }
+        XCTAssertFalse(string.acceptsBaselineSignature(numeric.signature))
+        XCTAssertFalse(numeric.acceptsBaselineSignature(string.signature))
+        XCTAssertEqual(try BigSyncCompiledRecordContract.compile(row)?.signature, numeric.signature)
+    }
+
+    func testEvidenceSchemaAssemblyPreservesOrderAndCompletesPartialRegistration() throws {
+        let original: [Object.Type] = [RebaseRow.self, BigSyncRecordBaseline.self, BigSyncPendingMutation.self]
+        let completed = BigSyncMutationPolicy.objectTypesWithRecordRebasing(original)
+        let names = completed.map { $0.className() }
+        XCTAssertEqual(Array(names.prefix(original.count)), original.map { $0.className() })
+        XCTAssertEqual(names.count, Set(names).count)
+        XCTAssertTrue(Set(BigSyncLocalRecordEvidence.classNames).isSubset(of: Set(names)))
+        var config = Realm.Configuration(objectTypes: completed)
+        let registered = try XCTUnwrap(config.objectTypes).map { $0.className() }
+        BigSyncMutationPolicy.enableRecordRebasing(in: &config)
+        XCTAssertEqual(try XCTUnwrap(config.objectTypes).map { $0.className() }, registered)
+    }
+
     @BigSyncBackgroundActor
     private lazy var realmFixtureOwner = RealmAdapterFixtureOwner(testCase: self)
 
