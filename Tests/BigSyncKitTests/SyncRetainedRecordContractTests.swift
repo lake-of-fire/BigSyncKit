@@ -741,8 +741,9 @@ final class SyncRetainedRecordContractTests: XCTestCase {
             resolved.isResolved = true
             realm.add(resolved)
             let stale = BigSyncRecordSubmission()
-            stale.id = "retired"
+            stale.recordName = "retired"
             stale.namespace = previous
+            stale.id = BigSyncRecordPayload.identity([previous, stale.recordName])
             realm.add(stale)
             var budget = BigSyncEvidenceBudget(context: context, limit: 42)
             try budget.admit(42, in: realm)
@@ -867,6 +868,47 @@ final class SyncRetainedRecordContractTests: XCTestCase {
         } catch BigSyncRecordContractError.evidenceCapacityExceeded {}
         XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).count, 1)
         XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 2)
+    }
+
+    @BigSyncBackgroundActor
+    func testMalformedSubmissionCannotBeRetiredAsAnObsoleteCandidate() async throws {
+        for wrongNamespace in [true, false] {
+            let (adapter, realm) = try await fixture()
+            let object = RetainedContractRow()
+            try realm.write {
+                realm.add(object)
+                object.refreshChangeMetadata(explicitlyModified: true)
+            }
+            try await adapter.didFinishImport()
+            let batch = try await adapter.prepareUploadBatch(limit: 1)
+            let name = try XCTUnwrap(batch.records.first?.recordID.recordName)
+            let row = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first)
+            let generation = row.generation
+            try realm.write {
+                let context = try XCTUnwrap(adapter.recordRebaseContext)
+                if wrongNamespace {
+                    row.namespace = context.preservationNamespace + "3:old"
+                } else {
+                    row.recordName = name + "-other"
+                }
+                row.comparisonRevision = "obsolete"
+                // An earlier sibling may have triggered historical cleanup
+                // before the damaged slot is reached in the window.
+                var budget = BigSyncEvidenceBudget(context: context)
+                try budget.admit(1, in: realm)
+                XCTAssertFalse(row.isInvalidated)
+            }
+            guard !row.isInvalidated else { return }
+            let identity = row.candidateIdentity
+            do {
+                _ = try await adapter.prepareUploadBatch(limit: 1)
+                XCTFail("Corrupt evidence must not be retired or sent")
+            } catch BigSyncRecordRebaseError.inconsistentReceipt(let rejected) {
+                XCTAssertEqual(rejected, name)
+            }
+            XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity, identity)
+            XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation, generation)
+        }
     }
 
     @BigSyncBackgroundActor

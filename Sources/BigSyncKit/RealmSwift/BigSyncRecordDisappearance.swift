@@ -101,9 +101,19 @@ extension RealmSwiftAdapter {
         type: Object.Type, context: BigSyncRecordRebaseContext,
         materializeAssets: Bool = false
     ) throws -> CKRecord {
-        guard submitted.namespace == context.namespace,
+        try validatedSubmission(submitted, recordID: recordID, type: type, context: context,
+                                materializeAssets: materializeAssets).record
+    }
+
+    /// Return the bytes and digests already read for validation so a replay
+    /// can hash its exact candidate without bridging the managed blob again.
+    func validatedSubmission(
+        _ submitted: BigSyncRecordSubmission, recordID: CKRecord.ID,
+        type: Object.Type, context: BigSyncRecordRebaseContext, materializeAssets: Bool
+    ) throws -> (record: CKRecord, fields: [String: Data], payload: Data) {
+        guard submitted.namespace.utf8.elementsEqual(context.namespace.utf8),
               submitted.id == BigSyncRecordPayload.identity([context.namespace, recordID.recordName]),
-              submitted.recordName == recordID.recordName,
+              submitted.recordName.utf8.elementsEqual(recordID.recordName.utf8),
               recordID.zoneID == recordZoneID,
               recordID.recordName.hasPrefix(type.className() + "."),
               !submitted.generation.isEmpty,
@@ -111,13 +121,14 @@ extension RealmSwiftAdapter {
               contract.acceptsBaselineSignature(submitted.schemaSignature) else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }
-        let record = try BigSyncRecordPayload.decode(submitted.payload,
+        let payload = submitted.payload
+        let record = try BigSyncRecordPayload.decode(payload,
             assetManager: materializeAssets ? persistentAssetManager : nil)
         guard record.recordID == recordID else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }
-        _ = try submitted.validatedFields(of: record, type: type, adapter: self)
-        return record
+        let fields = try submitted.validatedFields(of: record, type: type, adapter: self)
+        return (record, fields, payload)
     }
 
     /// Atomically invalidate the accepted CAS template and retire exactly the

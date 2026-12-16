@@ -23,23 +23,24 @@ struct BigSyncEvidenceBudget {
         self.limit = limit
     }
 
-    mutating func retire(_ submission: BigSyncRecordSubmission, in realm: Realm) {
-        precondition(realm.isInWriteTransaction && submission.namespace == context.namespace)
-        if let current = used { used = current - submission.payload.count }
-        realm.delete(submission)
-    }
-
     enum Admission {
-        case submission
+        case submission(replacing: BigSyncRecordSubmission? = nil)
         case conflict(replacingID: String?)
     }
 
     mutating func admit(_ additionalBytes: Int, in realm: Realm,
-                        as admission: Admission = .submission) throws {
+                        as admission: Admission = .submission()) throws {
         precondition(realm.isInWriteTransaction && additionalBytes >= 0)
         // Only submissions share a running total. Conflict admission owns
         // a fresh budget and must always check the current archive count.
         if case .conflict = admission { precondition(used == nil) }
+        var replacedBytes = 0
+        if case let .submission(previous?) = admission {
+            guard previous.namespace.utf8.elementsEqual(context.namespace.utf8) else {
+                throw BigSyncRecordRebaseError.inconsistentReceipt(previous.recordName)
+            }
+            replacedBytes = previous.payload.count
+        }
         var replacementAllowance = 0
         if used == nil {
             var total = 0
@@ -47,9 +48,11 @@ struct BigSyncEvidenceBudget {
             for row in realm.objects(BigSyncRecordSubmission.self) {
                 if row.namespace == context.namespace {
                     total += row.payload.count
-                } else if context.ownsArchive(namespace: row.namespace) {
-                    // Obsolete transport authority. Conflict archives remain
-                    // exportable even after a restore rotates the binding.
+                } else if context.ownsArchive(namespace: row.namespace),
+                          row.id == BigSyncRecordPayload.identity([row.namespace, row.recordName]) {
+                    // Only sweep a verified historical slot. Damaged metadata
+                    // could otherwise hide an active submission from a later
+                    // sibling in this same write.
                     retired.append(row)
                 }
             }
@@ -79,9 +82,12 @@ struct BigSyncEvidenceBudget {
             }
             used = total
         }
-        guard let current = used, additionalBytes <= max(replacementAllowance, limit - current) else {
+        // Reserve the net size before changing the old candidate. On a
+        // miss, subsequent siblings still see the original archive total.
+        guard let current = used, replacedBytes <= current,
+              additionalBytes <= max(replacementAllowance, limit - (current - replacedBytes)) else {
             throw BigSyncRecordContractError.evidenceCapacityExceeded
         }
-        used = current + additionalBytes
+        used = current - replacedBytes + additionalBytes
     }
 }

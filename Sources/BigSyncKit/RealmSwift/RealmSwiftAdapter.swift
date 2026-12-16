@@ -612,6 +612,8 @@ public final class RealmSwiftAdapter:
     var _testBeforePendingRelationshipTrackingWrite:
         (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
     var _testEvidenceByteLimit: Int?
+    var _testAfterDeletionCandidateSelection:
+        (@BigSyncBackgroundActor @Sendable () throws -> Void)?
     var _testAfterUploadPreparationIdentityValidation:
         (@BigSyncBackgroundActor @Sendable () throws -> Void)?
     var _testAfterUploadComparisonWrite:
@@ -9837,10 +9839,11 @@ public final class RealmSwiftAdapter:
             let targetSnapshot = provider.targetReaderRealmPerSchemaName[entity.entityType]
                 .map { committedRealmReadSnapshot(in: $0) }
             guard syncedEntityIsEligibleForActiveAccount(entity, targetReadSnapshot: targetSnapshot),
+                  trackingMutationIsEligibleForActiveTransport(entity),
                   let generation = entity.pendingGeneration,
-                  preparedGenerationIsEligibleForActiveTransport(
+                  scopedTargetGenerationIsEligibleForActiveTransport(
                     recordName: entity.identifier, entityType: entity.entityType, generation: generation,
-                    trackingReadSnapshot: selection, targetReadSnapshot: targetSnapshot) else { return nil }
+                    targetReadSnapshot: targetSnapshot) else { return nil }
             return DeletionCandidate(identifier: entity.identifier, entityType: entity.entityType,
                                      generation: generation)
         }
@@ -9848,7 +9851,14 @@ public final class RealmSwiftAdapter:
         for index in 0..<entities.count {
             try validatePreparationOwner()
             if deletions.count >= limit { break }
-            guard let candidate = try candidate(at: index) else { continue }
+            let selected = try candidate(at: index)
+            // Refreshing the target can synchronously cancel and restart
+            // sync. Do not let evidence repair adopt the replacement owner.
+#if DEBUG
+            try _testAfterDeletionCandidateSelection?()
+#endif
+            try validatePreparationOwner()
+            guard let candidate = selected else { continue }
             let recordID = CKRecord.ID(recordName: candidate.identifier, zoneID: zoneID)
             if let type = realmObjectClass(name: candidate.entityType),
                type is BigSyncRecordContractProviding.Type,
