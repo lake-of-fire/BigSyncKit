@@ -1998,6 +1998,17 @@ public final class RealmSwiftAdapter:
         ) else {
             return false
         }
+        return scopedTargetGenerationIsEligibleForActiveTransport(
+            recordName: recordName, entityType: entityType, generation: generation,
+            targetReadSnapshot: targetReadSnapshot
+        )
+    }
+
+    @BigSyncBackgroundActor
+    private func scopedTargetGenerationIsEligibleForActiveTransport(
+        recordName: String, entityType: String, generation: String,
+        targetReadSnapshot: Realm?
+    ) -> Bool {
         // For unscoped models, the tracking row already carries every
         // transport fence needed to acknowledge this prepared generation.
         // The target journal may legitimately have advanced while CloudKit
@@ -2014,10 +2025,7 @@ public final class RealmSwiftAdapter:
         guard let mutation = targetReadRealm.object(
             ofType: BigSyncPendingMutation.self,
             forPrimaryKey: recordName
-        ) else {
-            return false
-        }
-        guard mutation.generation == generation else {
+        ), mutation.entityType == entityType, mutation.generation == generation else {
             return false
         }
         return pendingMutationIsEligibleForActiveTransport(mutation)
@@ -2039,10 +2047,9 @@ public final class RealmSwiftAdapter:
             targetSnapshot = committedRealmReadSnapshot(in: target)
             targetReadSnapshots[entityType] = targetSnapshot
         }
-        if targetSnapshot.schema.objectSchema.contains(where: {
-            $0.className == BigSyncPendingMutation.className()
-        }), let mutation = targetSnapshot.object(ofType: BigSyncPendingMutation.self,
-                                                 forPrimaryKey: recordName),
+        if BigSyncRealmConfiguration.facts(for: targetSnapshot).hasJournal,
+           let mutation = targetSnapshot.object(ofType: BigSyncPendingMutation.self,
+                                                forPrimaryKey: recordName),
            mutation.generation != generation {
             return false
         }
@@ -6806,12 +6813,14 @@ public final class RealmSwiftAdapter:
             guard !recordIsBlocked(entityIdentifier, entityType: syncedEntity.entityType,
                 targetReadSnapshot: targetSnapshot) else { return }
             let generation = syncedEntity.pendingGeneration
+            // The selected row already supplies the tracking generation and
+            // binding from this frozen cut. Only scoped models need a target
+            // journal lookup before serializing the record.
             if let generation,
-               !preparedGenerationIsEligibleForActiveTransport(
+               !scopedTargetGenerationIsEligibleForActiveTransport(
                     recordName: entityIdentifier,
                     entityType: syncedEntity.entityType,
                     generation: generation,
-                    trackingReadSnapshot: trackingSnapshot,
                     targetReadSnapshot: targetSnapshot
                ) {
                 return
@@ -6962,28 +6971,24 @@ public final class RealmSwiftAdapter:
             guard recordRebaseContext != nil else {
                 throw BigSyncRecordContractError.invalidDeclaration(object.objectSchema.className)
             }
-            let template: CKRecord
+            var template = record
             if targetZoneID == nil,
-               let base = object.realm?.object(ofType: BigSyncRecordBaseline.self,
-                    forPrimaryKey: syncedEntity.identifier),
-               base.namespace == recordRebaseContext?.namespace, !base.isComparisonInvalidated,
-               let systemFields = base.acceptedSystemFields {
-                template = try BigSyncRecordPayload.record(systemFields: systemFields)
-                guard template.recordID == record.recordID,
-                      template.recordType == record.recordType,
-                      template.recordChangeTag == base.serverChangeTag else {
-                    throw BigSyncRecordRebaseError.inconsistentReceipt(syncedEntity.identifier)
+               let base = targetSnapshot?.object(ofType: BigSyncRecordBaseline.self,
+                    forPrimaryKey: syncedEntity.identifier) {
+                if base.isComparisonInvalidated {
+                    // Target disposition committed before the tracking cache may
+                    // have been reset. An old encodedRecord is not recreation CAS
+                    // authority, including after restart.
+                    template = CKRecord(recordType: record.recordType, recordID: record.recordID)
+                } else if base.namespace == recordRebaseContext?.namespace,
+                          let systemFields = base.acceptedSystemFields {
+                    template = try BigSyncRecordPayload.record(systemFields: systemFields)
+                    guard template.recordID == record.recordID,
+                          template.recordType == record.recordType,
+                          template.recordChangeTag == base.serverChangeTag else {
+                        throw BigSyncRecordRebaseError.inconsistentReceipt(syncedEntity.identifier)
+                    }
                 }
-            } else if targetZoneID == nil,
-                      let base = object.realm?.object(ofType: BigSyncRecordBaseline.self,
-                          forPrimaryKey: syncedEntity.identifier),
-                      base.isComparisonInvalidated {
-                // Target disposition committed before the tracking cache may
-                // have been reset. An old encodedRecord is not recreation CAS
-                // authority, including after restart.
-                template = CKRecord(recordType: record.recordType, recordID: record.recordID)
-            } else {
-                template = record
             }
             return try BigSyncRecordPayload.record(from: object, recordID: record.recordID,
                 template: template, assetManager: forceDataTypeInsteadOfAsset ? nil : persistentAssetManager)
@@ -12573,9 +12578,9 @@ extension RealmSwiftAdapter {
             guard let selected = committedConflictArchive(id, namespace: context.namespace, in: realm)
             else { continue }
             try validateConflictAuthority()
-            try selected.validate(reviewedSnapshot)
             let name = selected.name, typeName = selected.entity
-            let incoming = try selected.records(zone: recordZoneID, assetManager: persistentAssetManager).incoming
+            let incoming = try selected.incomingRecord(zone: recordZoneID,
+                reviewedSnapshot: reviewedSnapshot, assetManager: persistentAssetManager)
 #if DEBUG
             try await _testBeforeRecordConflictDecisionWrite?()
 #endif
@@ -12602,11 +12607,13 @@ extension RealmSwiftAdapter {
                 try (type as? BigSyncInboundSemanticRecordValidating.Type)?.validateInboundSemanticRecord(incoming)
                 try (type as? BigSyncInboundSemanticReplacementValidating.Type)?
                     .validateInboundSemanticReplacement(incoming, existingObject: object)
-                let currentRecord = try BigSyncRecordPayload.record(from: object, recordID: incoming.recordID)
-                let lifetimes = conflictLifetimes(local: currentRecord, incoming: incoming,
-                    policy: contract.declaration.policy)
-                if let required = try requiredLifecycleChoice(lifetimes: lifetimes), required != choice {
-                    throw BigSyncRecordContractError.staleConflict
+                // Only the current scalar lifetime participates in this check.
+                // Avoid rebuilding every collection and attachment in the write.
+                if case let .lifetimeBundle(field, _) = contract.declaration.policy {
+                    let value = object[field]
+                    let lifetime = (value as? UUID)?.uuidString ?? (value as? String)
+                    let required = try requiredLifecycleChoice(lifetimes: (lifetime, incoming[field] as? String))
+                    if let required, required != choice { throw BigSyncRecordContractError.staleConflict }
                 }
                 let local = try BigSyncRecordFingerprint.fields(of: object)
                 let decoded = try decodedComparisonObject(incoming, type: type)
@@ -12659,6 +12666,7 @@ extension RealmSwiftAdapter: CurrentMutationValidatingAdapter {
         // retired the submission entirely while account validation waited.
         guard !recordIsBlocked(name, entityType: entity, targetReadSnapshot: snapshot),
               let mutation = snapshot.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
+              mutation.entityType == entity,
               pendingMutationIsEligibleForActiveTransport(mutation),
               let submitted = matchingSubmission(recordName: name, context: context, in: snapshot),
               submitted.generation == item.generation,
@@ -12902,9 +12910,8 @@ extension RealmSwiftAdapter {
             guard let selected = committedConflictArchive(conflictID, namespace: context.namespace, in: realm)
             else { continue }
             try validateConflictAuthority()
-            try selected.validate(reviewedSnapshot)
             let name = selected.name, typeName = selected.entity
-            let record = try selected.records(zone: recordZoneID).incoming
+            let record = try selected.incomingRecord(zone: recordZoneID, reviewedSnapshot: reviewedSnapshot)
             try await writeTargetRealmPreservingEvidenceCache(realm) {
                 try validateConflictAuthority()
                 guard recordRebaseContext == context else { throw CancellationError() }

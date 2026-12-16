@@ -57,26 +57,35 @@ enum BigSyncConflictReview {
             return Data(hash.finalize())
         }
 
-        func validate(_ review: BigSyncRecordConflictSnapshot?) throws {
-            guard let review else { return }
-            guard review.id == id, review.generation == generation,
-                  review.recordName.utf8.elementsEqual(name.utf8), review.entityType == entity,
-                  review.evidenceDigest == evidenceDigest else {
+        private func checked(_ record: CKRecord, zone: CKRecordZone.ID) throws -> CKRecord {
+            guard record.recordID.zoneID == zone, record.recordType == entity,
+                  record.recordID.recordName.utf8.elementsEqual(name.utf8) else {
                 throw BigSyncRecordContractError.staleConflict
             }
+            return record
         }
 
-        func records(zone: CKRecordZone.ID, assetManager: PersistentAssetManager? = nil) throws
-            -> (local: CKRecord, incoming: CKRecord) {
-            let local = try BigSyncRecordPayload.decode(localPayload)
-            let incoming = try BigSyncRecordPayload.decode(incomingPayload, assetManager: assetManager)
-            for record in [local, incoming] {
-                guard record.recordID.zoneID == zone, record.recordType == entity,
-                      record.recordID.recordName.utf8.elementsEqual(name.utf8) else {
+        func records(zone: CKRecordZone.ID) throws -> (local: CKRecord, incoming: CKRecord) {
+            let local = try checked(BigSyncRecordPayload.decode(localPayload), zone: zone)
+            let incoming = try checked(BigSyncRecordPayload.decode(incomingPayload), zone: zone)
+            return (local, incoming)
+        }
+
+        func incomingRecord(zone: CKRecordZone.ID, reviewedSnapshot: BigSyncRecordConflictSnapshot?,
+                            assetManager: PersistentAssetManager? = nil) throws -> CKRecord {
+            if let review = reviewedSnapshot {
+                // Preview validated both identities and their common zone.
+                // A digest of both unchanged archives plus the incoming zone
+                // check below avoids unarchiving the local record a second time.
+                guard review.id == id, review.generation == generation,
+                      review.recordName.utf8.elementsEqual(name.utf8), review.entityType == entity,
+                      review.evidenceDigest == evidenceDigest else {
                     throw BigSyncRecordContractError.staleConflict
                 }
+            } else {
+                _ = try checked(BigSyncRecordPayload.decode(localPayload), zone: zone)
             }
-            return (local, incoming)
+            return try checked(BigSyncRecordPayload.decode(incomingPayload, assetManager: assetManager), zone: zone)
         }
 
         func matches(_ row: BigSyncRecordConflict) -> Bool {
@@ -95,12 +104,15 @@ enum BigSyncConflictReview {
     }
 
     static func currentRows(in realm: Realm, namespace: String) -> [BigSyncRecordConflict] {
-        var rows = [String: BigSyncRecordConflict]()
+        // Realm record names use byte identity. Swift String equality would
+        // merge damaged archive keys with canonically equivalent spellings.
+        var rows = [Data: BigSyncRecordConflict]()
         for row in realm.objects(BigSyncRecordConflict.self).where({
             $0.namespace == namespace && !$0.isResolved && !$0.isPreservationReceipt
         }) {
-            if let existing = rows[row.recordName], !precedes(existing, row) { continue }
-            rows[row.recordName] = row
+            let key = Data(row.recordName.utf8)
+            if let existing = rows[key], !precedes(existing, row) { continue }
+            rows[key] = row
         }
         return Array(rows.values)
     }
@@ -193,11 +205,12 @@ extension RealmSwiftAdapter {
     private func preview(_ row: BigSyncRecordConflict) throws -> BigSyncRecordConflictSnapshot {
         let archive = BigSyncConflictReview.Archive(row)
         let (local, incoming) = try archive.records(zone: recordZoneID)
-        let type = realmObjectClass(name: row.entityType)
+        let type = realmObjectClass(name: archive.entity)
         let policy = type.flatMap { $0 as? BigSyncRecordContractProviding.Type }?.bigSyncRecordContract.policy
         let lifetimes = conflictLifetimes(local: local, incoming: incoming, policy: policy)
-        return .init(evidenceDigest: archive.evidenceDigest, id: row.id, recordName: row.recordName, entityType: row.entityType,
-            reason: row.reason, generation: row.generation, createdAt: row.createdAt,
+        return .init(evidenceDigest: archive.evidenceDigest, id: archive.id,
+            recordName: archive.name, entityType: archive.entity,
+            reason: row.reason, generation: archive.generation, createdAt: row.createdAt,
             localText: local["text"] as? String, incomingText: incoming["text"] as? String,
             localTitle: local["title"] as? String, incomingTitle: incoming["title"] as? String,
             localDetails: BigSyncConflictReview.details(local),
@@ -211,7 +224,7 @@ extension RealmSwiftAdapter {
     @BigSyncBackgroundActor
     public func unresolvedRecordConflicts() throws -> [BigSyncRecordConflictSnapshot] {
         guard recordRebaseContext != nil else { return [] }
-        return try conflictReviews(allowUnreadable: false).conflicts
+        return try conflictReviews(allowUnreadable: false).conflicts.sorted { $0.id < $1.id }
     }
 
     /// A damaged archive must not block the export of its raw bytes or
@@ -234,7 +247,9 @@ extension RealmSwiftAdapter {
                 where seen.insert(row.id).inserted {
                 try Task.checkCancellation()
                 do {
-                    result.append(try preview(row))
+                    // Bound temporary NSKeyedUnarchiver and CloudKit objects
+                    // even during a full review of a legacy oversized archive.
+                    result.append(try autoreleasepool { try preview(row) })
                 } catch {
                     guard allowUnreadable, !(error is CancellationError) else { throw error }
                     unreadableCount += 1
@@ -243,7 +258,7 @@ extension RealmSwiftAdapter {
         }
         try Task.checkCancellation()
         guard realmProvider === provider, recordRebaseContext == context else { throw CancellationError() }
-        return (result.sorted { $0.id < $1.id }, unreadableCount)
+        return (result, unreadableCount)
     }
 
     @BigSyncBackgroundActor

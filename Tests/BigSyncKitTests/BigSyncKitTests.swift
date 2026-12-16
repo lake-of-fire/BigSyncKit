@@ -5197,6 +5197,46 @@ final class BigSyncKitTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testScopedUploadRequiresJournalEntityTypeToMatchPreparedRecord() async throws {
+        let entityType = BigSyncTrackedObject.className()
+        let fixture = try await makeRealmAdapterFixture(
+            accountScopePropertyByClassName: [entityType: "cloudKitAccountScopeIdentifier"]
+        )
+        try await fixture.adapter.activateAccountScope("account-a")
+        let object = BigSyncTrackedObject(
+            id: "scoped-upload",
+            createdAt: Date(),
+            modifiedAt: Date(),
+            explicitlyModifiedAt: nil
+        )
+        object.cloudKitAccountScopeIdentifier = "account-a"
+        try fixture.targetRealm.write {
+            fixture.targetRealm.add(object)
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        _ = try await fixture.adapter._test_forwardPendingMutations(in: fixture.targetRealm)
+        let recordName = entityType + "." + object.id
+        let tracked = try XCTUnwrap(fixture.persistenceRealm.object(
+            ofType: SyncedEntity.self, forPrimaryKey: recordName
+        ))
+        let pending = try XCTUnwrap(fixture.targetRealm.object(
+            ofType: BigSyncPendingMutation.self, forPrimaryKey: recordName
+        ))
+        XCTAssertEqual(tracked.pendingGeneration, pending.generation)
+
+        let healthy = try await fixture.adapter.prepareUploadBatch(limit: 1)
+        XCTAssertEqual(healthy.records.map(\.recordID.recordName), [recordName])
+
+        try fixture.targetRealm.write {
+            pending.entityType = "UnknownUnscopedEntity"
+            pending.accountScopeIdentifier = "account-b"
+        }
+        let rejected = try await fixture.adapter.prepareUploadBatch(limit: 1)
+        XCTAssertTrue(rejected.records.isEmpty)
+        XCTAssertEqual(tracked.pendingGeneration, pending.generation)
+    }
+
+    @BigSyncBackgroundActor
     func testInboundRecordWithForeignAccountScopeIsRejected()
     async throws {
         let fixture = try await makeRealmAdapterFixture(

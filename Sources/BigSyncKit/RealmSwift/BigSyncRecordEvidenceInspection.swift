@@ -299,8 +299,12 @@ extension RealmSwiftAdapter {
             // Staged V1 and journal V2 are legitimate until V1 is resolved.
         }
         result.resolvedPreservationReceiptCount = realm.objects(BigSyncRecordConflict.self)
-            .filter { $0.namespace == context.namespace && $0.isResolved && $0.isPreservationReceipt
-                && registeredContracts[$0.entityType] != nil }.count
+            .where { $0.isResolved && $0.isPreservationReceipt }
+            .reduce(into: 0) { count, row in
+                if row.namespace == context.namespace, registeredContracts[row.entityType] != nil {
+                    count += 1
+                }
+            }
         return result
     }
 }

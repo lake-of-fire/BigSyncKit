@@ -1,4 +1,5 @@
 import CloudKit
+import CryptoKit
 import Foundation
 import Logging
 import RealmSwift
@@ -54,6 +55,76 @@ private final class UnicodeLegacyMapTransportRow: Object, ChangeMetadataRecordab
 }
 
 final class UnicodeStringTransportTests: XCTestCase {
+    func testStreamedFingerprintsMatchReleasedLengthFraming() throws {
+        func framed(_ parts: [Data]) -> Data {
+            var bytes = Data()
+            for part in parts {
+                var length = UInt64(part.count).bigEndian
+                withUnsafeBytes(of: &length) { bytes.append(contentsOf: $0) }
+                bytes.append(part)
+            }
+            return Data(SHA256.hash(data: bytes))
+        }
+        func string(_ text: String) -> Data { framed([Data([1]), Data(text.utf8)]) }
+
+        let parts = ["", "e\u{301}", "猫", String(repeating: "A", count: 1_000)]
+        let expectedIdentity = framed(parts.map { Data($0.utf8) }).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(BigSyncRecordPayload.identity(parts), expectedIdentity)
+        let row = UnicodeStringTransportRow()
+        let empty = try BigSyncRecordFingerprint.fields(of: row)
+        for key in ["tags", "names", "translations"] { XCTAssertEqual(empty[key], framed([])) }
+        XCTAssertEqual(empty["enabled"], framed([Data([1]), Data([1])]))
+        XCTAssertEqual(empty["isDeleted"], framed([Data([1]), Data([0])]))
+        row.scalar = ""
+        row.names.append(objectsIn: ["e\u{301}", "é", "", "é"])
+        row.tags.insert("犬")
+        row.tags.insert("猫")
+        row.translations["b"] = "二"
+        row.translations["a"] = "一"
+        let fields = try BigSyncRecordFingerprint.fields(of: row)
+        XCTAssertEqual(fields["scalar"], string(""))
+        XCTAssertEqual(fields["names"], framed(["e\u{301}", "é", "", "é"].map(string)))
+        XCTAssertEqual(fields["tags"], framed(["犬", "猫"].map(string).sorted {
+            $0.lexicographicallyPrecedes($1)
+        }))
+        XCTAssertEqual(fields["translations"], framed([
+            Data("a".utf8), string("一"), Data("b".utf8), string("二")
+        ]))
+    }
+
+    @BigSyncBackgroundActor
+    func testManagedRecordFingerprintBenchmark() async throws {
+        guard ProcessInfo.processInfo.environment["BIGSYNC_RUN_MUTATION_BENCHMARK"] == "1" else {
+            throw XCTSkip("Set BIGSYNC_RUN_MUTATION_BENCHMARK=1 to measure managed record fingerprints.")
+        }
+        try await withFixture { _, configuration in
+            let realm = try await Realm(configuration: configuration, actor: RealmBackgroundActor.shared)
+            let row = UnicodeStringTransportRow()
+            try realm.write { realm.add(row) }
+            for count in [0, 256] {
+                try realm.write {
+                    for index in 0..<count {
+                        let value = "語-\(index)"
+                        row.names.append(value)
+                        row.tags.insert(value)
+                        row.translations[value] = "translation-\(index)"
+                    }
+                }
+                let frozen = row.freeze()
+                let expected = try BigSyncRecordFingerprint.fields(of: frozen)
+                let repetitions = count == 0 ? 500 : 30
+                var observed = [String: Data]()
+                let start = DispatchTime.now().uptimeNanoseconds
+                for _ in 0..<repetitions {
+                    observed = try autoreleasepool { try BigSyncRecordFingerprint.fields(of: frozen) }
+                }
+                let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                XCTAssertEqual(observed, expected)
+                print("BigSync frozen fingerprints members_per_collection=\(count) "
+                    + "iterations=\(repetitions) ns_per_record=\(elapsed / UInt64(repetitions))")
+            }
+        }
+    }
 
     @BigSyncBackgroundActor
     func testPrimitiveMapKeyReplacementAndCardinalityUseStoredByteIdentity() async throws {

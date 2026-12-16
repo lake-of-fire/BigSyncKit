@@ -185,11 +185,12 @@ struct BigSyncRecordPayload: Codable {
 
     static func identity(_ parts: [String]) -> String {
         var hash = SHA256()
-        for part in parts {
-            let bytes = Data(part.utf8)
-            var size = UInt64(bytes.count).bigEndian
-            withUnsafeBytes(of: &size) { hash.update(data: Data($0)) }
-            hash.update(data: bytes)
+        for var part in parts {
+            part.withUTF8 { bytes in
+                var size = UInt64(bytes.count).bigEndian
+                withUnsafeBytes(of: &size) { hash.update(bufferPointer: $0) }
+                if !bytes.isEmpty { hash.update(bufferPointer: UnsafeRawBufferPointer(bytes)) }
+            }
         }
         var result = [UInt8]()
         result.reserveCapacity(SHA256.Digest.byteCount * 2)
@@ -209,15 +210,18 @@ extension BigSyncRecordPayload {
         from object: Object, recordID: CKRecord.ID, template: CKRecord? = nil,
         assetManager: PersistentAssetManager? = nil
     ) throws -> CKRecord {
-        let record = template ?? CKRecord(recordType: object.objectSchema.className, recordID: recordID)
-        guard record.recordID == recordID, record.recordType == object.objectSchema.className else {
+        let schema = object.objectSchema
+        let record = template ?? CKRecord(recordType: schema.className, recordID: recordID)
+        guard record.recordID == recordID, record.recordType == schema.className else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }
         let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
         // Preflight before altering a supplied template or staging assets.
         // The existing Swift dictionary wire boundary cannot retain keys that
         // differ only by canonical Unicode spelling.
-        for property in object.objectSchema.properties where property.isMap && !skipped.contains(property.name) {
+        let properties = schema.properties
+        let primaryKey = schema.primaryKeyProperty?.name
+        for property in properties where property.isMap && !skipped.contains(property.name) {
             guard BigSyncStringIdentity.realmMapKeysAreUnambiguous(object[property.name]) else {
                 throw BigSyncRecordRebaseError.unsupportedField(property.name)
             }
@@ -225,9 +229,9 @@ extension BigSyncRecordPayload {
         let stringIntegers = (type(of: object) as? BigSyncStringEncodedIntegerModel.Type)?
             .bigSyncStringEncodedIntegerPropertyNames ?? []
         let clearedContext = BigSyncRecordLifecycle.noteContextToClear(object)
-        for property in object.objectSchema.properties {
+        for property in properties {
             let key = property.name
-            guard key != object.objectSchema.primaryKeyProperty?.name,
+            guard key != primaryKey,
                   property.type != .linkingObjects else { continue }
             guard !skipped.contains(key), !clearedContext.contains(key) else { record[key] = nil; continue }
             // Also covers pre-upgrade deletes and full zone replacement.

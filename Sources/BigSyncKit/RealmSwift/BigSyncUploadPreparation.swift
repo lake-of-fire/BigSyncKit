@@ -132,6 +132,7 @@ extension RealmSwiftAdapter {
         let store = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
         guard !store.isBlocked(recordName: name),
               let pending = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
+              pending.entityType == record.recordType,
               pendingMutationIsEligibleForActiveTransport(pending),
               pending.generation == generation,
               let object = realm.object(ofType: type, forPrimaryKey: objectID),

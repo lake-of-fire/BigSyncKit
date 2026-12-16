@@ -654,6 +654,36 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testReviewKeepsByteDistinctRecordNamesAndRejectsChangedLocalEvidence() async throws {
+        let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
+        let row = try XCTUnwrap(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: old.id))
+        let names = ["RetainedContractRow.é", "RetainedContractRow.e\u{301}"]
+        try realm.write {
+            for (index, name) in names.enumerated() {
+                let sibling = BigSyncRecordConflict(value: row)
+                sibling.id = "other-\(index)"
+                sibling.recordName = name
+                realm.add(sibling)
+            }
+        }
+        let reviews = try adapter.conflictReviews(allowUnreadable: true)
+        XCTAssertEqual(reviews.unreadableCount, 2)
+        XCTAssertEqual(reviews.conflicts.map(\.id), [old.id])
+        let originalLocal = row.localPayload
+        let replacement = try BigSyncRecordPayload.encode(record(adapter, title: "another local version"))
+        try realm.write { row.localPayload = replacement }
+        do {
+            try await adapter.resolveRecordConflict(id: old.id, expectedGeneration: old.generation,
+                choice: .useIncoming, reviewedSnapshot: old)
+            XCTFail("A decision cannot reuse a preview of different local evidence")
+        } catch BigSyncRecordContractError.staleConflict {}
+        XCTAssertEqual(object.title, "mine")
+        try realm.write { row.localPayload = originalLocal }
+        try await adapter.refreshRecordConflict(old.id, reviewedSnapshot: old)
+        XCTAssertTrue(adapter.hasCurrentRecordConflict(id: old.id))
+    }
+
+    @BigSyncBackgroundActor
     func testForeignRecordArchiveCannotBeRelabeledByRefreshOrResolution() async throws {
         let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
         let row = try XCTUnwrap(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: old.id))
