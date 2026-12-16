@@ -363,8 +363,7 @@ extension BigSyncRecordBaseline {
     }
 
     static func isEnabled(in realm: Realm) -> Bool {
-        isEnabled(in: realm.configuration)
-            && realm.schema.objectSchema.contains { $0.className == className() }
+        BigSyncRealmConfiguration.facts(for: realm).hasRecordBaselines
     }
 
     static func isEnabled(in configuration: Realm.Configuration) -> Bool {

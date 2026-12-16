@@ -638,6 +638,11 @@ extension CloudKitSynchronizer {
         let failureContext = activeRunContext
         let failureAuthorityGeneration =
             accountScopeAuthorityFence.invalidationGenerationSnapshot
+        let constraints = CloudKitRetryConstraints(error)
+        guard canContinue() else { return }
+        if failureContext == nil {
+            retainAccountRequestRetryFloor(constraints.serverMinimum)
+        }
         logger.info("QSCloudKitSynchronizer >> Failing or backing off synchronization...")
         guard canContinue() else { return }
         
@@ -667,11 +672,6 @@ extension CloudKitSynchronizer {
         var terminalHealthCategory = syncHealthCategory(for: error)
         let terminalZoneDeletionKind = (error as? ChangeFeedMigrationError)?
             .deletionKind
-        // The original error can be a local/Foundation wrapper. Its nested
-        // CloudKit constraints still govern this existing recovery policy.
-        let constraints = CloudKitRetryConstraints(error)
-        guard canContinue() else { return }
-
         // A coalesced local mutation may wake an ordinary failed local drain,
         // but cannot create a fresh retry budget for a transport failure or
         // bypass a recovery prerequisite. Keep this independent of diagnostic
@@ -1368,7 +1368,6 @@ extension CloudKitSynchronizer {
             }
 
             serverChangeToken = token
-            consecutiveTokenRecoveryRetries = 0
             if activeSynchronizationMode == .sync {
                 let shouldUpload = !afterUpload
                     || (lastUploadPerformedMutations && modelAdapters.contains(where: { $0.hasChanges }))
@@ -2261,13 +2260,19 @@ extension CloudKitSynchronizer {
     func saveActiveTokenIfNeeded(for adapter: ModelAdapter) async throws {
         let attemptID = synchronizationAttemptID
         try checkSynchronizationAttempt(attemptID)
-        if let token = activeZoneToken(zoneID: adapter.recordZoneID) {
-            try await revalidateActiveRunContext(for: attemptID)
-            try await adapter.saveToken(token)
-            // A committed token remains committed. Reject only this stale
-            // continuation before its caller can begin another mutation phase.
-            try checkSynchronizationAttempt(attemptID)
+        guard let token = activeZoneToken(zoneID: adapter.recordZoneID) else {
+            return
         }
+        // Inbound page commits already publish the cursor. Check the
+        // adapter before issuing an account probe and a second durable write.
+        let currentToken = await adapter.serverChangeToken
+        try checkSynchronizationAttempt(attemptID)
+        guard currentToken != token else { return }
+        try await revalidateActiveRunContext(for: attemptID)
+        try await adapter.saveToken(token)
+        // A committed token remains committed. Reject only this stale
+        // continuation before its caller can begin another mutation phase.
+        try checkSynchronizationAttempt(attemptID)
     }
 
     @BigSyncBackgroundActor

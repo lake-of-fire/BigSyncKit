@@ -1432,6 +1432,12 @@ public class CloudKitSynchronizer: NSObject {
     internal var retrySleepUntil: Date?
     @BigSyncBackgroundActor
     private var unpersistedTransientRetryState: TransientRetryState?
+    @BigSyncBackgroundActor
+    private var accountRequestRetryNotBefore: UInt64 = 0
+    @BigSyncBackgroundActor
+    internal var accountRequestRetryClock: @Sendable () -> UInt64 = {
+        DispatchTime.now().uptimeNanoseconds
+    }
     /// In-memory mirror of the current account-scoped durable retry count.
     /// An explicit cancellation stops the active sleep but deliberately keeps
     /// a server-directed floor durable; account replacement rejects and clears
@@ -2197,6 +2203,7 @@ public class CloudKitSynchronizer: NSObject {
         logger.info("QSCloudKitSynchronizer >> Begin synchronization...")
         if !synchronizationDrainIsActive {
             synchronizationDrainIsActive = true
+            consecutiveTokenRecoveryRetries = 0
             synchronizationDrainDidImportChanges = false
             synchronizationDrainMode = syncMode
         }
@@ -2651,6 +2658,7 @@ public class CloudKitSynchronizer: NSObject {
             validationAttemptID,
             fenceGeneration: authority.fenceGeneration
         )
+        try await waitForAccountAdmission(validationAttemptID, fenceGeneration: authority.fenceGeneration)
         try validatePendingReplicaBinding(context)
         let currentAccountIdentifier = try await accountIdentifierProvider()
         try checkAccountValidationAttempt(
@@ -2694,6 +2702,10 @@ public class CloudKitSynchronizer: NSObject {
 
     internal func revalidateRunContext(_ context: RunContext) async throws {
         try checkRunContext(context)
+        while let remaining = accountRequestRetryDelayNanoseconds {
+            try await accountRequestRetrySleep(remaining)
+            try checkRunContext(context)
+        }
         let currentAccountIdentifier = try await accountIdentifierProvider()
         try checkRunContext(context)
         guard currentAccountIdentifier == context.accountIdentifier else {
@@ -2857,6 +2869,22 @@ public class CloudKitSynchronizer: NSObject {
     }
 
     @BigSyncBackgroundActor
+    internal var accountRequestRetrySleep: @Sendable (UInt64) async throws -> Void = { nanoseconds in
+        try await BigSyncRetrySleep.sleep(for: Double(nanoseconds) / 1_000_000_000)
+    }
+
+    // A concurrent caller can receive a new server minimum during any account
+    // probe. Recheck just before each request, with the original authority.
+    @BigSyncBackgroundActor
+    private func waitForAccountAdmission(_ attemptID: UUID, fenceGeneration: UInt64) async throws {
+        try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+        while let remaining = accountRequestRetryDelayNanoseconds {
+            try await accountRequestRetrySleep(remaining)
+            try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+        }
+    }
+
+    @BigSyncBackgroundActor
     private func validateAccountAvailabilityIfNeeded(
         attemptID: UUID,
         fenceGeneration: UInt64
@@ -2867,6 +2895,7 @@ public class CloudKitSynchronizer: NSObject {
         )
         guard accountValidationRequired
                 || cancelledDueToUnauthentication else { return }
+        try await waitForAccountAdmission(attemptID, fenceGeneration: fenceGeneration)
         let status = try await accountStatusProvider()
         try checkAccountValidationAttempt(
             attemptID,
@@ -3011,6 +3040,7 @@ public class CloudKitSynchronizer: NSObject {
             ) as? String
             preparedReplicaBinding = nil
         }
+        try await waitForAccountAdmission(validationAttemptID, fenceGeneration: validationFenceGeneration)
         let currentAccountIdentifier = try await accountIdentifierProvider()
         try checkAccountValidationAttempt(
             validationAttemptID,
@@ -3044,6 +3074,7 @@ public class CloudKitSynchronizer: NSObject {
             }
             // Confirm the provider still reports the same replacement account
             // before either publishing a port gate or preparing reconciliation.
+            try await waitForAccountAdmission(validationAttemptID, fenceGeneration: validationFenceGeneration)
             confirmedAccountIdentifier = try await accountIdentifierProvider()
             try checkAccountValidationAttempt(
                 validationAttemptID,
@@ -3323,6 +3354,7 @@ public class CloudKitSynchronizer: NSObject {
             validationAttemptID,
             fenceGeneration: validationFenceGeneration
         )
+        try await waitForAccountAdmission(validationAttemptID, fenceGeneration: validationFenceGeneration)
         let revalidatedAccountIdentifier = try await accountIdentifierProvider()
         try checkAccountValidationAttempt(
             validationAttemptID,
@@ -3410,7 +3442,7 @@ public class CloudKitSynchronizer: NSObject {
             default:
                 throw CKError(.accountTemporarilyUnavailable)
             }
-        case .failed:
+        case .failed, .cloudKitFailure:
             throw CKError(.accountTemporarilyUnavailable)
         }
         let accountIdentifier = try await accountIdentifierProvider()
@@ -3764,6 +3796,27 @@ public class CloudKitSynchronizer: NSObject {
         try? keyValueStore.bigSyncRemoveDurably(forKey: transientRetryStateKey)
     }
 
+    /// The identity may be unknown when an account request is throttled.
+    /// Retain its deadline on this container's synchronizer until it expires.
+    @BigSyncBackgroundActor
+    internal func retainAccountRequestRetryFloor(_ minimum: TimeInterval?) {
+        guard let minimum, minimum > 0,
+              let duration = UInt64(exactly: (minimum * 1_000_000_000).rounded(.up))
+        else { return }
+        let deadline = accountRequestRetryClock().addingReportingOverflow(duration)
+        accountRequestRetryNotBefore = max(
+            accountRequestRetryNotBefore,
+            deadline.overflow ? .max : deadline.partialValue
+        )
+    }
+
+    @BigSyncBackgroundActor
+    internal var accountRequestRetryDelayNanoseconds: UInt64? {
+        let now = accountRequestRetryClock()
+        guard accountRequestRetryNotBefore > now else { return nil }
+        return accountRequestRetryNotBefore - now
+    }
+
     @BigSyncBackgroundActor
     internal func waitForPersistedTransientRetryIfNeeded(
         context: RunContext
@@ -4083,8 +4136,7 @@ public class CloudKitSynchronizer: NSObject {
                 if migration.mode == .encryptedDataReset {
                     try clearConfiguredZoneTerminal(
                         modelAdapter.recordZoneID,
-                        accountScopeIdentifier: context.accountScopeIdentifier,
-                        resetEstablished: true
+                        accountScopeIdentifier: context.accountScopeIdentifier
                     )
                 }
                 migration.phase = .completed
@@ -4190,8 +4242,7 @@ public class CloudKitSynchronizer: NSObject {
             // marker makes the crash window safely resumable.
             try clearConfiguredZoneTerminal(
                 modelAdapter.recordZoneID,
-                accountScopeIdentifier: migration.accountScopeIdentifier,
-                resetEstablished: true
+                accountScopeIdentifier: migration.accountScopeIdentifier
             )
         }
         migration.phase = .completed

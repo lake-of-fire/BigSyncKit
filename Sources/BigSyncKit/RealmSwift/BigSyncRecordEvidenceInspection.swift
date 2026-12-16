@@ -113,7 +113,7 @@ extension RealmSwiftAdapter {
         let cache = evidenceInspectionCache
         if targetRealmEvidenceVersionTokens[nativeIdentity] == nil,
            !liveRealm.isFrozen,
-           !liveRealm.configuration.readOnly {
+           !BigSyncRealmConfiguration.facts(for: liveRealm).readOnly {
             targetRealmEvidenceVersionTokens[nativeIdentity] = liveRealm.observe { _, _ in
                 cache.bump(nativeIdentity)
             }
@@ -182,8 +182,7 @@ extension RealmSwiftAdapter {
                object[accountProperty] as? String != context.account { return nil }
             return object
         }
-        for baseline in realm.objects(BigSyncRecordBaseline.self)
-            where baseline.namespace == context.namespace {
+        for baseline in realm.objects(BigSyncRecordBaseline.self).where({ $0.namespace == context.namespace }) {
             let name = baseline.recordName
             guard let (entityType, type) = ownedType(for: name) else { continue }
             if baseline.isComparisonInvalidated {
@@ -239,22 +238,22 @@ extension RealmSwiftAdapter {
                     continue
                 }
                 let expectedKeys = Set(BigSyncRecordFingerprint.properties(of: object).map(\.name))
-                guard Set(baseline.fieldDigests.keys) == expectedKeys,
-                      baseline.fieldDigests.values.allSatisfy({ $0.count == 32 }) else {
+                let digests = baseline.fieldDigests
+                guard Set(digests.keys) == expectedKeys,
+                      digests.values.allSatisfy({ $0.count == 32 }) else {
                     result.issues.append("accepted-comparison-representation-inconsistent:\(name)")
                     continue
                 }
                 let mutation = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)
                 if mutation.map({ eligible($0, entityType: entityType) }) != true,
-                   try BigSyncRecordFingerprint.fields(of: object) != baseline.fieldDigests {
+                   try BigSyncRecordFingerprint.fields(of: object) != digests {
                     result.issues.append("accepted-comparison-unexplained-local-value:\(name)")
                 }
             } catch {
                 result.issues.append("accepted-comparison-undecodable:\(name)")
             }
         }
-        for submission in realm.objects(BigSyncRecordSubmission.self)
-            where submission.namespace == context.namespace {
+        for submission in realm.objects(BigSyncRecordSubmission.self).where({ $0.namespace == context.namespace }) {
             let name = submission.recordName
             result.unresolvedSubmissionCount += 1
             guard let (entityType, type) = ownedType(for: name) else {

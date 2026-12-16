@@ -61,6 +61,8 @@ public struct BigSyncRecordConflictSnapshot: Sendable, Identifiable {
     public let incomingText: String?
     public let localTitle: String?
     public let incomingTitle: String?
+    public let localDetails: [String]
+    public let incomingDetails: [String]
     public let localLifetime: String?
     public let incomingLifetime: String?
     public let localIsDeleted: Bool
@@ -79,54 +81,6 @@ public struct BigSyncUnresolvedRecordConflicts: Error, LocalizedError, Sendable 
     public let recordNames: [String]
     public var errorDescription: String? {
         "Sync preserved conflicting changes for \(recordNames.count) record(s). Resolve them before completing sync."
-    }
-}
-
-/// The limits bound retained payload memory and disk work. Hitting a limit
-/// aborts before discarding or overwriting target data. They are not an expiry
-/// policy. Resolved conflict copies are retained until explicitly discarded.
-enum BigSyncRecordEvidenceLimits {
-    static let maximumRecordBytes = 64 * 1024 * 1024
-    static let maximumRealmBytes = 256 * 1024 * 1024
-    static let maximumConflictCount = 512
-    static let maximumPreservationReceiptCount = 4096
-
-    static func admit(
-        additionalBytes: Int,
-        namespace: String? = nil,
-        preservationNamespace: String? = nil,
-        in realm: Realm
-    ) throws {
-        // Purge stale prior-binding evidence for this same account/zone while
-        // preserving foreign-account/zone rows and note preservation receipts.
-        if let namespace, let preservationNamespace, !preservationNamespace.isEmpty {
-            let staleSubmissions = Array(realm.objects(BigSyncRecordSubmission.self).filter {
-                $0.namespace != namespace && $0.namespace.hasPrefix(preservationNamespace)
-            })
-            if !staleSubmissions.isEmpty {
-                realm.delete(staleSubmissions)
-            }
-            let staleConflicts = Array(realm.objects(BigSyncRecordConflict.self).filter {
-                !$0.isPreservationReceipt
-                    && $0.namespace != namespace
-                    && $0.namespace.hasPrefix(preservationNamespace)
-            })
-            if !staleConflicts.isEmpty {
-                realm.delete(staleConflicts)
-            }
-        }
-        var bytes = 0
-        for row in realm.objects(BigSyncRecordSubmission.self) {
-            if let namespace, row.namespace != namespace { continue }
-            bytes += row.payload.count
-        }
-        for row in realm.objects(BigSyncRecordConflict.self) where !row.isResolved {
-            if let namespace, row.namespace != namespace { continue }
-            bytes += row.localPayload.count + row.incomingPayload.count
-        }
-        guard additionalBytes <= maximumRealmBytes - bytes else {
-            throw BigSyncRecordContractError.evidenceCapacityExceeded
-        }
     }
 }
 
@@ -333,7 +287,7 @@ struct BigSyncRecordEvidenceStore {
     let realm: Realm
 
     func submission(recordName: String) -> BigSyncRecordSubmission? {
-        guard realm.schema.objectSchema.contains(where: { $0.className == BigSyncRecordSubmission.className() }) else {
+        guard BigSyncRealmConfiguration.facts(for: realm).hasSubmissions else {
             return nil
         }
         return realm.object(ofType: BigSyncRecordSubmission.self,
@@ -342,16 +296,18 @@ struct BigSyncRecordEvidenceStore {
 
     func stage(record: CKRecord, generation: String, proof: BigSyncPreparedRecordBase,
                supersededNoteDigest: String? = nil) throws {
-        precondition(realm.isInWriteTransaction)
+        var budget = BigSyncEvidenceBudget(context: context)
+        try stage(record: record, generation: generation, proof: proof,
+                  supersededNoteDigest: supersededNoteDigest, budget: &budget)
+    }
+
+    func stage(record: CKRecord, generation: String, proof: BigSyncPreparedRecordBase,
+               supersededNoteDigest: String?, budget: inout BigSyncEvidenceBudget) throws {
+        precondition(realm.isInWriteTransaction && budget.context == context)
         try context.validate(in: realm)
         guard submission(recordName: record.recordID.recordName) == nil else { return }
         let payload = try BigSyncRecordPayload.encode(record, supersededNoteDigest: supersededNoteDigest)
-        try BigSyncRecordEvidenceLimits.admit(
-            additionalBytes: payload.count,
-            namespace: context.namespace,
-            preservationNamespace: context.preservationNamespace,
-            in: realm
-        )
+        try budget.admit(payload.count, in: realm)
         let row = BigSyncRecordSubmission()
         row.id = BigSyncRecordPayload.identity([context.namespace, record.recordID.recordName])
         row.recordName = record.recordID.recordName
@@ -365,7 +321,7 @@ struct BigSyncRecordEvidenceStore {
     }
 
     func isBlocked(recordName: String) -> Bool {
-        guard realm.schema.objectSchema.contains(where: { $0.className == BigSyncRecordConflict.className() }) else {
+        guard BigSyncRealmConfiguration.facts(for: realm).hasConflicts else {
             return false
         }
         return !realm.objects(BigSyncRecordConflict.self).where {
@@ -397,17 +353,9 @@ struct BigSyncRecordEvidenceStore {
         identity += incomingFields.keys.sorted().map { "incoming:" + $0 + ":" + incomingFields[$0]!.base64EncodedString() }
         let id = BigSyncRecordPayload.identity(identity)
         if realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: id) != nil { return id }
-        guard realm.objects(BigSyncRecordConflict.self).where({
-            $0.namespace == context.namespace && !$0.isPreservationReceipt && !$0.isResolved
-        }).count < BigSyncRecordEvidenceLimits.maximumConflictCount else {
-            throw BigSyncRecordContractError.evidenceCapacityExceeded
-        }
-        try BigSyncRecordEvidenceLimits.admit(
-            additionalBytes: local.count + remote.count,
-            namespace: context.namespace,
-            preservationNamespace: context.preservationNamespace,
-            in: realm
-        )
+        var budget = BigSyncEvidenceBudget(context: context)
+        try budget.admit(local.count + remote.count, in: realm,
+                         replacingReviewFor: record.recordID.recordName)
         let row = BigSyncRecordConflict()
         row.id = id
         row.recordName = record.recordID.recordName
@@ -417,6 +365,7 @@ struct BigSyncRecordEvidenceStore {
         row.generation = generation
         row.comparisonRevision = revision
         row.reason = reason
+        row.createdAt = BigSyncConflictReview.nextDate(in: realm, namespace: context.namespace, name: row.recordName)
         row.localPayload = local
         row.incomingPayload = remote
         realm.add(row)

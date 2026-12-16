@@ -181,6 +181,7 @@ private final class FakeCloudKitDatabase: NSObject, CloudKitDatabaseAdapter, @un
     var zoneChangePages = [FakeZoneChangePage]()
     var databaseChangePages = [FakeDatabaseChangePage]()
     var nextDatabaseChangesError: Error?
+    var databaseCursorErrors: [CKError.Code] = []
     var nextRecordZoneChangesError: Error?
     var reviewDatabaseGate: (@Sendable () async throws -> Void)?
     var reviewZoneGate: (@Sendable () async throws -> Void)?
@@ -440,6 +441,9 @@ extension FakeCloudKitDatabase: CloudKitChangeFeed {
         if let nextDatabaseChangesError {
             self.nextDatabaseChangesError = nil
             throw nextDatabaseChangesError
+        }
+        if cursor != nil, !databaseCursorErrors.isEmpty {
+            throw CKError(databaseCursorErrors.removeFirst())
         }
         guard completesFetchDatabaseChanges else {
             return try await withUnsafeThrowingContinuation {
@@ -14140,7 +14144,7 @@ final class BigSyncKitTests: XCTestCase {
             receipt.consumedServerBoundaryIdentifier,
             expectedBoundary
         )
-        XCTAssertGreaterThanOrEqual(
+        XCTAssertEqual(
             adapter.events.filter { $0 == "saveToken" }.count,
             2
         )
@@ -14457,10 +14461,35 @@ final class BigSyncKitTests: XCTestCase {
         XCTAssertEqual(database.lastRecordZoneChangeCursor, previousZoneCursor)
         XCTAssertEqual(database.recordZoneChangeFetchCount, 2)
         XCTAssertEqual(adapter.events.filter { $0 == "save:PersistedInbound" }.count, 2)
+        XCTAssertEqual(adapter.events.filter { $0 == "saveToken" }.count, 2)
         let zoneCursorAfterRetry = await adapter.serverChangeToken
         XCTAssertEqual(zoneCursorAfterRetry?.serializedData, Data("zone-2".utf8))
         XCTAssertEqual(synchronizer.storedDatabaseToken?.serializedData, Data("database-2".utf8))
         await synchronizer.cancelSynchronizationAndWait()
+    }
+
+    @BigSyncBackgroundActor
+    func testTokenRecoveryBudgetSurvivesSuccessfulBootstrap() async throws {
+        let fixture = try await makeJournaledZoneFixture(id: "token-recovery-budget")
+        let database = FakeCloudKitDatabase()
+        database.completesEmptyZoneChangeOperation = true
+        // Expire each freshly obtained cursor, while allowing nil-token
+        // bootstrap to complete. The sentinel settles even a broken retry loop.
+        database.databaseCursorErrors = Array(repeating: .changeTokenExpired, count: 4)
+            + [.permissionFailure]
+        let synchronizer = makeSynchronizer(
+            database: database, recordZoneID: fixture.adapter.recordZoneID
+        )
+        synchronizer.addModelAdapter(fixture.adapter)
+
+        do {
+            _ = try await synchronizer.synchronize()
+            XCTFail("Expected the logical drain to exhaust its recovery budget")
+        } catch let error as CKError {
+            XCTAssertEqual(error.code, .changeTokenExpired)
+        }
+        XCTAssertEqual(database.databaseChangeFetchCount, 4)
+        XCTAssertEqual(database.databaseCursorErrors, [.permissionFailure])
     }
 
     @BigSyncBackgroundActor
@@ -18280,12 +18309,37 @@ final class BigSyncKitTests: XCTestCase {
         XCTAssertFalse(
             try reopened.configuredZoneIsTerminal(fixture.adapter.recordZoneID)
         )
+        XCTAssertTrue(
+            try reopened.configuredZoneIsEstablished(fixture.adapter.recordZoneID)
+        )
         XCTAssertNil(
             fixture.targetRealm.object(
                 ofType: BigSyncPendingMutation.self,
                 forPrimaryKey: fixture.recordName
             )
         )
+
+        let savesBeforeLoss = database.savedZoneCount
+        database.zoneExists = false
+        database.recordMutationTopLevelErrorOnce = CKError(.zoneNotFound)
+        let configuration = fixture.targetRealm.configuration
+        try await Task { @RealmBackgroundActor in
+            try await RealmBackgroundActor.shared.write(configuration: configuration) { writer in
+                let object = BigSyncTrackedObject(
+                    id: "replacement-zone-local-edit",
+                    createdAt: Date(), modifiedAt: Date(), explicitlyModifiedAt: nil
+                )
+                writer.add(object)
+                object.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }.value
+        do {
+            _ = try await reopened.synchronize()
+            XCTFail("Loss of the established replacement zone must stop upload")
+        } catch let error as ChangeFeedMigrationError {
+            XCTAssertEqual(error.deletionKind, .unknown)
+        }
+        XCTAssertEqual(database.savedZoneCount, savesBeforeLoss)
     }
 
     @BigSyncBackgroundActor
@@ -18450,6 +18504,10 @@ final class BigSyncKitTests: XCTestCase {
             XCTAssertNotNil(result.receipt, phase)
             XCTAssertFalse(
                 try reopened.configuredZoneIsTerminal(fixture.adapter.recordZoneID),
+                phase
+            )
+            XCTAssertTrue(
+                try reopened.configuredZoneIsEstablished(fixture.adapter.recordZoneID),
                 phase
             )
             let finalEnvelope = try XCTUnwrap(store.object(forKey: entry.key) as? [String: Any])

@@ -275,10 +275,9 @@ enum BigSyncMutationTrackingRegistry {
         className: String,
         in realm: Realm
     ) -> MutationContext {
-        lock.withLock {
-            guard let registration = registrationsByRealm[
-                identity(for: realm.configuration)
-            ] else {
+        let key = BigSyncRealmConfiguration.facts(for: realm).identity
+        return lock.withLock {
+            guard let registration = registrationsByRealm[key] else {
                 return MutationContext(
                     trackingStatus: .unregistered,
                     accountScopePropertyName: nil,
@@ -309,10 +308,9 @@ enum BigSyncMutationTrackingRegistry {
     static func currentMutationJournalIdentity(
         in realm: Realm
     ) throws -> BigSyncMutationJournalIdentity? {
+        let key = BigSyncRealmConfiguration.facts(for: realm).identity
         let provider = lock.withLock {
-            registrationsByRealm[
-                identity(for: realm.configuration)
-            ]?.mutationJournalIdentityProvider
+            registrationsByRealm[key]?.mutationJournalIdentityProvider
         }
         return try provider?()
     }
@@ -323,10 +321,9 @@ enum BigSyncMutationTrackingRegistry {
         generation: String,
         replicaBindingGenerationIdentifier: String?
     ) {
+        let key = BigSyncRealmConfiguration.facts(for: realm).identity
         let context = lock.withLock {
-            let registration = registrationsByRealm[
-                identity(for: realm.configuration)
-            ]
+            let registration = registrationsByRealm[key]
             return MutationContext(
                 trackingStatus: registration == nil
                     ? .unregistered
@@ -414,10 +411,9 @@ enum BigSyncMutationTrackingRegistry {
         _ generation: String,
         realm: Realm
     ) throws -> Bool {
+        let key = BigSyncRealmConfiguration.facts(for: realm).identity
         let provider = lock.withLock {
-            let registration = registrationsByRealm[
-                identity(for: realm.configuration)
-            ]
+            let registration = registrationsByRealm[key]
             return (
                 registration?.mutationJournalIdentityProvider,
                 registration?.installationIdentifierProvider
@@ -462,10 +458,9 @@ enum BigSyncMutationTrackingRegistry {
                 realm: realm
             )
         }
+        let key = BigSyncRealmConfiguration.facts(for: realm).identity
         let provider = lock.withLock {
-            registrationsByRealm[
-                identity(for: realm.configuration)
-            ]?.mutationJournalIdentityProvider
+            registrationsByRealm[key]?.mutationJournalIdentityProvider
         }
         guard let provider else { return false }
         guard let identity = try provider() else {
@@ -522,9 +517,7 @@ public enum BigSyncMutationTracking {
                 className: className,
                 in: realm
             ),
-            containsMutationJournal: realm.schema.objectSchema.contains {
-                $0.className == BigSyncPendingMutation.className()
-            },
+            containsMutationJournal: BigSyncRealmConfiguration.facts(for: realm).hasJournal,
             lifetime: lifetime
         ))
     }
@@ -599,13 +592,10 @@ public enum BigSyncMutationTracking {
                 // backing identity exactly as before and compute this target's
                 // identity only once for the entire verification batch.
                 if targetRealmIdentity == nil {
-                    targetRealmIdentity = BigSyncMutationTrackingRegistry
-                        .identity(for: realm.configuration)
+                    targetRealmIdentity = BigSyncRealmConfiguration.facts(for: realm).identity
                 }
                 guard let targetRealmIdentity,
-                      BigSyncMutationTrackingRegistry.identity(
-                    for: objectRealm.configuration
-                ) == targetRealmIdentity else { return nil }
+                      BigSyncRealmConfiguration.facts(for: objectRealm).identity == targetRealmIdentity else { return nil }
             }
             let entityType = object.objectSchema.className
             let objectIdentifier = RealmSwiftAdapter
