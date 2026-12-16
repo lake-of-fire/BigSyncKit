@@ -853,7 +853,10 @@ public let cloudKitSynchronizerErrorKey = "CloudKitSynchronizerErrorKey"
 /// Revokes account authority immediately while actor-isolated durable
 /// invalidation catches up.
 final class AccountScopeAuthorityFence: @unchecked Sendable {
-    private let lock = NSLock()
+    // An injected store can deliver CKAccountChanged on the committing thread.
+    // Let its observer revoke authority immediately, then check the generation
+    // again on return. Cross-thread notifications still serialize with commits.
+    private let lock = NSRecursiveLock()
     private var isPoisoned = true
     private var rotatesGeneration = false
     private var invalidationGeneration: UInt64 = 0
@@ -891,7 +894,7 @@ final class AccountScopeAuthorityFence: @unchecked Sendable {
 
     /// Serializes one non-suspending authority commit against synchronous
     /// poison delivery. A poison that wins first rejects the commit; a poison
-    /// arriving during the body waits and immediately revokes its result.
+    /// delivered reentrantly invalidates the result of the in-progress commit.
     func withAuthorizedInvalidationGeneration<T>(
         _ expected: UInt64,
         _ body: () throws -> T
@@ -901,7 +904,9 @@ final class AccountScopeAuthorityFence: @unchecked Sendable {
         guard !isPoisoned, invalidationGeneration == expected else {
             return nil
         }
-        return try body()
+        let result = try body()
+        guard !isPoisoned, invalidationGeneration == expected else { return nil }
+        return result
     }
 
     /// Commits only an explicitly requested port whose destination account was
@@ -915,7 +920,9 @@ final class AccountScopeAuthorityFence: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard invalidationGeneration == expected else { return nil }
-        return try body()
+        let result = try body()
+        guard invalidationGeneration == expected else { return nil }
+        return result
     }
 
     @discardableResult
@@ -1890,8 +1897,8 @@ public class CloudKitSynchronizer: NSObject {
         let previousValue = try keyValueStore.bigSyncDurableObject(forKey: key)
         // Reading existing state can reenter the owner. Recheck the exact
         // run after those reads, then serialize only the marker mutation
-        // against synchronous account notifications. Run checks themselves
-        // read the fence and must stay outside its nonrecursive lock.
+        // against synchronous account notifications. Keep binding reads and
+        // durability verification outside the commit's critical section.
         let generation: UInt64?
         if let context {
             guard accountScopeIdentifier == context.accountScopeIdentifier,
@@ -2451,7 +2458,8 @@ public class CloudKitSynchronizer: NSObject {
 
     @BigSyncBackgroundActor
     internal func synchronize(
-        failureHandler: BigSyncSynchronizationFailureHandler?
+        failureHandler: BigSyncSynchronizationFailureHandler?,
+        admitRequest: @BigSyncBackgroundActor () -> Bool = { true }
     ) async throws -> SynchronizationResult {
         guard !portActivationRequiresWorkerRestart else {
             let error = BigSyncCloudAccountPortError.workerRestartRequired
@@ -2467,7 +2475,9 @@ public class CloudKitSynchronizer: NSObject {
         let requestID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                if Task.isCancelled {
+                // No suspension between the worker handing off its wakeups
+                // and the drain taking ownership of this request.
+                guard !Task.isCancelled, admitRequest() else {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -3517,7 +3527,16 @@ public class CloudKitSynchronizer: NSObject {
                     expected,
                     store: keyValueStore,
                     key: replicaBindingStateKey
-                )
+                ) {
+                    // Loading the pending binding can reenter the account observer.
+                    try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+                }
+                // A committed port must retire this worker even if the store
+                // delivers an account notification or the legacy marker fails.
+                accountValidationRequired = true
+                cancelSync = true
+                portActivationRequiresWorkerRestart = true
+                try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
                 try keyValueStore.bigSyncSetDurably(
                     value: confirmedAccountIdentifier,
                     forKey: cloudKitAccountIdentifierKey
@@ -3526,9 +3545,6 @@ public class CloudKitSynchronizer: NSObject {
             }) == true else {
             throw CancellationError()
         }
-        accountValidationRequired = true
-        cancelSync = true
-        portActivationRequiresWorkerRestart = true
     }
 
     /// Stops an ordinary journal wakeup at the durable replica-binding gate.

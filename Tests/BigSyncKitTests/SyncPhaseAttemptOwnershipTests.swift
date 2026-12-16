@@ -158,6 +158,7 @@ private final class SyncPhaseStore: NSObject, DurableKeyValueStore {
     var rejectedWriteKey: String?
     var onDatabaseTokenWrite: (@Sendable () -> Void)?
     var onZoneLifecycleRead: (@Sendable () -> Void)?
+    var onZoneLifecycleWrite: (@Sendable () -> Void)?
     private(set) var databaseTokenWrites = 0
     var persistedPropertyLists: [[String: Any]] {
         values.values.compactMap { $0 as? [String: Any] }
@@ -166,6 +167,10 @@ private final class SyncPhaseStore: NSObject, DurableKeyValueStore {
     func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
     func set(value: Any?, forKey key: String) {
         values[key] = value
+        if key.contains("ZoneLifecycle.v3."), let callback = onZoneLifecycleWrite {
+            onZoneLifecycleWrite = nil
+            callback()
+        }
         if key.contains("QSDatabaseServerChangeTokenKey") {
             databaseTokenWrites += 1
             let callback = onDatabaseTokenWrite
@@ -2127,6 +2132,39 @@ extension SyncPhaseAttemptOwnershipTests {
             let requests = await transport.zonePageCount
             XCTAssertEqual(requests, 1)
             XCTAssertEqual(sync.activeZoneTokens[zone], cursor)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testAccountRevocationInsideStoreCommitStopsMigrationBeforeReset() async throws {
+        let store = SyncPhaseStore()
+        try await withFixture(migrating: true, store: store) { sync, adapter, probe, _ in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let fence = sync.accountScopeAuthorityFence
+            probe.onReadEstablishedServerEvidence = { true }
+            // Exercise the synchronous notification observer's fence directly.
+            // The store has already committed the old account's scoped marker.
+            store.onZoneLifecycleWrite = { fence.poison() }
+            try await Self.expectCancellation {
+                try await sync.beginChangeFeedMigrationIfNeeded(context: context)
+            }
+            XCTAssertTrue(fence.rejectsAuthority)
+            XCTAssertTrue(try sync.configuredZoneIsEstablished(adapter.recordZoneID))
+            XCTAssertTrue(probe.savedTokens.isEmpty)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testRejectedWorkerAdmissionDoesNotStartOrJoinDrain() async throws {
+        try await withFixture { sync, _, probe, _ in
+            let attempt = sync.synchronizationAttemptID
+            try await Self.expectCancellation {
+                _ = try await sync.synchronize(failureHandler: nil, admitRequest: { false })
+            }
+            XCTAssertFalse(sync.syncing)
+            XCTAssertFalse(sync.synchronizationDrainIsActive)
+            XCTAssertEqual(sync.synchronizationAttemptID, attempt)
+            XCTAssertEqual(probe.accountIdentifierCalls, 0)
         }
     }
 
