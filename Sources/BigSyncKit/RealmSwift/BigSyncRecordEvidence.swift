@@ -57,6 +57,9 @@ public final class BigSyncRecordConflict: Object {
 }
 
 public struct BigSyncRecordConflictSnapshot: Sendable, Identifiable {
+    // Bind a decision to the displayed bytes without retaining the archived
+    // records or their assets for the lifetime of the UI.
+    let evidenceDigest: Data
     public let id: String
     public let recordName: String
     public let entityType: String

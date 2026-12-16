@@ -12558,6 +12558,7 @@ extension RealmSwiftAdapter {
     /// independent; this callback must not suspend or acquire a session lock.
     public func resolveRecordConflict(
         id: String, expectedGeneration: String, choice: BigSyncRecordConflictChoice,
+        reviewedSnapshot: BigSyncRecordConflictSnapshot? = nil,
         validateAuthority: @escaping @BigSyncBackgroundActor @Sendable () throws -> Void = {}
     ) async throws {
         let validateOwner = operationOwnerValidator()
@@ -12569,18 +12570,12 @@ extension RealmSwiftAdapter {
         try validateConflictAuthority()
         guard let context = recordRebaseContext else { throw CancellationError() }
         for realm in realmProvider?.targetReaderRealms ?? [] {
-            guard BigSyncRealmConfiguration.facts(for: realm).hasConflicts else {
-                continue
-            }
-            if realm.refresh() {
-                invalidateEvidenceInspectionCache(for: realm)
-            }
-            try validateOwner()
-            guard let selected = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: id),
-                  selected.namespace == context.namespace, !selected.isResolved else { continue }
-            let name = selected.recordName, typeName = selected.entityType
-            let incoming = try BigSyncRecordPayload.decode(selected.incomingPayload,
-                                                           assetManager: persistentAssetManager)
+            guard let selected = committedConflictArchive(id, namespace: context.namespace, in: realm)
+            else { continue }
+            try validateConflictAuthority()
+            try selected.validate(reviewedSnapshot)
+            let name = selected.name, typeName = selected.entity
+            let incoming = try selected.records(zone: recordZoneID, assetManager: persistentAssetManager).incoming
 #if DEBUG
             try await _testBeforeRecordConflictDecisionWrite?()
 #endif
@@ -12589,7 +12584,7 @@ extension RealmSwiftAdapter {
                 try context.validate(in: realm)
                 guard recordRebaseContext == context,
                       let conflict = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: id),
-                      !conflict.isResolved, conflict.namespace == context.namespace,
+                      selected.matches(conflict),
                       BigSyncConflictReview.current(in: realm, namespace: context.namespace, name: name)?.id == id,
                       conflict.generation == expectedGeneration,
                       let pending = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
@@ -12599,8 +12594,6 @@ extension RealmSwiftAdapter {
                       let object = realm.object(ofType: type, forPrimaryKey: objectID),
                       let contract = try BigSyncCompiledRecordContract.compile(object),
                       contract.acceptsBaselineSignature(conflict.schemaSignature),
-                      incoming.recordID.zoneID == recordZoneID,
-                      incoming.recordID.recordName == name, incoming.recordType == typeName,
                       (realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
                         .flatMap { ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty)) ? $0.revision : nil })
                         == conflict.comparisonRevision else {
@@ -12885,6 +12878,7 @@ extension RealmSwiftAdapter {
     @BigSyncBackgroundActor
     public func refreshRecordConflict(
         _ conflictID: String,
+        reviewedSnapshot: BigSyncRecordConflictSnapshot? = nil,
         validateAuthority: @escaping @BigSyncBackgroundActor @Sendable () throws -> Void = {}
     ) async throws {
         // Preserve setup authority while allowing legitimate provider creation.
@@ -12905,17 +12899,18 @@ extension RealmSwiftAdapter {
             throw BigSyncRecordContractError.staleConflict
         }
         for realm in provider.targetReaderRealms ?? [] {
-            guard BigSyncRealmConfiguration.facts(for: realm).hasConflicts,
-                  let snapshot = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: conflictID),
-                  snapshot.namespace == context.namespace, !snapshot.isResolved else { continue }
-            let name = snapshot.recordName, typeName = snapshot.entityType
-            let record = try BigSyncRecordPayload.decode(snapshot.incomingPayload)
+            guard let selected = committedConflictArchive(conflictID, namespace: context.namespace, in: realm)
+            else { continue }
+            try validateConflictAuthority()
+            try selected.validate(reviewedSnapshot)
+            let name = selected.name, typeName = selected.entity
+            let record = try selected.records(zone: recordZoneID).incoming
             try await writeTargetRealmPreservingEvidenceCache(realm) {
                 try validateConflictAuthority()
                 guard recordRebaseContext == context else { throw CancellationError() }
                 try context.validate(in: realm)
                 guard let previous = realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: conflictID),
-                      !previous.isResolved, previous.namespace == context.namespace,
+                      selected.matches(previous),
                       BigSyncConflictReview.current(in: realm, namespace: context.namespace, name: name)?.id == conflictID,
                       let type = realmObjectClass(name: typeName),
                       let id = getObjectIdentifier(recordName: name, entityType: typeName),

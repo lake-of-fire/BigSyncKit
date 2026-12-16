@@ -1798,8 +1798,8 @@ extension CloudKitSynchronizer {
                 if let context = activeRunContext {
                     try markConfiguredZoneEstablished(
                         zoneID,
-                        accountScopeIdentifier:
-                            context.accountScopeIdentifier
+                        accountScopeIdentifier: context.accountScopeIdentifier,
+                        validating: context
                     )
                 }
                 try validateFetchOwner()
@@ -2090,7 +2090,8 @@ extension CloudKitSynchronizer {
             if let context = activeRunContext {
                 try markConfiguredZoneEstablished(
                     zoneID,
-                    accountScopeIdentifier: context.accountScopeIdentifier
+                    accountScopeIdentifier: context.accountScopeIdentifier,
+                    validating: context
                 )
             }
         } catch {
@@ -2140,7 +2141,8 @@ extension CloudKitSynchronizer {
                 }
                 try markConfiguredZoneEstablished(
                     zoneID,
-                    accountScopeIdentifier: context.accountScopeIdentifier
+                    accountScopeIdentifier: context.accountScopeIdentifier,
+                    validating: context
                 )
                 logger.info(
                     "QSCloudKitSynchronizer >> Created custom record zone: \(newZone.description)"

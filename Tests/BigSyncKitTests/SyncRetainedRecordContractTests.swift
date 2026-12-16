@@ -531,6 +531,45 @@ final class SyncRetainedRecordContractTests: XCTestCase {
 
 #if DEBUG
     @BigSyncBackgroundActor
+    func testDecisionUsesCommittedPayloadDuringAnotherOwnersProvisionalEdit() async throws {
+        let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
+        let row = try XCTUnwrap(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: old.id))
+        let replacement = try BigSyncRecordPayload.encode(record(adapter, title: "uncommitted"))
+        try realm.beginWrite()
+        defer {
+            adapter._testBeforeRecordConflictDecisionWrite = nil
+            if realm.isInWriteTransaction { realm.cancelWrite() }
+        }
+        row.incomingPayload = replacement
+        adapter._testBeforeRecordConflictDecisionWrite = {
+            XCTAssertTrue(realm.isInWriteTransaction)
+            if realm.isInWriteTransaction { realm.cancelWrite() }
+        }
+        try await adapter.resolveRecordConflict(id: old.id, expectedGeneration: old.generation,
+            choice: .useIncoming, reviewedSnapshot: old)
+        XCTAssertEqual(object.title, "theirs")
+        XCTAssertFalse(adapter.hasCurrentRecordConflict(id: old.id))
+    }
+
+    @BigSyncBackgroundActor
+    func testDecisionRejectsPayloadChangedUnderSameIDDuringWriterWait() async throws {
+        let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
+        let replacement = try BigSyncRecordPayload.encode(record(adapter, title: "different", time: 31))
+        adapter._testBeforeRecordConflictDecisionWrite = {
+            let current = try XCTUnwrap(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: old.id))
+            try realm.write { current.incomingPayload = replacement }
+        }
+        defer { adapter._testBeforeRecordConflictDecisionWrite = nil }
+        do {
+            try await adapter.resolveRecordConflict(id: old.id, expectedGeneration: old.generation, choice: .useIncoming)
+            XCTFail("Archive bytes changed during admission")
+        } catch BigSyncRecordContractError.staleConflict {}
+        XCTAssertEqual(object.title, "mine")
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, old.generation)
+        XCTAssertTrue(adapter.hasCurrentRecordConflict(id: old.id))
+    }
+
+    @BigSyncBackgroundActor
     func testConflictRechecksCurrentReviewAfterWriterWait() async throws {
         let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
         let second = record(adapter, title: "second", time: 30)
@@ -549,6 +588,94 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
 #endif
+
+    @BigSyncBackgroundActor
+    func testReviewFailsClosedWhenAdapterLosesItsTransportContext() async throws {
+        let (adapter, _, _, old) = try await unbasedRecoveryFixture()
+        adapter.mergePolicy = .server
+        XCTAssertFalse(adapter.hasCurrentRecordConflict(id: old.id))
+        XCTAssertThrowsError(try adapter.conflictReviews(allowUnreadable: true))
+        XCTAssertThrowsError(try adapter.exportPreservedRecordConflicts())
+        XCTAssertTrue(try adapter.unresolvedRecordConflicts().isEmpty)
+        adapter.mergePolicy = .custom
+        XCTAssertEqual(try adapter.conflictReviews(allowUnreadable: true).conflicts.first?.id, old.id)
+    }
+
+    @BigSyncBackgroundActor
+    func testArchivedPayloadReplacedAfterPreviewRequiresAnotherReview() async throws {
+        let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
+        let row = try XCTUnwrap(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: old.id))
+        let replacement = try BigSyncRecordPayload.encode(record(adapter, title: "changed since preview"))
+        try realm.write { row.incomingPayload = replacement }
+        do {
+            try await adapter.refreshRecordConflict(old.id, reviewedSnapshot: old)
+            XCTFail("Refresh used an unseen version")
+        } catch BigSyncRecordContractError.staleConflict {}
+        do {
+            try await adapter.resolveRecordConflict(id: old.id, expectedGeneration: old.generation,
+                choice: .useIncoming, reviewedSnapshot: old)
+            XCTFail("Decision used an unseen version")
+        } catch BigSyncRecordContractError.staleConflict {}
+        XCTAssertEqual(object.title, "mine")
+        XCTAssertFalse(row.isResolved)
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, old.generation)
+        let latest = try XCTUnwrap(try adapter.conflictReviews(allowUnreadable: true).conflicts.first)
+        XCTAssertEqual(latest.incomingTitle, "changed since preview")
+        try await adapter.resolveRecordConflict(id: latest.id, expectedGeneration: latest.generation,
+            choice: .useIncoming, reviewedSnapshot: latest)
+        XCTAssertEqual(object.title, "changed since preview")
+    }
+
+    @BigSyncBackgroundActor
+    func testUnreadableSiblingKeepsRawExportAndHealthyDecisionAvailable() async throws {
+        let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
+        let row = try XCTUnwrap(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: old.id))
+        let damaged = Data("damaged".utf8)
+        try realm.write {
+            let sibling = BigSyncRecordConflict(value: row)
+            sibling.id = "unreadable"
+            sibling.recordName = "RetainedContractRow.unreadable"
+            sibling.incomingPayload = damaged
+            realm.add(sibling)
+        }
+        XCTAssertThrowsError(try adapter.unresolvedRecordConflicts())
+        let reviews = try adapter.conflictReviews(allowUnreadable: true)
+        XCTAssertEqual(reviews.conflicts.map(\.id), [old.id])
+        XCTAssertEqual(reviews.unreadableCount, 1)
+        XCTAssertTrue(adapter.hasCurrentRecordConflict(id: old.id))
+        try await adapter.resolveRecordConflict(id: old.id, expectedGeneration: old.generation, choice: .useIncoming)
+        XCTAssertEqual(object.title, "theirs")
+        XCTAssertFalse(adapter.hasCurrentRecordConflict(id: old.id))
+        try await adapter.discardResolvedRecordConflictArchives()
+        let exported = try exportedConflictValues(adapter)
+        XCTAssertEqual(exported.count, 1)
+        XCTAssertEqual(exported.first?["incomingPayload"] as? Data, damaged)
+        XCTAssertEqual(try adapter.conflictReviews(allowUnreadable: true).unreadableCount, 1)
+    }
+
+    @BigSyncBackgroundActor
+    func testForeignRecordArchiveCannotBeRelabeledByRefreshOrResolution() async throws {
+        let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
+        let row = try XCTUnwrap(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: old.id))
+        let other = CKRecord(recordType: row.entityType, recordID:
+            .init(recordName: row.recordName + "-other", zoneID: adapter.recordZoneID))
+        try realm.write { row.incomingPayload = try BigSyncRecordPayload.encode(other) }
+        let reviews = try adapter.conflictReviews(allowUnreadable: true)
+        XCTAssertTrue(reviews.conflicts.isEmpty)
+        XCTAssertEqual(reviews.unreadableCount, 1)
+        do {
+            try await adapter.refreshRecordConflict(old.id)
+            XCTFail("Refresh relabeled a foreign payload")
+        } catch BigSyncRecordContractError.staleConflict {}
+        do {
+            try await adapter.resolveRecordConflict(id: old.id, expectedGeneration: old.generation, choice: .useIncoming)
+            XCTFail("An unrelated record was applied")
+        } catch BigSyncRecordContractError.staleConflict {}
+        XCTAssertEqual(realm.objects(BigSyncRecordConflict.self).count, 1)
+        XCTAssertFalse(row.isResolved)
+        XCTAssertEqual(object.title, "mine")
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, old.generation)
+    }
 
     @BigSyncBackgroundActor
     func testConflictWithIncompatibleCodecCannotBeReinterpretedOrRelabeled() async throws {
@@ -1523,15 +1650,16 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     func testRevokedResolutionAuthorityCannotCommitEitherChoice() async throws {
         for choice: BigSyncRecordConflictChoice in [.keepLocal, .useIncoming] {
             let (adapter, realm, object, conflict) = try await unbasedRecoveryFixture()
-            let authority = RecoveryAuthority()
             let pending = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first).generation
             do {
                 try await adapter.resolveRecordConflict(id: conflict.id,
                     expectedGeneration: conflict.generation, choice: choice,
-                    validateAuthority: { try authority.validate() })
-                XCTFail("Authority was revoked after entry and before the target transaction")
+                    validateAuthority: {
+                        if realm.isInWriteTransaction { throw RecoveryAuthority.Failure.revoked }
+                    })
+                XCTFail("A revoked lease must abort the target transaction")
             } catch RecoveryAuthority.Failure.revoked { }
-            XCTAssertEqual(authority.calls, 2)
+            XCTAssertFalse(realm.isInWriteTransaction)
             XCTAssertEqual(object.title, "mine")
             XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, pending)
             XCTAssertEqual(try adapter.unresolvedRecordConflicts().map(\.id), [conflict.id])
@@ -1547,13 +1675,13 @@ final class SyncRetainedRecordContractTests: XCTestCase {
             object.refreshChangeMetadata(explicitlyModified: true)
         }
         let pending = try XCTUnwrap(realm.objects(BigSyncPendingMutation.self).first).generation
-        let authority = RecoveryAuthority()
         do {
-            try await adapter.refreshRecordConflict(conflict.id,
-                validateAuthority: { try authority.validate() })
+            try await adapter.refreshRecordConflict(conflict.id, validateAuthority: {
+                if realm.isInWriteTransaction { throw RecoveryAuthority.Failure.revoked }
+            })
             XCTFail("Refreshing evidence must revalidate authority inside its transaction")
         } catch RecoveryAuthority.Failure.revoked { }
-        XCTAssertEqual(authority.calls, 2)
+        XCTAssertFalse(realm.isInWriteTransaction)
         XCTAssertEqual(realm.objects(BigSyncRecordConflict.self).count, 1)
         XCTAssertEqual(try adapter.unresolvedRecordConflicts().first?.id, conflict.id)
         XCTAssertEqual(try adapter.unresolvedRecordConflicts().first?.generation, conflict.generation)
@@ -2052,6 +2180,7 @@ extension SyncRetainedRecordContractTests {
             // This local fixture transition models another owner's pending
             // archive update, not an acknowledged conflict-resolution command.
             archived.isResolved = true
+            XCTAssertTrue(adapter.hasCurrentRecordConflict(id: original.id))
             let during = try adapter.unresolvedRecordConflicts()
             XCTAssertEqual(during.map(\.id), [original.id])
             XCTAssertEqual(during.first?.localTitle, original.localTitle)

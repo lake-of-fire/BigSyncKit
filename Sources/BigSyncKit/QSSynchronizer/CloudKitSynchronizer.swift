@@ -1736,7 +1736,8 @@ public class CloudKitSynchronizer: NSObject {
 
     internal func markConfiguredZoneEstablished(
         _ zoneID: CKRecordZone.ID,
-        accountScopeIdentifier: String
+        accountScopeIdentifier: String,
+        validating context: RunContext? = nil
     ) throws {
         var state = try storedZoneLifecycleState(
             zoneID,
@@ -1746,14 +1747,17 @@ public class CloudKitSynchronizer: NSObject {
             accountScopeIdentifier: accountScopeIdentifier
         )
         if state["established"] as? Bool == true {
+            if let context { try checkSynchronizationAttempt(context.attemptID) }
             return
         }
         state["established"] = true
         try persistZoneLifecycleState(
             state,
             zoneID: zoneID,
-            accountScopeIdentifier: accountScopeIdentifier
+            accountScopeIdentifier: accountScopeIdentifier,
+            validating: context
         )
+        if let context { try checkRunContext(context) }
     }
 
     internal func markConfiguredZoneTerminal(
@@ -1876,15 +1880,38 @@ public class CloudKitSynchronizer: NSObject {
     private func persistZoneLifecycleState(
         _ state: [String: Any],
         zoneID: CKRecordZone.ID,
-        accountScopeIdentifier: String
+        accountScopeIdentifier: String,
+        validating context: RunContext? = nil
     ) throws {
         let key = zoneLifecycleStateKey(
             zoneID,
             accountScopeIdentifier: accountScopeIdentifier
         )
         let previousValue = try keyValueStore.bigSyncDurableObject(forKey: key)
+        // Reading existing state can reenter the owner. Recheck the exact
+        // run after those reads, then serialize only the marker mutation
+        // against synchronous account notifications. Run checks themselves
+        // read the fence and must stay outside its nonrecursive lock.
+        let generation: UInt64?
+        if let context {
+            guard accountScopeIdentifier == context.accountScopeIdentifier,
+                  let authorized = accountScopeAuthorityFence.authorizedInvalidationGenerationSnapshot
+            else { throw CancellationError() }
+            try checkRunContext(context)
+            generation = authorized
+        } else {
+            generation = nil
+        }
         do {
-            try keyValueStore.bigSyncSetDurably(value: state, forKey: key)
+            if let generation {
+                guard try accountScopeAuthorityFence.withAuthorizedInvalidationGeneration(generation, {
+                    try Task.checkCancellation()
+                    try keyValueStore.bigSyncSetDurably(value: state, forKey: key)
+                    return true
+                }) == true else { throw CancellationError() }
+            } else {
+                try keyValueStore.bigSyncSetDurably(value: state, forKey: key)
+            }
             guard let persisted = try storedZoneLifecycleState(
                 zoneID,
                 accountScopeIdentifier: accountScopeIdentifier
@@ -3413,6 +3440,35 @@ public class CloudKitSynchronizer: NSObject {
         // granting any run or journal writer authority.
         let fenceGeneration = accountScopeAuthorityFence
             .invalidationGenerationSnapshot
+
+        @BigSyncBackgroundActor
+        func checkPortActivation(_ requirementError: Error) throws {
+            try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+            guard !syncing, !synchronizationDrainIsActive,
+                  try pendingCloudAccountPortRequirement() == expected else {
+                throw requirementError
+            }
+            try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+        }
+
+        @BigSyncBackgroundActor
+        func readPortAccountIdentifier(_ requirementError: Error) async throws -> String {
+            try await waitForAccountAdmission(attemptID, fenceGeneration: fenceGeneration)
+            try checkPortActivation(requirementError)
+            let accountIdentifier: String
+            do {
+                accountIdentifier = try await accountIdentifierProvider()
+            } catch {
+                retainAccountRequestRetryFloor(CloudKitRetryConstraints(error).serverMinimum)
+                try checkPortActivation(requirementError)
+                throw error
+            }
+            try checkPortActivation(requirementError)
+            return accountIdentifier
+        }
+
+        try await waitForAccountAdmission(attemptID, fenceGeneration: fenceGeneration)
+        try checkPortActivation(BigSyncCloudAccountPortError.corruptRequirement)
         let statusProvider = accountStatusProvider
         let availability = await CloudKitAccountAvailabilityGate(
             statusProvider: { _ in
@@ -3420,18 +3476,14 @@ public class CloudKitSynchronizer: NSObject {
                     let status = try await statusProvider()
                     return status == .available ? .available : .unavailable(status)
                 } catch {
-                    return .failed
+                    return .failure(error)
                 }
             }
         ).availability(for: containerIdentifier)
-        try checkAccountValidationAttempt(
-            attemptID,
-            fenceGeneration: fenceGeneration
-        )
-        guard !syncing, !synchronizationDrainIsActive,
-              try pendingCloudAccountPortRequirement() == expected else {
-            throw BigSyncCloudAccountPortError.corruptRequirement
+        if case .cloudKitFailure(let retryAfter, _) = availability {
+            retainAccountRequestRetryFloor(retryAfter)
         }
+        try checkPortActivation(BigSyncCloudAccountPortError.corruptRequirement)
         switch availability {
         case .available:
             break
@@ -3445,29 +3497,19 @@ public class CloudKitSynchronizer: NSObject {
         case .failed, .cloudKitFailure:
             throw CKError(.accountTemporarilyUnavailable)
         }
-        let accountIdentifier = try await accountIdentifierProvider()
-        try checkAccountValidationAttempt(
-            attemptID,
-            fenceGeneration: fenceGeneration
+        let accountIdentifier = try await readPortAccountIdentifier(
+            BigSyncCloudAccountPortError.corruptRequirement
         )
         guard Self.accountScopeIdentifier(for: accountIdentifier)
-                == expected.destinationAccountScopeIdentifier,
-              try pendingCloudAccountPortRequirement() == expected else {
+                == expected.destinationAccountScopeIdentifier else {
             throw BigSyncCloudAccountPortError.corruptRequirement
         }
-        let confirmedAccountIdentifier = try await accountIdentifierProvider()
-        try checkAccountValidationAttempt(
-            attemptID,
-            fenceGeneration: fenceGeneration
+        let confirmedAccountIdentifier = try await readPortAccountIdentifier(
+            OneOffRecordZoneResetError.cloudKitAccountChanged
         )
-        guard confirmedAccountIdentifier == accountIdentifier,
-              try pendingCloudAccountPortRequirement() == expected else {
+        guard confirmedAccountIdentifier == accountIdentifier else {
             throw OneOffRecordZoneResetError.cloudKitAccountChanged
         }
-        try checkAccountValidationAttempt(
-            attemptID,
-            fenceGeneration: fenceGeneration
-        )
 
         guard try accountScopeAuthorityFence
             .withRevalidatedPortGeneration(fenceGeneration, {
@@ -4157,13 +4199,17 @@ public class CloudKitSynchronizer: NSObject {
         // A database cursor is not record-zone evidence. It may predate this
         // configured zone, so only the adapter's valid server record proof or
         // a previously persisted lifecycle marker may establish the zone.
-        if try await migratingAdapter.hasChangeFeedEstablishedServerEvidence() {
+        let hasEstablishedServerEvidence = try await migratingAdapter
+            .hasChangeFeedEstablishedServerEvidence()
+        try await revalidateRunContext(context)
+        if hasEstablishedServerEvidence {
             try markConfiguredZoneEstablished(
                 modelAdapter.recordZoneID,
-                accountScopeIdentifier: context.accountScopeIdentifier
+                accountScopeIdentifier: context.accountScopeIdentifier,
+                validating: context
             )
+            try checkRunContext(context)
         }
-        try await revalidateRunContext(context)
 
         try await migratingAdapter.prepareChangeFeedReset(
             accountScopeIdentifier: context.accountScopeIdentifier,

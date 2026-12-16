@@ -49,6 +49,7 @@ private final class SyncPhaseProbe {
     var onProgress: (@BigSyncBackgroundActor (String) -> Void)?
     var onPersist: (@BigSyncBackgroundActor () async throws -> Void)?
     var onSave: (@BigSyncBackgroundActor () async throws -> Void)?
+    var onReadEstablishedServerEvidence: (@BigSyncBackgroundActor () async -> Bool)?
     func accountIdentifier() async -> String {
         accountIdentifierCalls += 1
         if blockAccount { accountEntered?.fulfill(); await accountGate.wait() }
@@ -139,7 +140,10 @@ private class SyncPhaseAdapter: NSObject, ModelAdapter, @unchecked Sendable {
 // protocol; ordinary phase fixtures retain their original migration behavior.
 private final class LossBootstrapAdapter: SyncPhaseAdapter, ChangeFeedResetMigrating, @unchecked Sendable {
     private var bootstrapping = false
-    func hasChangeFeedEstablishedServerEvidence() async throws -> Bool { false }
+    @BigSyncBackgroundActor
+    func hasChangeFeedEstablishedServerEvidence() async throws -> Bool {
+        await probe.onReadEstablishedServerEvidence?() ?? false
+    }
     func prepareChangeFeedReset(accountScopeIdentifier: String, epoch: Int, mode: ChangeFeedResetMode) async throws {}
     func beginChangeFeedServerBootstrap(accountScopeIdentifier: String, epoch: Int, mode: ChangeFeedResetMode) async throws { bootstrapping = true }
     func isChangeFeedServerBootstrapActive() async -> Bool { bootstrapping }
@@ -153,6 +157,7 @@ private final class SyncPhaseStore: NSObject, DurableKeyValueStore {
     var rejectedReadKey: String?
     var rejectedWriteKey: String?
     var onDatabaseTokenWrite: (@Sendable () -> Void)?
+    var onZoneLifecycleRead: (@Sendable () -> Void)?
     private(set) var databaseTokenWrites = 0
     var persistedPropertyLists: [[String: Any]] {
         values.values.compactMap { $0 as? [String: Any] }
@@ -175,6 +180,10 @@ private final class SyncPhaseStore: NSObject, DurableKeyValueStore {
     func validateDurability() throws {}
     func durableObject(forKey key: String) throws -> Any? {
         if key == rejectedReadKey { throw DurableKeyValueStoreError.unavailable }
+        if key.contains("ZoneLifecycle.v3."), let callback = onZoneLifecycleRead {
+            onZoneLifecycleRead = nil
+            callback()
+        }
         return object(forKey: key)
     }
     func setDurably(value: Any?, forKey key: String) throws {
@@ -2118,6 +2127,50 @@ extension SyncPhaseAttemptOwnershipTests {
             let requests = await transport.zonePageCount
             XCTAssertEqual(requests, 1)
             XCTAssertEqual(sync.activeZoneTokens[zone], cursor)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testAccountPoisonDuringLifecycleReadCannotPublishEstablishment() async throws {
+        let store = SyncPhaseStore()
+        try await withFixture(migrating: true, store: store) { sync, adapter, probe, _ in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let fence = sync.accountScopeAuthorityFence
+            probe.onReadEstablishedServerEvidence = {
+                store.onZoneLifecycleRead = { fence.poison() }
+                return true
+            }
+            try await Self.expectCancellation {
+                try await sync.beginChangeFeedMigrationIfNeeded(context: context)
+            }
+            XCTAssertTrue(fence.rejectsAuthority)
+            XCTAssertFalse(try sync.configuredZoneIsEstablished(adapter.recordZoneID))
+            XCTAssertTrue(probe.savedTokens.isEmpty)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testRevokedMigrationCannotMarkZoneEstablishedFromLateAdapterEvidence() async throws {
+        try await withFixture(migrating: true) { sync, adapter, probe, _ in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let evidenceRequested = expectation(description: "migration awaits zone evidence")
+            let release = SyncPhaseGate()
+            probe.onReadEstablishedServerEvidence = {
+                evidenceRequested.fulfill()
+                await release.wait()
+                return true
+            }
+            let migration = Task { @BigSyncBackgroundActor in
+                try await sync.beginChangeFeedMigrationIfNeeded(context: context)
+            }
+
+            await fulfillment(of: [evidenceRequested], timeout: 2)
+            sync.accountScopeAuthorityFence.poison()
+            await release.open()
+            try await Self.expectCancellation { try await migration.value }
+
+            XCTAssertFalse(try sync.configuredZoneIsEstablished(adapter.recordZoneID))
+            XCTAssertTrue(probe.savedTokens.isEmpty)
         }
     }
 
