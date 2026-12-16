@@ -8,6 +8,10 @@ enum BigSyncUploadWindow {
     static let size = 64
 }
 
+private enum UploadWindowRollback: Error {
+    case noCandidateFits
+}
+
 extension RealmSwiftAdapter {
     /// Group adjacent uploads for the same target. Non-contract rows pass
     /// through without opening a write or carrying Realm values into a task.
@@ -51,8 +55,9 @@ extension RealmSwiftAdapter {
         return output
     }
 
-    /// On a capacity failure roll the *entire* write back, including note
-    /// scrubbing, before trying smaller groups. Never commit half a candidate.
+    /// Skip capacity misses that precede any candidate mutation. If a note
+    /// was scrubbed or a submission retired, roll back the entire write
+    /// before trying smaller groups. Never commit half a candidate.
     @BigSyncBackgroundActor
     private func stageContractGroup(
         _ items: ArraySlice<PreparedRecordUpload>, context: BigSyncRecordRebaseContext,
@@ -72,16 +77,22 @@ extension RealmSwiftAdapter {
                 var result = [PreparedRecordUpload]()
                 for item in items {
                     try validateOwner()
-                    result.append(try stageContractUpload(item, in: realm, budget: &budget,
-                                                          validateOwner: validateOwner))
+                    if let staged = try stageContractUpload(item, in: realm, budget: &budget,
+                                                            validateOwner: validateOwner) {
+                        result.append(staged)
+                    }
                     try validateOwner()
                 }
                 try context.validate(in: realm)
                 try validateOwner()
+                guard !result.isEmpty else { throw UploadWindowRollback.noCandidateFits }
                 return result
             }
             try validateOwner()
             return staged
+        } catch UploadWindowRollback.noCandidateFits {
+            try validateOwner()
+            throw BigSyncRecordContractError.evidenceCapacityExceeded
         } catch BigSyncRecordContractError.evidenceCapacityExceeded {
             try validateOwner()
             guard items.count > 1 else { throw BigSyncRecordContractError.evidenceCapacityExceeded }
@@ -102,7 +113,7 @@ extension RealmSwiftAdapter {
     private func stageContractUpload(
         _ item: PreparedRecordUpload, in realm: Realm, budget: inout BigSyncEvidenceBudget,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
-    ) throws -> PreparedRecordUpload {
+    ) throws -> PreparedRecordUpload? {
         let record = item.record
         guard let proof = item.comparisonBase, let generation = item.generation,
               proof.context == budget.context,
@@ -159,7 +170,8 @@ extension RealmSwiftAdapter {
         if let deletedText {
             try store.rememberDeletedNoteText(deletedText, record: record)
         }
-        if let submitted = store.submission(recordName: name) {
+        let previous = store.submission(recordName: name)
+        if let submitted = previous {
             let signatureMatches = compiledContract?.acceptsBaselineSignature(submitted.schemaSignature)
                 ?? (submitted.schemaSignature == proof.schemaSignature)
             // A prior live save may have reached the server. Retain just
@@ -197,13 +209,17 @@ extension RealmSwiftAdapter {
             // upgrades, namespace rotations, and invalidated baselines.
             budget.retire(submitted, in: realm)
         }
-        try store.stage(record: record, generation: generation, proof: proof,
-                        supersededNoteDigest: supersededNoteDigest, budget: &budget)
-        guard let submitted = store.submission(recordName: name) else {
-            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+        let identity: String
+        do {
+            identity = try store.stage(record: record, generation: generation, proof: proof,
+                                       supersededNoteDigest: supersededNoteDigest, budget: &budget)
+        } catch BigSyncRecordContractError.evidenceCapacityExceeded where !deletingNote && previous == nil {
+            // No target changes for this item. Continue in the same write
+            // so a full archive is scanned once for the entire window.
+            return nil
         }
         return .init(record: record, generation: generation, comparisonBase:
             .init(context: proof.context, revision: proof.revision, fields: proof.fields,
-                  schemaSignature: proof.schemaSignature, submissionIdentity: submitted.candidateIdentity))
+                  schemaSignature: proof.schemaSignature, submissionIdentity: identity))
     }
 }

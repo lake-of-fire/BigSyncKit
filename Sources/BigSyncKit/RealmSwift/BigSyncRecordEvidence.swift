@@ -21,6 +21,12 @@ public final class BigSyncRecordSubmission: Object {
     /// tag), comparison revision, generation and digests. Equal user values in
     /// a recreated lifetime are not the same submitted candidate.
     var candidateIdentity: String {
+        identity(payload: payload, fields: Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0.value) }))
+    }
+
+    // Staging already owns these bytes. Do not fetch the blob and every map
+    // entry back through Realm just to hash the values we are inserting.
+    fileprivate func identity(payload: Data, fields: [String: Data]) -> String {
         let payloadDigest = Data(SHA256.hash(data: payload)).base64EncodedString()
         let fieldParts = fields.keys.sorted().flatMap { [$0, fields[$0]!.base64EncodedString()] }
         return "submission-v1:" + BigSyncRecordPayload.identity([
@@ -172,6 +178,8 @@ struct BigSyncRecordPayload: Codable {
         return record
     }
 
+    private static let hex = Array("0123456789abcdef".utf8)
+
     static func identity(_ parts: [String]) -> String {
         var hash = SHA256()
         for part in parts {
@@ -180,7 +188,13 @@ struct BigSyncRecordPayload: Codable {
             withUnsafeBytes(of: &size) { hash.update(data: Data($0)) }
             hash.update(data: bytes)
         }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+        var result = [UInt8]()
+        result.reserveCapacity(SHA256.Digest.byteCount * 2)
+        for byte in hash.finalize() {
+            result.append(hex[Int(byte >> 4)])
+            result.append(hex[Int(byte & 0x0f)])
+        }
+        return String(decoding: result, as: UTF8.self)
     }
 }
 
@@ -297,15 +311,15 @@ struct BigSyncRecordEvidenceStore {
     func stage(record: CKRecord, generation: String, proof: BigSyncPreparedRecordBase,
                supersededNoteDigest: String? = nil) throws {
         var budget = BigSyncEvidenceBudget(context: context)
-        try stage(record: record, generation: generation, proof: proof,
+        _ = try stage(record: record, generation: generation, proof: proof,
                   supersededNoteDigest: supersededNoteDigest, budget: &budget)
     }
 
     func stage(record: CKRecord, generation: String, proof: BigSyncPreparedRecordBase,
-               supersededNoteDigest: String?, budget: inout BigSyncEvidenceBudget) throws {
+               supersededNoteDigest: String?, budget: inout BigSyncEvidenceBudget) throws -> String {
         precondition(realm.isInWriteTransaction && budget.context == context)
         try context.validate(in: realm)
-        guard submission(recordName: record.recordID.recordName) == nil else { return }
+        if let existing = submission(recordName: record.recordID.recordName) { return existing.candidateIdentity }
         let payload = try BigSyncRecordPayload.encode(record, supersededNoteDigest: supersededNoteDigest)
         try budget.admit(payload.count, in: realm)
         let row = BigSyncRecordSubmission()
@@ -317,7 +331,9 @@ struct BigSyncRecordEvidenceStore {
         row.comparisonRevision = proof.revision
         row.payload = payload
         for (key, value) in proof.fields { row.fields[key] = value }
+        let identity = row.identity(payload: payload, fields: proof.fields)
         realm.add(row)
+        return identity
     }
 
     func isBlocked(recordName: String) -> Bool {
@@ -332,13 +348,10 @@ struct BigSyncRecordEvidenceStore {
     func preserveConflict(
         record: CKRecord, object: Object, generation: String, revision: String?,
         signature: String, incomingFields: [String: Data],
-        reason: String = "missing-accepted-baseline"
+        reason: String = "missing-accepted-baseline", replacingID: String? = nil
     ) throws -> String {
         precondition(realm.isInWriteTransaction)
         try context.validate(in: realm)
-        let localRecord = try BigSyncRecordPayload.record(from: object, recordID: record.recordID)
-        let local = try BigSyncRecordPayload.encode(localRecord)
-        let remote = try BigSyncRecordPayload.encode(record)
         let localFields = try BigSyncRecordFingerprint.fields(of: object)
         // A late acknowledgement can advance accepted evidence without
         // advancing the newer local generation. Refresh must produce a new
@@ -352,10 +365,16 @@ struct BigSyncRecordEvidenceStore {
         // an earlier preserved candidate with the same local generation.
         identity += incomingFields.keys.sorted().map { "incoming:" + $0 + ":" + incomingFields[$0]!.base64EncodedString() }
         let id = BigSyncRecordPayload.identity(identity)
-        if realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: id) != nil { return id }
+        // Redelivery needs no CKRecord copies, asset reads or re-encoding.
+        if realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: id) != nil {
+            if let replacingID, id != replacingID { throw BigSyncRecordContractError.staleConflict }
+            return id
+        }
+        let localRecord = try BigSyncRecordPayload.record(from: object, recordID: record.recordID)
+        let local = try BigSyncRecordPayload.encode(localRecord)
+        let remote = try BigSyncRecordPayload.encode(record)
         var budget = BigSyncEvidenceBudget(context: context)
-        try budget.admit(local.count + remote.count, in: realm,
-                         replacingReviewFor: record.recordID.recordName)
+        try budget.admit(local.count + remote.count, in: realm, as: .conflict(replacingID: replacingID))
         let row = BigSyncRecordConflict()
         row.id = id
         row.recordName = record.recordID.recordName

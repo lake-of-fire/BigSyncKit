@@ -188,6 +188,40 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testRetainedSubmissionMustStillAuthorizeTransportAfterPreparation() async throws {
+        let (adapter, realm) = try await fixture()
+        let object = RetainedContractRow()
+        try realm.write {
+            realm.add(object)
+            object.title = "first"
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let prepared = try await adapter.preparedRecordsToUpload(limit: 10, restrictedToEntityType: nil)
+        XCTAssertEqual(prepared.count, 1)
+        let submission = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first)
+        let original = submission.payload
+        try realm.write {
+            object.title = "later"
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        // The original candidate could already have reached the server.
+        XCTAssertNoThrow(try adapter.validateCurrentUploadTargets(prepared))
+        try realm.write { submission.payload = Data("replacement".utf8) }
+        XCTAssertThrowsError(try adapter.validateCurrentUploadTargets(prepared)) {
+            XCTAssertTrue($0 is RealmSwiftInboundTargetChangedError)
+        }
+        try realm.write { submission.payload = original }
+        XCTAssertNoThrow(try adapter.validateCurrentUploadTargets(prepared))
+        try realm.write { realm.delete(submission) }
+        XCTAssertThrowsError(try adapter.validateCurrentUploadTargets(prepared)) {
+            XCTAssertTrue($0 is RealmSwiftInboundTargetChangedError)
+        }
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
+        XCTAssertEqual(object.title, "later")
+    }
+
+    @BigSyncBackgroundActor
     func testClearIsASaveAndItsAcknowledgementRetainsTheRow() async throws {
         let (adapter, realm) = try await fixture()
         _ = try await deliver([record(adapter, count: 7)], to: adapter)
@@ -571,6 +605,43 @@ final class SyncRetainedRecordContractTests: XCTestCase {
 
 #if DEBUG
     @BigSyncBackgroundActor
+    func testOlderDeliveriesForOneRecordStillConsumeArchiveCapacity() async throws {
+        let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
+        let context = try XCTUnwrap(adapter.recordRebaseContext)
+        let original = try XCTUnwrap(realm.object(ofType: BigSyncRecordConflict.self, forPrimaryKey: old.id))
+        let size = original.localPayload.count + original.incomingPayload.count
+        try realm.write {
+            for index in 1...BigSyncRecordEvidenceLimits.maximumConflictCount {
+                let copy = BigSyncRecordConflict(value: original)
+                copy.id = "older-\(index)"
+                copy.createdAt = original.createdAt.addingTimeInterval(-Double(index))
+                realm.add(copy)
+            }
+            var budget = BigSyncEvidenceBudget(context: context, limit: size)
+            XCTAssertThrowsError(try budget.admit(1, in: realm)) {
+                XCTAssertEqual($0 as? BigSyncRecordContractError, .evidenceCapacityExceeded)
+            }
+            var newDelivery = BigSyncEvidenceBudget(context: context)
+            XCTAssertThrowsError(try newDelivery.admit(size, in: realm, as: .conflict(replacingID: nil))) {
+                XCTAssertEqual($0 as? BigSyncRecordContractError, .evidenceCapacityExceeded)
+            }
+            var replacement = BigSyncEvidenceBudget(context: context, limit: size)
+            try replacement.admit(size, in: realm, as: .conflict(replacingID: old.id))
+            var growing = BigSyncEvidenceBudget(context: context, limit: size)
+            XCTAssertThrowsError(try growing.admit(size + 1, in: realm, as: .conflict(replacingID: old.id)))
+            object.title = "new typing"
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        XCTAssertEqual(try adapter.unresolvedRecordConflicts().map(\.id), [old.id])
+        try await adapter.refreshRecordConflict(old.id)
+        let current = try XCTUnwrap(try adapter.unresolvedRecordConflicts().first)
+        XCTAssertNotEqual(current.id, old.id)
+        try await adapter.resolveRecordConflict(id: current.id, expectedGeneration: current.generation, choice: .useIncoming)
+        XCTAssertTrue(try adapter.unresolvedRecordConflicts().isEmpty)
+        XCTAssertEqual(realm.objects(BigSyncRecordConflict.self).count, BigSyncRecordEvidenceLimits.maximumConflictCount + 2)
+    }
+
+    @BigSyncBackgroundActor
     func testConflictRefreshCanReplaceReviewAtCapacity() async throws {
         let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
         let context = try XCTUnwrap(adapter.recordRebaseContext)
@@ -585,10 +656,10 @@ final class SyncRetainedRecordContractTests: XCTestCase {
             }
             let size = original.localPayload.count + original.incomingPayload.count
             var budget = BigSyncEvidenceBudget(context: context, limit: count * size)
-            try budget.admit(size, in: realm, replacingReviewFor: original.recordName)
+            try budget.admit(size, in: realm, as: .conflict(replacingID: original.id))
             XCTAssertEqual(budget.used, count * size)
             var extra = BigSyncEvidenceBudget(context: context)
-            XCTAssertThrowsError(try extra.admit(1, in: realm, replacingReviewFor: "extra")) {
+            XCTAssertThrowsError(try extra.admit(1, in: realm, as: .conflict(replacingID: nil))) {
                 XCTAssertEqual($0 as? BigSyncRecordContractError, .evidenceCapacityExceeded)
             }
             object.title = "new typing"
@@ -642,7 +713,37 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
-    func testUploadCapacityRollsBackGroupAndDrainsSmallerBatches() async throws {
+    func testFullBudgetExaminesEachFreshCandidateOnlyOnce() async throws {
+        @BigSyncBackgroundActor final class Visits { var count = 0 }
+        let (adapter, realm) = try await fixture()
+        let visits = Visits()
+        let size = BigSyncUploadWindow.size
+        try realm.write {
+            for index in 0..<size {
+                let object = RetainedContractRow()
+                object.id = "item-\(index)"
+                realm.add(object)
+                object.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        adapter._testEvidenceByteLimit = 0
+        adapter._testAfterUploadPreparationIdentityValidation = { visits.count += 1 }
+        defer {
+            adapter._testEvidenceByteLimit = nil
+            adapter._testAfterUploadPreparationIdentityValidation = nil
+        }
+        do {
+            _ = try await adapter.prepareUploadBatch(limit: size)
+            XCTFail("A full evidence budget must signal backpressure")
+        } catch BigSyncRecordContractError.evidenceCapacityExceeded {}
+        XCTAssertEqual(visits.count, size)
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, size)
+        XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+    }
+
+    @BigSyncBackgroundActor
+    func testUploadCapacityDrainsSmallerBatches() async throws {
         let (adapter, realm) = try await fixture()
         try realm.write {
             for key in ["a", "b", "c"] {
@@ -727,6 +828,22 @@ final class SyncRetainedRecordContractTests: XCTestCase {
         XCTAssertThrowsError(try BigSyncRecordPayload.encode(record)) { error in
             XCTAssertEqual(error as? BigSyncRecordContractError, .evidenceCapacityExceeded)
         }
+    }
+
+    func testEvidenceIdentityRetainsLengthFramedUTF8AndLowercaseHex() {
+        XCTAssertEqual(BigSyncRecordPayload.identity(["bigsync-conflict-v1", "未読:🌿", ""]),
+                       "47b48ebc4b4ccf9c5971f07fc0a327aca65ee089de96d87bbb9c6d6deecfff8a")
+    }
+
+    func testConflictPreviewDecodesArchivedReadingHistoryCounts() throws {
+        let record = CKRecord(recordType: "ArticleReadControlV2")
+        record["stableSentenceCount"] = BigSyncStringEncodedIntegerCodec.encode(13) as CKRecordValue
+        record["stableSegmentCount"] = BigSyncStringEncodedIntegerCodec.encode(49) as CKRecordValue
+        let restored = try BigSyncRecordPayload.decode(BigSyncRecordPayload.encode(record))
+        XCTAssertEqual(BigSyncConflictReview.details(restored),
+                       [Int64(13).formatted() + " sentences", Int64(49).formatted() + " segments"])
+        restored["stableSegmentCount"] = "049" as CKRecordValue
+        XCTAssertEqual(BigSyncConflictReview.details(restored), [Int64(13).formatted() + " sentences"])
     }
 
     func testConflictPreviewShowsProgressWithIdenticalTitles() {

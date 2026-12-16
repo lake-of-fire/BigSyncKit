@@ -52,8 +52,9 @@ enum BigSyncConflictReview {
         }
         for (key, unit) in [("wordsRead", "words read"), ("charactersRead", "characters read"),
                             ("stableSentenceCount", "sentences"), ("stableSegmentCount", "segments")] {
-            if let value = record[key] as? NSNumber {
-                result.append(value.int64Value.formatted() + " " + unit)
+            let raw = record[key]
+            if let count = (raw as? NSNumber)?.int64Value ?? BigSyncStringEncodedIntegerCodec.decode(raw) {
+                result.append(count.formatted() + " " + unit)
             }
         }
         if let duration = record["activeDuration"] as? NSNumber, duration.doubleValue.isFinite {

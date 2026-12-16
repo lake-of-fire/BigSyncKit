@@ -12508,12 +12508,14 @@ extension RealmSwiftAdapter {
 
     private func preserveUnbasedConflict(
         record: CKRecord, object: Object, generation: String, revision: String?,
-        signature: String, context: BigSyncRecordRebaseContext, in realm: Realm
+        signature: String, context: BigSyncRecordRebaseContext, in realm: Realm,
+        replacingID: String? = nil
     ) throws -> String {
         try BigSyncRecordEvidenceStore(context: context, realm: realm).preserveConflict(
             record: record, object: object, generation: generation,
             revision: revision, signature: signature,
-            incomingFields: BigSyncRecordFingerprint.fields(of: decodedComparisonObject(record, type: type(of: object))))
+            incomingFields: BigSyncRecordFingerprint.fields(of: decodedComparisonObject(record, type: type(of: object))),
+            replacingID: replacingID)
     }
 
     private func preserveConflictingTextIfNeeded(
@@ -12658,13 +12660,20 @@ extension RealmSwiftAdapter: CurrentMutationValidatingAdapter {
               let key = getObjectIdentifier(recordName: name, entityType: entity) else { return false }
         let snapshot = snapshots[entity] ?? committedRealmReadSnapshot(in: target)
         snapshots[entity] = snapshot
-        guard !recordIsBlocked(name, entityType: entity, targetReadSnapshot: snapshot) else { return false }
-        guard BigSyncRecordLifecycle.usesVersionedNoteDeletion(type) else { return true }
-        guard let note = snapshot.object(ofType: type, forPrimaryKey: key) as? SoftDeletable,
+        // A newer edit can still need reconciliation of its predecessor.
+        // Match the submitted generation to the prepared candidate, not to
+        // the latest authored generation. An import or decision may have
+        // retired the submission entirely while account validation waited.
+        guard !recordIsBlocked(name, entityType: entity, targetReadSnapshot: snapshot),
               let mutation = snapshot.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
               pendingMutationIsEligibleForActiveTransport(mutation),
               let submitted = matchingSubmission(recordName: name, context: context, in: snapshot),
-              submitted.candidateIdentity == item.comparisonBase?.submissionIdentity else { return false }
+              submitted.generation == item.generation,
+              submitted.candidateIdentity == item.comparisonBase?.submissionIdentity,
+              let object = snapshot.object(ofType: type, forPrimaryKey: key),
+              !BigSyncRecordLifecycle.isPhysicalDeletion(object) else { return false }
+        guard BigSyncRecordLifecycle.usesVersionedNoteDeletion(type) else { return true }
+        guard let note = object as? SoftDeletable else { return false }
         return note.isDeleted == (item.record["isDeleted"] as? Bool)
     }
 
@@ -12921,7 +12930,7 @@ extension RealmSwiftAdapter {
                     generation: pending.generation,
                     revision: realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
                         .flatMap { ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty)) ? $0.revision : nil },
-                    signature: contract.signature, context: context, in: realm)
+                    signature: contract.signature, context: context, in: realm, replacingID: conflictID)
                 if nextID != conflictID { previous.isResolved = true }
 #if DEBUG
                 try _testAfterConflictRecoveryEvidenceMutation?()
