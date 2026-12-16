@@ -847,6 +847,9 @@ public actor BigSyncBackgroundActor {
         guard !Task.isCancelled, ifCurrent() else { return nil }
 
         guard let realmSynchronizer else {
+            // No worker can own a pending wakeup. A configured worker keeps
+            // its timers until this request actually wins admission below.
+            retireWakeups(winner: nil)
             logger?.warning("QSCloudKitSynchronizer >> Synchronization requested before background synchronizer configuration completed")
             return nil
         }
