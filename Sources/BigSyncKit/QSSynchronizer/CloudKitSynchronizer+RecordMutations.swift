@@ -387,10 +387,14 @@ extension CloudKitSynchronizer {
         while true {
             try checkSynchronizationAttempt(attemptID)
             let requestedBatchSize = min(batchSize, sizeLimitCeiling ?? batchSize)
-            let prepared = try await adapter.preparedRecordsToUpload(
-                limit: requestedBatchSize,
-                restrictedToEntityType: restrictedToEntityType
-            )
+            let prepared: [PreparedRecordUpload]
+            if let realm = adapter as? RealmSwiftAdapter {
+                prepared = try await realm.prepareDrainUploads(
+                    limit: requestedBatchSize, restrictedToEntityType: restrictedToEntityType)
+            } else {
+                prepared = try await adapter.preparedRecordsToUpload(
+                    limit: requestedBatchSize, restrictedToEntityType: restrictedToEntityType)
+            }
             try checkSynchronizationAttempt(attemptID)
             guard !prepared.isEmpty else { return }
             lastUploadPerformedMutations = true

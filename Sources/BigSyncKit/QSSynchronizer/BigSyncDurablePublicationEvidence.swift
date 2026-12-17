@@ -176,6 +176,11 @@ extension CloudKitSynchronizer {
     }
 
     private func currentAccountIdentifierForRestoration() async throws -> String? {
+        // Another attempt may deliver its server deadline while this one
+        // inspects Realm. Leave restoration pending so the worker can retry
+        // after the floor only if it still has permission.
+        try Task.checkCancellation()
+        guard accountRequestRetryDelayNanoseconds == nil else { throw CancellationError() }
         do {
             return try await accountIdentifierProvider()
         } catch let error as CKError

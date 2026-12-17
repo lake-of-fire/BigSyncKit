@@ -35,6 +35,37 @@ extension CloudKitSynchronizerAccountFencingTests {
     }
 
     @BigSyncBackgroundActor
+    func testLateRetryFloorPreventsBothPublicationIdentityProbesUntilDeadline() async throws {
+        @BigSyncBackgroundActor final class Probe {
+            weak var owner: CloudKitSynchronizer?
+            var requests = 0
+            func identify() -> String {
+                requests += 1
+                owner?.retainAccountRequestRetryFloor(120)
+                owner = nil
+                return "account-a"
+            }
+        }
+        let probe = Probe()
+        let (sync, _) = try await publicationTailFixture { await probe.identify() }
+        let clock = PortAccountRetryClock()
+        sync.accountRequestRetryClock = { clock.now }
+        let before = probe.requests
+        probe.owner = sync
+        for _ in 0..<2 {
+            do {
+                _ = try await sync.restoredDurablePublicationEvidence()
+                XCTFail("The late deadline must defer publication inspection")
+            } catch is CancellationError {}
+            XCTAssertEqual(probe.requests, before + 1)
+        }
+        clock.advance(by: 120_000_000_000)
+        let evidence = try await sync.restoredDurablePublicationEvidence()
+        XCTAssertNotNil(evidence)
+        XCTAssertEqual(probe.requests, before + 3)
+    }
+
+    @BigSyncBackgroundActor
     func testFinalPublicationInspectionRejectsReentrantFencePoison() async throws {
         let (sync, adapter) = try await publicationTailFixture()
         adapter.publicationEpochInspectionHook = {
