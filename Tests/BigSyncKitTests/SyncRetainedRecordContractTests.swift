@@ -150,7 +150,7 @@ final class SyncRetainedRecordContractTests: XCTestCase {
         var config = Realm.Configuration()
         config.inMemoryIdentifier = "retained-target-" + UUID().uuidString
         config.objectTypes = [RetainedContractRow.self, BoundContractControl.self, ContractRecoveryNote.self,
-                              UnadoptedContractRow.self, BigSyncPendingMutation.self]
+                              UnadoptedContractRow.self, W1VersionedNote.self, BigSyncPendingMutation.self]
         BigSyncMutationPolicy.enableRecordRebasing(in: &config)
         BigSyncMutationPolicy(excludedClassNames: []).install(configurations: [config],
             mutationJournalIdentityProvider: { .init(installationIdentifier: "local", replicaBindingGenerationIdentifier: "binding") })
@@ -930,6 +930,36 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testObsoleteSubmissionRejectsCanonicallyEquivalentFieldKeys() async throws {
+        let (adapter, realm) = try await fixture()
+        let object = RetainedContractRow()
+        try realm.write {
+            realm.add(object)
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        _ = try await adapter.prepareUploadBatch(limit: 1)
+        let slot = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first)
+        let generation = slot.generation
+        let count = slot.fields.count
+        try realm.write {
+            slot.comparisonRevision = "obsolete"
+            slot.fields["\u{e9}"] = Data([1])
+            slot.fields["e\u{301}"] = Data([2])
+        }
+        XCTAssertEqual(slot.fields.count, count + 2)
+        XCTAssertNil(slot.candidateIdentity)
+        do {
+            _ = try await adapter.prepareUploadBatch(limit: 1)
+            XCTFail("Ambiguous evidence must not be replaced")
+        } catch BigSyncRecordRebaseError.inconsistentReceipt(let name) {
+            XCTAssertEqual(name, slot.recordName)
+        }
+        XCTAssertFalse(slot.isInvalidated)
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, generation)
+    }
+
+    @BigSyncBackgroundActor
     func testFullBudgetExaminesEachFreshCandidateOnlyOnce() async throws {
         @BigSyncBackgroundActor final class Visits { var count = 0 }
         let (adapter, realm) = try await fixture()
@@ -979,17 +1009,22 @@ final class SyncRetainedRecordContractTests: XCTestCase {
                 throw Rollback.rejected
             }
         } catch Rollback.rejected {}
+        XCTAssertEqual(rejections.bytes(in: realm.freeze(), context: context), 42)
+        XCTAssertEqual(rejections.scanCount, 1)
         do {
             try realm.write {
                 var budget = BigSyncEvidenceBudget(context: context, limit: 42)
                 budget.rejections = rejections
                 XCTAssertThrowsError(try budget.admit(1, in: realm))
                 XCTAssertEqual(budget.used, 42)
+                rejections.remember(budget, in: realm)
                 try budget.admit(42, in: realm, as: .submission(replacing: previous))
                 XCTAssertEqual(budget.used, 42)
                 throw Rollback.rejected
             }
         } catch Rollback.rejected {}
+        XCTAssertEqual(rejections.bytes(in: realm.freeze(), context: context), 42)
+        XCTAssertEqual(rejections.scanCount, 2, "Only the live writer needs a new count")
         // The committed Realm handle is unchanged until this write ends.
         // A callback has already freed space in the live transaction.
         try realm.write {
@@ -1049,6 +1084,7 @@ final class SyncRetainedRecordContractTests: XCTestCase {
             for index in 0..<count {
                 let object = RetainedContractRow()
                 object.id = "full-\(index)"
+                object.isDeleted = !index.isMultiple(of: 2)
                 realm.add(object)
                 object.refreshChangeMetadata(explicitlyModified: true)
             }
@@ -1162,6 +1198,139 @@ final class SyncRetainedRecordContractTests: XCTestCase {
         XCTAssertEqual(saves, [ContractRecoveryNote.className(), priority])
         XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
         XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+    }
+
+    @BigSyncBackgroundActor
+    func testPriorityDrainCanReplaceInterruptedLiveNoteWithScrubbedDeletion() async throws {
+        let priority = RetainedContractRow.className()
+        let (adapter, realm) = try await fixture(priorities: [priority])
+        let note = W1VersionedNote()
+        note.text = String(repeating: "private", count: 8192)
+        note.attachment = "private context"
+        try realm.write {
+            realm.add(note)
+            note.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let original = try await adapter.preparedRecordsToUpload(limit: 1, restrictedToEntityType: nil)
+        let prior = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first)
+        adapter._testEvidenceByteLimit = prior.payload.count
+        defer { adapter._testEvidenceByteLimit = nil }
+        try realm.write {
+            // A legacy writer queued a deletion without retiring the live slot.
+            note.isDeleted = true
+            note.refreshChangeMetadata(explicitlyModified: true)
+            let row = RetainedContractRow()
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        XCTAssertThrowsError(try adapter.validateCurrentUploadTargets(original))
+        let deletion = try await adapter.prepareDrainUploads(limit: 1, restrictedToEntityType: priority)
+        let marker = try XCTUnwrap(deletion.first)
+        XCTAssertEqual(marker.record.recordID, original.first?.record.recordID)
+        XCTAssertNotEqual(marker.generation, original.first?.generation)
+        XCTAssertFalse(marker.requiresAcceptanceCheck)
+        XCTAssertEqual(marker.record["text"] as? String, "")
+        XCTAssertNil(marker.record["attachment"])
+        XCTAssertEqual(marker.record["isDeleted"] as? Bool, true)
+        XCTAssertTrue(note.text.isEmpty)
+        XCTAssertNil(note.attachment)
+        try await adapter.didUpload(savedRecords: [marker.record], matchingPreparedUploads: deletion)
+        let next = try await adapter.prepareDrainUploads(limit: 1, restrictedToEntityType: priority)
+        XCTAssertEqual(next.map { $0.record.recordType }, [priority])
+        try await adapter.didUpload(savedRecords: next.map(\.record), matchingPreparedUploads: next)
+        try await requireQuiet(adapter)
+    }
+
+    @BigSyncBackgroundActor
+    func testStagedUploadRequiresOriginalComparisonRevisionAtTransport() async throws {
+        let (adapter, realm) = try await fixture()
+        let row = RetainedContractRow()
+        try realm.write {
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let batch = try await adapter.preparedRecordsToUpload(limit: 1, restrictedToEntityType: nil)
+        let item = try XCTUnwrap(batch.first)
+        let proof = try XCTUnwrap(item.comparisonBase)
+        try adapter.validateCurrentUploadTargets(batch)
+        try realm.write {
+            let baseline = BigSyncRecordBaseline()
+            baseline.recordName = item.record.recordID.recordName
+            baseline.namespace = proof.context.namespace
+            baseline.revision = "advanced-during-account-check"
+            realm.add(baseline)
+        }
+        XCTAssertThrowsError(try adapter.validateCurrentUploadTargets(batch)) {
+            XCTAssertTrue($0 is RealmSwiftInboundTargetChangedError)
+        }
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, item.generation)
+        XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity, proof.submissionIdentity)
+    }
+
+    @BigSyncBackgroundActor
+    func testPriorityDrainBatchesObsoleteSubmissionsAgainstOneLiveBudget() async throws {
+        let priority = RetainedContractRow.className()
+        let (adapter, realm) = try await fixture(priorities: [priority])
+        let notes = (0..<8).map { _ in ContractRecoveryNote() }
+        try realm.write {
+            for note in notes {
+                realm.add(note)
+                note.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        let batch = try await adapter.prepareUploadBatch(limit: notes.count)
+        XCTAssertEqual(batch.records.count, notes.count)
+        let slots = realm.objects(BigSyncRecordSubmission.self)
+        let identities = Set(slots.map(\.candidateIdentity))
+        adapter._testEvidenceByteLimit = slots.reduce(0) { $0 + $1.payload.count }
+        defer { adapter._testEvidenceByteLimit = nil }
+        try realm.write {
+            for slot in slots {
+                let base = BigSyncRecordBaseline()
+                base.recordName = slot.recordName
+                base.namespace = slot.namespace
+                base.revision = "advanced"
+                realm.add(base)
+            }
+            for note in notes {
+                note.text = String(repeating: "larger", count: 1024)
+                note.refreshChangeMetadata(explicitlyModified: true)
+            }
+            let row = RetainedContractRow()
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        adapter._testUploadBudgetScanCount = 0
+        do {
+            _ = try await adapter.prepareDrainUploads(limit: notes.count, restrictedToEntityType: priority)
+            XCTFail("No replacement fits")
+        } catch BigSyncRecordContractError.evidenceCapacityExceeded {}
+        XCTAssertEqual(adapter._testUploadBudgetScanCount, 2, "One priority scan and one replacement scan")
+        XCTAssertEqual(Set(slots.map(\.candidateIdentity)), identities)
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, notes.count + 1)
+
+        // A sibling callback can revoke the earlier replacement while it
+        // waits for this group's live budget scan. Roll the whole write back.
+        @BigSyncBackgroundActor final class Visits { var count = 0 }
+        let visits = Visits()
+        adapter._testAfterUploadPreparationIdentityValidation = {
+            visits.count += 1
+            if visits.count == 2 {
+                for slot in realm.objects(BigSyncRecordSubmission.self) { slot.generation = "replaced" }
+            }
+        }
+        defer { adapter._testAfterUploadPreparationIdentityValidation = nil }
+        do {
+            _ = try await adapter.preparedRecordsToUpload(limit: notes.count,
+                                                          restrictedToEntityType: ContractRecoveryNote.className())
+            XCTFail("A changed submission must not be overwritten")
+        } catch is RealmSwiftInboundTargetChangedError {}
+        XCTAssertEqual(Set(slots.map(\.candidateIdentity)), identities)
     }
 
     @BigSyncBackgroundActor

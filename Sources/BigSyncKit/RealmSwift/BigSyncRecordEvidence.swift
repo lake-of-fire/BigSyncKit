@@ -20,8 +20,23 @@ public final class BigSyncRecordSubmission: Object {
     /// Include the exact persisted archive (record type, full ID/zone and CAS
     /// tag), comparison revision, generation and digests. Equal user values in
     /// a recreated lifetime are not the same submitted candidate.
-    var candidateIdentity: String {
-        identity(payload: payload, fields: Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0.value) }))
+    var candidateIdentity: String? { try? checkedCandidateIdentity() }
+
+    func checkedCandidateIdentity() throws -> String {
+        let digests = try checkedFieldDigests()
+        return identity(payload: payload, fields: digests)
+    }
+
+    /// Realm can store byte-distinct keys that compare equal in Swift.
+    /// Never collapse such evidence into an apparently valid proof.
+    func checkedFieldDigests() throws -> [String: Data] {
+        var result = [String: Data](minimumCapacity: fields.count)
+        for field in fields {
+            guard result.updateValue(field.value, forKey: field.key) == nil else {
+                throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
+            }
+        }
+        return result
     }
 
     /// Called immediately after model code returns. Reject deletion followed
@@ -323,6 +338,13 @@ struct BigSyncRecordEvidenceStore {
     let context: BigSyncRecordRebaseContext
     let realm: Realm
 
+    func comparisonBase(for name: String) -> BigSyncRecordBaseline? {
+        guard let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name),
+              base.namespace == context.namespace || (base.isComparisonInvalidated && base.namespace.isEmpty)
+        else { return nil }
+        return base
+    }
+
     func submission(recordName: String) -> BigSyncRecordSubmission? {
         guard BigSyncRealmConfiguration.facts(for: realm).hasSubmissions else {
             return nil
@@ -497,7 +519,7 @@ struct BigSyncRecordEvidenceStore {
             throw BigSyncRecordRebaseError.inconsistentReceipt(name)
         }
         let candidate = BigSyncRecordSubmission(value: row)
-        let expected = Dictionary(uniqueKeysWithValues: candidate.fields.map { ($0.key, $0.value) })
+        let expected = try candidate.checkedFieldDigests()
         guard let contract = try BigSyncCompiledRecordContract.compile(note),
               !note.isInvalidated, row.matchesCandidate(candidate, payload: candidate.payload, fields: expected) else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(name)

@@ -13,7 +13,7 @@ extension BigSyncRecordSubmission {
         guard !isInvalidated, name == recordName, record.recordType == type.className() else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(name)
         }
-        let expected = fields.reduce(into: [String: Data](), { $0[$1.key] = $1.value })
+        let expected = try checkedFieldDigests()
         let object = try RealmSwiftAdapter.decodeComparisonRecord(record, type: type, adapter: adapter)
         let decoded = try BigSyncRecordFingerprint.fields(of: object)
         guard !isInvalidated, decoded == expected else {
@@ -172,7 +172,7 @@ extension RealmSwiftAdapter {
             }
             let submitted = matchingSubmission(recordName: name, context: cut.context, in: realm)
             guard base?.revision == expectedRevision,
-                  submitted?.candidateIdentity == expectedSubmissionIdentity else { return nil }
+                  try submitted?.checkedCandidateIdentity() == expectedSubmissionIdentity else { return nil }
             if let submitted {
                 if contract.acceptsBaselineSignature(submitted.schemaSignature) {
                     _ = try validatedSubmissionRecord(submitted, recordID: recordID, type: type, context: cut.context)
@@ -304,7 +304,7 @@ extension RealmSwiftAdapter {
                 }
             return (
                 currentBase?.revision,
-                matchingSubmission(recordName: name, context: cut.context, in: snapshot)?.candidateIdentity
+                try matchingSubmission(recordName: name, context: cut.context, in: snapshot)?.checkedCandidateIdentity()
             )
         }
         guard let objectID = getObjectIdentifier(recordName: name, entityType: type.className()) else {
@@ -647,9 +647,9 @@ extension RealmSwiftAdapter {
                 }
                 if contract.acceptsBaselineSignature(submitted.schemaSignature) {
                     _ = try validatedSubmissionRecord(submitted, recordID: recordID, type: type, context: cut.context)
-                    submissionIdentityForEvidence = submitted.candidateIdentity
+                    submissionIdentityForEvidence = try submitted.checkedCandidateIdentity()
                 } else if BigSyncCompiledRecordContract.isValidHexSignature(submitted.schemaSignature) {
-                    submissionIdentityForEvidence = submitted.candidateIdentity
+                    submissionIdentityForEvidence = try submitted.checkedCandidateIdentity()
                 }
             }
             let filteredBase = base.flatMap {
