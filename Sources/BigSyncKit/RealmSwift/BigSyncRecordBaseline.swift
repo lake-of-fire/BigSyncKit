@@ -196,7 +196,10 @@ enum BigSyncRecordFingerprint {
     }
 
     static func fields(of object: Object) throws -> [String: Data] {
-        let properties = properties(of: object)
+        try fields(of: object, properties: properties(of: object))
+    }
+
+    static func fields(of object: Object, properties: [Property]) throws -> [String: Data] {
         var fields = [String: Data](minimumCapacity: properties.count)
         for property in properties {
             let name = property.name
@@ -244,7 +247,7 @@ enum BigSyncRecordFingerprint {
     private static let emptyCollectionDigest = Data(SHA256.hash(data: Data()))
     private static let missingDigest = scalarDigest(nil)
     private static let falseDigest = scalarDigest(Data([0]))
-    private static let trueDigest = scalarDigest(Data([1]))
+    static let trueDigest = scalarDigest(Data([1]))
     private static let emptyScalarDigest = scalarDigest(Data())
 
     private static func scalarDigest(_ bytes: Data?) -> Data {
@@ -253,6 +256,10 @@ enum BigSyncRecordFingerprint {
         hash.update(data: bytes == nil ? absentHeader : presentHeader)
         if let bytes { append(bytes, to: &hash) }
         return Data(hash.finalize())
+    }
+
+    static func textDigest(_ text: String) -> Data {
+        text.isEmpty ? emptyScalarDigest : scalarDigest(Data(text.utf8))
     }
 
     private static let absentHeader = Data([0, 0, 0, 0, 0, 0, 0, 1, 0])
@@ -275,7 +282,7 @@ enum BigSyncRecordFingerprint {
             bytes = Data(String((numberValue == 0 ? 0.0 : numberValue).bitPattern).utf8)
         case .string:
             if let url = value as? URL { bytes = Data(url.absoluteString.utf8) }
-            else if let text = value as? String { bytes = Data(text.utf8) }
+            else if let text = value as? String { return textDigest(text) }
             else { throw unsupported(type) }
         case .date:
             guard let date = value as? Date else { throw unsupported(type) }
@@ -391,9 +398,21 @@ struct BigSyncPreparedRecordBase: Sendable {
     }
 }
 
+/// Realm can store byte-distinct keys that Swift treats as equal. Never
+/// collapse ambiguous persisted evidence into a usable comparison proof.
+func checkedRecordFieldDigests(_ fields: Map<String, Data>, recordName: String) throws -> [String: Data] {
+    var result = [String: Data](minimumCapacity: fields.count)
+    for field in fields {
+        guard result.updateValue(field.value, forKey: field.key) == nil else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
+        }
+    }
+    return result
+}
+
 extension BigSyncRecordBaseline {
-    var fieldDigests: [String: Data] {
-        Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0.value) })
+    func checkedFieldDigests() throws -> [String: Data] {
+        try checkedRecordFieldDigests(fields, recordName: recordName)
     }
 
     static func isEnabled(in realm: Realm) -> Bool {
@@ -413,13 +432,14 @@ extension BigSyncRecordBaseline {
                         acceptedRevision: String? = nil, in realm: Realm) -> Bool {
         precondition(realm.isInWriteTransaction)
         let existing = realm.object(ofType: Self.self, forPrimaryKey: recordName)
-        if existing?.isComparisonInvalidated == false, existing?.namespace == namespace,
-           existing?.fieldDigests == fields, existing?.serverChangeTag == serverChangeTag,
-           existing?.schemaSignature == schemaSignature,
-           acceptedRevision == nil || existing?.revision == acceptedRevision {
+        if let existing, !existing.isComparisonInvalidated, existing.namespace == namespace,
+           existing.serverChangeTag == serverChangeTag, existing.schemaSignature == schemaSignature,
+           acceptedRevision == nil || existing.revision == acceptedRevision,
+           existing.fields.count == fields.count,
+           fields.allSatisfy({ existing.fields[$0.key] == $0.value }) {
             // Backfill metadata without inventing another semantic revision.
-            if existing?.acceptedSystemFields == nil, let systemFields {
-                existing?.acceptedSystemFields = systemFields
+            if existing.acceptedSystemFields == nil, let systemFields {
+                existing.acceptedSystemFields = systemFields
             }
             return false
         }

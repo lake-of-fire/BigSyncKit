@@ -19,14 +19,61 @@ final class W1AddressRow: Object, ChangeMetadataRecordable, BigSyncInboundSemant
         guard record["address"] is String else { throw BigSyncPendingDeletionIdentityUnavailable() }
     }
 
+    @TaskLocal static var onReplacement: (() throws -> Void)?
+
     static func validateInboundSemanticReplacement(_ record: CKRecord, existingObject: Object?) throws {
         if let row = existingObject as? W1AddressRow, row.address != record["address"] as? String {
             throw BigSyncPendingDeletionIdentityUnavailable()
         }
+        try onReplacement?()
     }
 }
 
 extension SyncUndoCloseoutW1Tests {
+    @BigSyncBackgroundActor
+    func testFinalDeletionCheckRejectsUndoCommittedOnAnotherQueueDuringValidation() async throws {
+        let (adapter, realm) = try await fixture()
+        let row = W1AddressRow()
+        let key = row.id
+        let id = CKRecord.ID(recordName: W1AddressRow.className() + "." + key, zoneID: adapter.recordZoneID)
+        let server = try BigSyncRecordPayload.record(from: row, recordID: id)
+        try realm.write {
+            realm.add(row)
+            row.isDeleted = true
+            try row.refreshChangeMetadataThrowing(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let prepared = try await adapter.preparedRecordDeletions(limit: 1, restrictedToEntityType: nil)
+        let deletion = try XCTUnwrap(prepared.first)
+        XCTAssertEqual(deletion.identityRecordType, W1AddressRow.className())
+        try adapter.validateCurrentDeletionTargets(prepared, admittedRecords: [id: server])
+
+        let previous = realm.autorefresh
+        realm.autorefresh = false
+        defer { realm.autorefresh = previous }
+        let configuration = realm.configuration
+        let queue = DispatchQueue(label: "test.deletion-undo." + UUID().uuidString)
+        let undo = {
+            try queue.sync {
+                let writer = try Realm(configuration: configuration, queue: queue)
+                try writer.write {
+                    let current = try XCTUnwrap(writer.object(ofType: W1AddressRow.self, forPrimaryKey: key))
+                    current.isDeleted = false
+                    try current.refreshChangeMetadataThrowing(explicitlyModified: true)
+                }
+            }
+        }
+        XCTAssertThrowsError(try W1AddressRow.$onReplacement.withValue(undo) {
+            try adapter.validateCurrentDeletionTargets(prepared, admittedRecords: [id: server])
+        }) { error in
+            XCTAssertEqual(error as? RealmSwiftInboundTargetChangedError, .init(recordName: id.recordName))
+        }
+        realm.refresh()
+        XCTAssertFalse(row.isDeleted)
+        let pending = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: id.recordName))
+        XCTAssertNotEqual(pending.generation, deletion.generation)
+    }
+
     @BigSyncBackgroundActor
     func testLegacyDeletionWithoutIdentityQuarantinesOnlyThatRecord() async throws {
         let (adapter, realm) = try await fixture()

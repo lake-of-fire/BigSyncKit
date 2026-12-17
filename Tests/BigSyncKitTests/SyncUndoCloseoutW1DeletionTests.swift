@@ -858,7 +858,7 @@ extension SyncUndoCloseoutW1Tests {
             let tombstone = try XCTUnwrap(target.object(ofType: W1VersionedNote.self, forPrimaryKey: noteID))
             let base = try XCTUnwrap(target.objects(BigSyncRecordBaseline.self).first)
             XCTAssertEqual(base.serverChangeTag, "scrubbed-marker")
-            XCTAssertEqual(base.fieldDigests, try BigSyncRecordFingerprint.fields(of: tombstone))
+            XCTAssertEqual(try base.checkedFieldDigests(), try BigSyncRecordFingerprint.fields(of: tombstone))
             XCTAssertTrue(tombstone.isDeleted)
             XCTAssertTrue(target.objects(W1VersionedNote.self).where { !$0.isDeleted }.isEmpty)
         }

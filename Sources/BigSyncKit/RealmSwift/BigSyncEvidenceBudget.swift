@@ -23,6 +23,8 @@ struct BigSyncEvidenceBudget {
     /// for the same file and read version. Hold it strongly, never just its
     /// address. A miss (including eviction) always falls back to a fresh scan.
     final class SubmissionRejections {
+        // Only a payload that fits on its own can justify draining other slots.
+        var spaceConstrainedTypes = Set<String>()
         private var last: (snapshot: Realm, context: BigSyncRecordRebaseContext, bytes: Int?)?
 #if DEBUG
         fileprivate(set) var scanCount = 0

@@ -238,7 +238,7 @@ extension RealmSwiftAdapter {
                     continue
                 }
                 let expectedKeys = Set(BigSyncRecordFingerprint.properties(of: object).map(\.name))
-                let digests = baseline.fieldDigests
+                let digests = try baseline.checkedFieldDigests()
                 guard Set(digests.keys) == expectedKeys,
                       digests.values.allSatisfy({ $0.count == 32 }) else {
                     result.issues.append("accepted-comparison-representation-inconsistent:\(name)")

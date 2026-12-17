@@ -483,7 +483,7 @@ extension SyncRecordRebaseTests {
         let (adapter, realm) = try await fixture()
         try await deliver([row(adapter)], to: adapter)
         let old = try baseline(realm)
-        let revision = old.revision, fields = old.fieldDigests, namespace = old.namespace
+        let revision = old.revision, fields = try old.checkedFieldDigests(), namespace = old.namespace
         do {
             try realm.write {
                 BigSyncRecordBaseline.install(recordName: old.recordName, namespace: namespace,
@@ -492,7 +492,7 @@ extension SyncRecordRebaseTests {
             }
         } catch Fault.beforeTrackingCommit {}
         XCTAssertEqual(try baseline(realm).revision, revision)
-        XCTAssertEqual(try baseline(realm).fieldDigests, fields)
+        XCTAssertEqual(try baseline(realm).checkedFieldDigests(), fields)
     }
 
     @BigSyncBackgroundActor

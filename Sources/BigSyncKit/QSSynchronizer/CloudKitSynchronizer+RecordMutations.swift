@@ -384,13 +384,30 @@ extension CloudKitSynchronizer {
         // siblings have never reached modifyRecords. Keep that fact only for
         // the exact archived candidates in this drain, never by record ID.
         var unsentSubmissions = Set<String>()
+        var releasedSlots = Set<String>()
         while true {
             try checkSynchronizationAttempt(attemptID)
             let requestedBatchSize = min(batchSize, sizeLimitCeiling ?? batchSize)
             let prepared: [PreparedRecordUpload]
             if let realm = adapter as? RealmSwiftAdapter {
-                prepared = try await realm.prepareDrainUploads(
-                    limit: requestedBatchSize, restrictedToEntityType: restrictedToEntityType)
+                let selection = try await realm.selectRecordUploads(
+                    limit: requestedBatchSize, restrictedToEntityType: restrictedToEntityType,
+                    allowExistingSlotFallback: true)
+                try checkSynchronizationAttempt(attemptID)
+                if !selection.blockedTypes.isEmpty {
+                    // A pending physical delete can own the last archive slot.
+                    // Drain one bounded batch through normal account, retry and
+                    // receipt handling, then give the blocked saves first turn.
+                    let freed = try await drainRecordDeletionsUsingAsyncStore(
+                        adapter: adapter, restrictedToEntityType: nil, attemptID: attemptID,
+                        freeingCapacityFor: selection.blockedTypes, previouslyReleased: releasedSlots)
+                    try checkSynchronizationAttempt(attemptID)
+                    guard !freed.isEmpty else { throw BigSyncRecordContractError.evidenceCapacityExceeded }
+                    releasedSlots.formUnion(freed)
+                    continue
+                }
+                prepared = selection.items
+                releasedSlots.removeAll()
             } else {
                 prepared = try await adapter.preparedRecordsToUpload(
                     limit: requestedBatchSize, restrictedToEntityType: restrictedToEntityType)
@@ -805,7 +822,7 @@ extension CloudKitSynchronizer {
     ) async throws {
         let operationError: Error?
         do {
-            try await drainRecordDeletionsUsingAsyncStore(
+            _ = try await drainRecordDeletionsUsingAsyncStore(
                 adapter: adapter,
                 restrictedToEntityType: restrictedToEntityType,
                 attemptID: attemptID
@@ -919,19 +936,29 @@ extension CloudKitSynchronizer {
     private func drainRecordDeletionsUsingAsyncStore(
         adapter: ModelAdapter,
         restrictedToEntityType: String?,
-        attemptID: UUID
-    ) async throws {
+        attemptID: UUID,
+        freeingCapacityFor blockedTypes: Set<String> = [],
+        previouslyReleased: Set<String> = []
+    ) async throws -> Set<String> {
         var retryBudget = HandledMutationRetryBudget()
         var sizeLimitCeiling: Int?
         while true {
             try checkSynchronizationAttempt(attemptID)
             let requestedBatchSize = min(batchSize, sizeLimitCeiling ?? batchSize)
-            let selected = try await adapter.preparedRecordDeletions(
-                limit: requestedBatchSize,
-                restrictedToEntityType: restrictedToEntityType
-            )
+            let selected: [PreparedRecordDeletion]
+            if !blockedTypes.isEmpty, let realm = adapter as? RealmSwiftAdapter {
+                // A superseded acknowledgement can leave its slot in place.
+                // Skip that identity before counting against the batch limit.
+                selected = try await realm.selectRecordDeletions(
+                    limit: requestedBatchSize, restrictedToEntityType: nil, freeingCapacityFor: blockedTypes,
+                    excludingSubmissions: previouslyReleased)
+                try checkSynchronizationAttempt(attemptID)
+            } else {
+                selected = try await adapter.preparedRecordDeletions(
+                    limit: requestedBatchSize, restrictedToEntityType: restrictedToEntityType)
+            }
             try checkSynchronizationAttempt(attemptID)
-            guard !selected.isEmpty else { return }
+            guard !selected.isEmpty else { return [] }
             lastUploadPerformedMutations = true
 
             try validatePreparedMutationRecordIDs(selected.map(\.recordID), in: adapter.recordZoneID)
@@ -960,8 +987,7 @@ extension CloudKitSynchronizer {
                 $0[$1.recordID.recordName] = generation
             }
             try await revalidateActiveRunContext(for: attemptID)
-            if prepared.contains(where: { $0.identityRecordType != nil }),
-               let verifier = adapter as? any CurrentMutationValidatingAdapter {
+            if let verifier = adapter as? any CurrentMutationValidatingAdapter {
                 try verifier.validateCurrentDeletionTargets(prepared, admittedRecords: checked.admittedRecords)
                 try checkSynchronizationAttempt(attemptID)
             }
@@ -1161,6 +1187,10 @@ extension CloudKitSynchronizer {
                 throw error
             }
             try checked.reportQuarantines()
+            if !blockedTypes.isEmpty, !acknowledged.isEmpty {
+                let ids = Set(acknowledged)
+                return Set(prepared.compactMap { ids.contains($0.recordID) ? $0.evidence?.submissionIdentity : nil })
+            }
             let handledFailures = conflictedRecordsByID.count
             if sizeLimitCeiling == nil, handledFailures == 0,
                recordIDs.count >= requestedBatchSize {
@@ -1171,7 +1201,7 @@ extension CloudKitSynchronizer {
                 completedCount: recordIDs.count,
                 requestedBatchSize: requestedBatchSize,
                 adapterHasChanges: adapter.hasChanges
-            ) else { return }
+            ) else { return [] }
             await Task.yield()
         }
     }

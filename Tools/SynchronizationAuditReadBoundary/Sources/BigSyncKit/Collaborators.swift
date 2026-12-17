@@ -39,6 +39,7 @@ final class BigSyncRecordBaseline: Object {
     var acceptedSystemFields: Data? { get { self["system"] as? Data } set { self["system"] = newValue } }
     var fieldDigests: [String: Data] { get { self["fields"] as? [String: Data] ?? [:] } set { self["fields"] = newValue } }
     var fields: [String: Data] { fieldDigests }
+    func checkedFieldDigests() throws -> [String: Data] { fieldDigests }
     static func isEnabled(in realm: Realm) -> Bool { realm.schema.objectSchema.contains { $0.className == className() } }
 }
 final class BigSyncRecordSubmission: Object {

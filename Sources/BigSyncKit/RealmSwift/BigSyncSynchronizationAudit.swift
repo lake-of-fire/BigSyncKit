@@ -252,8 +252,9 @@ extension RealmSwiftAdapter {
                         if let context = recordRebaseContext,
                            let base = targetRealm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: recordName),
                            base.namespace == context.namespace, !base.isComparisonInvalidated {
+                            let digests = try base.checkedFieldDigests()
                             if base.serverChangeTag != serverRecord.recordChangeTag
-                                || base.fieldDigests != remoteFields {
+                                || digests != remoteFields {
                                 issues.append("accepted-comparison-server-mismatch:\(recordName)")
                             }
                         } else {

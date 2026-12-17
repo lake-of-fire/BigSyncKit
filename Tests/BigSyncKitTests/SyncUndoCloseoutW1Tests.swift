@@ -333,7 +333,7 @@ final class SyncUndoCloseoutW1Tests: XCTestCase {
         XCTAssertFalse(object.flag)
         XCTAssertNil(object.optional)
         let baseline = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
-        XCTAssertEqual(baseline.fieldDigests, try BigSyncRecordFingerprint.fields(of: object))
+        XCTAssertEqual(try baseline.checkedFieldDigests(), try BigSyncRecordFingerprint.fields(of: object))
         XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
         let revision = baseline.revision
         _ = try await deliver([incoming], to: adapter)
@@ -570,7 +570,7 @@ final class SyncUndoCloseoutW1Tests: XCTestCase {
         try await adapter.didUpload(savedRecords: [saved], matchingPreparedUploads: prepared)
         XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
         XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
-        XCTAssertEqual(realm.objects(BigSyncRecordBaseline.self).first?.fieldDigests, fields)
+        XCTAssertEqual(try realm.objects(BigSyncRecordBaseline.self).first?.checkedFieldDigests(), fields)
         XCTAssertEqual(adapter.realmProvider?.persistenceRealm?.objects(SyncedEntity.self).first?.entityState, .synced)
         try await quiet(adapter, realm: realm)
     }

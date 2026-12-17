@@ -124,7 +124,7 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertEqual(prepared.first?.record.recordID.recordName, name)
         let generation = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation)
         let base = try XCTUnwrap(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name))
-        let revision = base.revision, fields = base.fieldDigests
+        let revision = base.revision, fields = try base.checkedFieldDigests()
         let candidate = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity)
         for suffix in aliases {
             let aliasName = type.className() + "." + suffix
@@ -151,7 +151,7 @@ extension SyncUndoCloseoutW1Tests {
                 XCTAssertEqual(object["isDeleted"] as? Bool, false)
                 XCTAssertEqual(realm.objects(type).count, 1)
                 XCTAssertEqual(base.revision, revision)
-                XCTAssertEqual(base.fieldDigests, fields)
+                XCTAssertEqual(try base.checkedFieldDigests(), fields)
                 XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity, candidate)
                 XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation, generation)
                 XCTAssertNil(adapter.realmProvider?.persistenceRealm?.object(ofType: SyncedEntity.self, forPrimaryKey: aliasName))
@@ -192,7 +192,7 @@ extension SyncUndoCloseoutW1Tests {
         incoming["text"] = "remote alias text" as CKRecordValue
         for key in incoming.allKeys() { alias[key] = incoming[key] }
         let base = try XCTUnwrap(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name))
-        let revision = base.revision, fields = base.fieldDigests, system = base.acceptedSystemFields
+        let revision = base.revision, fields = try base.checkedFieldDigests(), system = base.acceptedSystemFields
         let candidate = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity)
         let tracking = try XCTUnwrap(adapter.realmProvider?.persistenceRealm)
         let tracked = try XCTUnwrap(tracking.object(ofType: SyncedEntity.self, forPrimaryKey: name))
@@ -215,7 +215,7 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertEqual(realm.objects(W1ContractNote.self).count, 1)
         XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation, generation)
         XCTAssertEqual(base.revision, revision)
-        XCTAssertEqual(base.fieldDigests, fields)
+        XCTAssertEqual(try base.checkedFieldDigests(), fields)
         XCTAssertEqual(base.acceptedSystemFields, system)
         XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity, candidate)
         XCTAssertNil(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: aliasName))
@@ -247,7 +247,7 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertNotEqual(aliasName, name)
         let aliasID = CKRecord.ID(recordName: aliasName, zoneID: canonical.recordID.zoneID)
         let base = try XCTUnwrap(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name))
-        let revision = base.revision, fields = base.fieldDigests, system = base.acceptedSystemFields
+        let revision = base.revision, fields = try base.checkedFieldDigests(), system = base.acceptedSystemFields
         let candidate = try XCTUnwrap(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity)
         let tracking = try XCTUnwrap(adapter.realmProvider?.persistenceRealm)
         let tracked = try XCTUnwrap(tracking.object(ofType: SyncedEntity.self, forPrimaryKey: name))
@@ -269,7 +269,7 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertFalse(object.isDeleted)
         XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation, generation)
         XCTAssertEqual(base.revision, revision)
-        XCTAssertEqual(base.fieldDigests, fields)
+        XCTAssertEqual(try base.checkedFieldDigests(), fields)
         XCTAssertEqual(base.acceptedSystemFields, system)
         XCTAssertFalse(base.isComparisonInvalidated)
         XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity, candidate)
@@ -316,7 +316,7 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertEqual(object.number, 0)
         XCTAssertFalse(object.flag)
         let base = try XCTUnwrap(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name))
-        let revision = base.revision, fields = base.fieldDigests
+        let revision = base.revision, fields = try base.checkedFieldDigests()
         let pending = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name))
         // Import may forward a new generation when the merged payload changes.
         // Replay must preserve that exact durable generation, not recreate it.
@@ -332,7 +332,7 @@ extension SyncUndoCloseoutW1Tests {
         explicit["map"] = incoming["map"]
         _ = try await deliver([explicit], to: adapter)
         XCTAssertEqual(base.revision, revision)
-        XCTAssertEqual(base.fieldDigests, fields)
+        XCTAssertEqual(try base.checkedFieldDigests(), fields)
         XCTAssertEqual(pending.generation, mergedGeneration)
         let malformed = note(adapter, time: 40)
         malformed["uuidMap"] = try map(["first": "not-a-uuid"])
@@ -397,7 +397,8 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertEqual(object.modifiedAt, Date(timeIntervalSinceReferenceDate: 30))
         let base = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
         let managed = try BigSyncRecordFingerprint.fields(of: object)
-        XCTAssertEqual(Set(managed.keys.filter { managed[$0] != base.fieldDigests[$0] }), ["text"])
+        let accepted = try base.checkedFieldDigests()
+        XCTAssertEqual(Set(managed.keys.filter { managed[$0] != accepted[$0] }), ["text"])
         let revision = base.revision
         let generation = realm.objects(BigSyncPendingMutation.self).first?.generation
         XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
@@ -426,12 +427,12 @@ extension SyncUndoCloseoutW1Tests {
         record["map"] = try PropertyListSerialization.data(fromPropertyList: [String: Int](), format: .binary, options: 0) as CKRecordValue
         _ = try await deliver([record], to: adapter)
         let base = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
-        let revision = base.revision, fields = base.fieldDigests
+        let revision = base.revision, fields = try base.checkedFieldDigests()
         let omitted = note(adapter, time: 20)
         omitted["number"] = nil
         omitted["flag"] = nil
         _ = try await deliver([omitted], to: adapter)
-        XCTAssertEqual(base.fieldDigests, fields)
+        XCTAssertEqual(try base.checkedFieldDigests(), fields)
         XCTAssertEqual(base.revision, revision)
         XCTAssertEqual(try BigSyncRecordFingerprint.fields(of: XCTUnwrap(realm.objects(W1ContractNote.self).first)), fields)
         XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
@@ -447,7 +448,7 @@ extension SyncUndoCloseoutW1Tests {
         let (adapter, realm) = try await fixture()
         _ = try await deliver([note(adapter)], to: adapter)
         let base = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
-        let revision = base.revision, fields = base.fieldDigests, system = base.acceptedSystemFields
+        let revision = base.revision, fields = try base.checkedFieldDigests(), system = base.acceptedSystemFields
         for field in ["text", "createdAt", "modifiedAt"] {
             let missing = note(adapter, time: 20)
             missing[field] = nil
@@ -458,7 +459,7 @@ extension SyncUndoCloseoutW1Tests {
                 XCTAssertEqual(error, .missingRequiredField(recordType: W1ContractNote.className(), field: field))
             }
             XCTAssertEqual(base.revision, revision)
-            XCTAssertEqual(base.fieldDigests, fields)
+            XCTAssertEqual(try base.checkedFieldDigests(), fields)
             XCTAssertEqual(base.acceptedSystemFields, system)
             XCTAssertEqual(try BigSyncRecordFingerprint.fields(of: XCTUnwrap(realm.objects(W1ContractNote.self).first)), fields)
             XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
@@ -476,7 +477,7 @@ extension SyncUndoCloseoutW1Tests {
         _ = try await adapter.preparedRecordsToUpload(limit: 50, restrictedToEntityType: nil)
         let identity = realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity
         let base = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
-        let revision = base.revision, fields = base.fieldDigests, system = base.acceptedSystemFields
+        let revision = base.revision, fields = try base.checkedFieldDigests(), system = base.acceptedSystemFields
         let incoming = note(adapter, time: 40)
         incoming["text"] = "winning remote text" as CKRecordValue
         adapter._testAfterComparisonApplication = { value in value.setValue(999, forKey: "number") }
@@ -493,7 +494,7 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertEqual(realm.objects(W1ContractNote.self).count, 1)
         XCTAssertTrue(realm.objects(BigSyncRecordConflict.self).isEmpty)
         XCTAssertEqual(base.revision, revision)
-        XCTAssertEqual(base.fieldDigests, fields)
+        XCTAssertEqual(try base.checkedFieldDigests(), fields)
         XCTAssertEqual(base.acceptedSystemFields, system)
         XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity, identity)
         XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).first?.generation, generation)
