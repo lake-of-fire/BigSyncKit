@@ -1,10 +1,23 @@
 import CloudKit
 import Dispatch
+import Foundation
 
 enum CloudKitAccountAvailability: Equatable, Sendable {
     case available
     case unavailable(CKAccountStatus)
     case failed
+    case cloudKitFailure(retryAfter: TimeInterval?, allowsRetry: Bool)
+
+    static func failure(_ error: Error) -> Self {
+        let constraints = CloudKitRetryConstraints(error)
+        return .cloudKitFailure(
+            retryAfter: constraints.serverMinimum,
+            allowsRetry: constraints.isErrorGraphComplete
+                && !constraints.blocksAccountOperations
+                && !constraints.requestsTokenRecovery
+                && (!constraints.hasRetryDirective || constraints.requiresDeferredRetry)
+        )
+    }
 }
 
 struct CloudKitAccountAvailabilityGate: Sendable {
@@ -30,7 +43,7 @@ struct CloudKitAccountAvailabilityGate: Sendable {
                 }
                 return status == .available ? .available : .unavailable(status)
             } catch {
-                return .failed
+                return .failure(error)
             }
         })
     }
@@ -83,10 +96,16 @@ struct CloudKitAccountAvailabilityGate: Sendable {
         providerTask.cancel()
         deadlineTask.cancel()
         // Settlement may precede cancellation while delivery is still queued.
-        guard !Task.isCancelled else { return .failed }
         switch outcome {
-        case .completed(let value): return value
+        case .completed(let value): return Self.deliver(value, cancelled: Task.isCancelled)
         case .timedOut, .cancelled: return .failed
         }
+    }
+
+    /// A settled server minimum constrains the successor even if delivery
+    /// races cancellation. No positive availability escapes a cancelled call.
+    static func deliver(_ value: CloudKitAccountAvailability, cancelled: Bool) -> CloudKitAccountAvailability {
+        if case .cloudKitFailure(.some, _) = value { return value }
+        return cancelled ? .failed : value
     }
 }

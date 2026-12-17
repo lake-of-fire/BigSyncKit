@@ -94,6 +94,7 @@ private final class AccountFencingStore:
     var synchronizesDurably = true
     var undurableKeySubstring: String?
     private var lastMutatedKey: String?
+    var onBindingWrite: (() -> Void)?
 
     func object(forKey defaultName: String) -> Any? { values[defaultName] }
     func bool(forKey defaultName: String) -> Bool {
@@ -102,6 +103,10 @@ private final class AccountFencingStore:
     func set(value: Any?, forKey defaultName: String) {
         lastMutatedKey = defaultName
         values[defaultName] = value
+        if defaultName.hasSuffix("ReplicaBinding.v1"), let callback = onBindingWrite {
+            onBindingWrite = nil
+            callback()
+        }
     }
     func set(boolValue: Bool, forKey defaultName: String) {
         lastMutatedKey = defaultName
@@ -442,6 +447,46 @@ private actor AccountFencingAccountIdentity {
 
     func replace(with identifier: String) {
         self.identifier = identifier
+    }
+}
+
+private final class PortAccountRetryClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var uptimeNanoseconds: UInt64 = 0
+
+    var now: UInt64 { lock.withLock { uptimeNanoseconds } }
+
+    func advance(by delay: UInt64) {
+        lock.withLock { uptimeNanoseconds += delay }
+    }
+}
+
+private actor PortAccountRetryProbe {
+    private var activationStarted = false
+    private(set) var statusTimes: [UInt64] = []
+    private(set) var identityTimes: [UInt64] = []
+
+    func beginActivation() { activationStarted = true }
+
+    func status(at time: UInt64) throws -> CKAccountStatus {
+        statusTimes.append(time)
+        if statusTimes.count == 1 {
+            throw CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120])
+        }
+        return .available
+    }
+
+    func recordIdentity(at time: UInt64) throws {
+        guard activationStarted else { return }
+        identityTimes.append(time)
+        switch identityTimes.count {
+        case 1:
+            throw CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 60])
+        case 3:
+            throw CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 90])
+        default:
+            break
+        }
     }
 }
 
@@ -1803,6 +1848,58 @@ final class CloudKitSynchronizerAccountFencingTests: XCTestCase {
             XCTAssertEqual(error, .workerRestartRequired)
         }
         XCTAssertEqual(transport.operationCount, 0)
+    }
+
+    @BigSyncBackgroundActor
+    func testPortBindingCommitRetiresWorkerEvenWhenAccountMarkerCannotFollow() async throws {
+        for revokeDuringWrite in [true, false] {
+            let transport = AccountFencingTransport()
+            let store = AccountFencingStore()
+            let identity = AccountFencingAccountIdentity("account-a")
+            let synchronizer = makeSynchronizer(
+                transport: transport,
+                store: store,
+                accountIdentifierProvider: { await identity.current() },
+                accountReplacementPolicy: .requireExplicitDatasetPort,
+                initialReplicaBindingAdmissionHandler: { _ in }
+            )
+            try await synchronizer._test_validateSynchronizationAccount()
+            await identity.replace(with: "account-b")
+            let requirement: BigSyncCloudAccountPortRequirement
+            do {
+                try await synchronizer._test_validateSynchronizationAccount()
+                XCTFail("Expected a port requirement")
+                return
+            } catch BigSyncCloudAccountPortError.required(let pending) {
+                requirement = pending
+            }
+            let key = synchronizer.durableStateKey("CloudKitAccountIdentifier")
+            let previous = store.object(forKey: key) as? String
+            if revokeDuringWrite {
+                let fence = synchronizer.accountScopeAuthorityFence
+                store.onBindingWrite = { fence.poison() }
+            } else {
+                store.undurableKeySubstring = "CloudKitAccountIdentifier"
+            }
+            do {
+                try await synchronizer.activateCloudAccountPort(requirement)
+                XCTFail("The interrupted port reported success")
+            } catch is CancellationError {
+                XCTAssertTrue(revokeDuringWrite)
+                XCTAssertEqual(store.object(forKey: key) as? String, previous)
+            } catch is DurableKeyValueStoreError {
+                XCTAssertFalse(revokeDuringWrite)
+            }
+            store.undurableKeySubstring = nil
+            XCTAssertNil(try synchronizer.pendingCloudAccountPortRequirement())
+            do {
+                _ = try await synchronizer.synchronize()
+                XCTFail("The old worker accepted a post-port sync")
+            } catch let error as BigSyncCloudAccountPortError {
+                XCTAssertEqual(error, .workerRestartRequired)
+            }
+            XCTAssertEqual(transport.operationCount, 0)
+        }
     }
 
     @BigSyncBackgroundActor
@@ -3371,6 +3468,64 @@ extension CloudKitSynchronizerAccountFencingTests {
             XCTAssertEqual(try synchronizer.pendingCloudAccountPortRequirement(), requirement)
             XCTAssertNil(try synchronizer.accountScopeLease())
         }
+    }
+
+    @BigSyncBackgroundActor
+    func testExplicitPortActivationHonorsStatusAndIdentityRetryFloors() async throws {
+        let clock = PortAccountRetryClock()
+        let probe = PortAccountRetryProbe()
+        let identity = AccountFencingAccountIdentity("account-a")
+        let transport = AccountFencingTransport()
+        let synchronizer = makeSynchronizer(
+            transport: transport,
+            accountIdentifierProvider: {
+                try await probe.recordIdentity(at: clock.now)
+                return await identity.current()
+            },
+            accountStatusProvider: { try await probe.status(at: clock.now) },
+            accountReplacementPolicy: .requireExplicitDatasetPort,
+            initialReplicaBindingAdmissionHandler: { _ in }
+        )
+        synchronizer.accountRequestRetryClock = { clock.now }
+        synchronizer.accountRequestRetrySleep = { clock.advance(by: $0) }
+        try await synchronizer._test_validateSynchronizationAccount()
+        await identity.replace(with: "account-b")
+
+        let requirement: BigSyncCloudAccountPortRequirement
+        do {
+            try await synchronizer._test_validateSynchronizationAccount()
+            XCTFail("Expected an explicit dataset port requirement")
+            return
+        } catch BigSyncCloudAccountPortError.required(let pending) {
+            requirement = pending
+        }
+        await probe.beginActivation()
+
+        let expectedErrors: [CKError.Code] = [
+            .accountTemporarilyUnavailable, .requestRateLimited, .requestRateLimited,
+        ]
+        for errorCode in expectedErrors {
+            do {
+                try await synchronizer.activateCloudAccountPort(requirement)
+                XCTFail("Expected the throttled activation to stop")
+            } catch let error as CKError {
+                XCTAssertEqual(error.code, errorCode)
+            }
+            XCTAssertEqual(try synchronizer.pendingCloudAccountPortRequirement(), requirement)
+            XCTAssertNil(try synchronizer.accountScopeLease())
+        }
+
+        try await synchronizer.activateCloudAccountPort(requirement)
+
+        let statusTimes = await probe.statusTimes
+        let identityTimes = await probe.identityTimes
+        XCTAssertEqual(statusTimes, [0, 120_000_000_000, 180_000_000_000, 270_000_000_000])
+        XCTAssertEqual(identityTimes, [
+            120_000_000_000, 180_000_000_000, 180_000_000_000, 270_000_000_000, 270_000_000_000,
+        ])
+        XCTAssertNil(try synchronizer.pendingCloudAccountPortRequirement())
+        XCTAssertNil(try synchronizer.accountScopeLease())
+        XCTAssertEqual(transport.operationCount, 0)
     }
 
     @BigSyncBackgroundActor

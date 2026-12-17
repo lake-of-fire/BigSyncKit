@@ -519,7 +519,8 @@ enum BigSyncReplicaBindingStateStore {
     static func activatePort(
         _ expected: BigSyncCloudAccountPortRequirement,
         store: any KeyValueStore,
-        key: String
+        key: String,
+        validateBeforeCommit: () throws -> Void = {}
     ) throws -> BigSyncReplicaBindingSnapshot {
         guard let current = try load(store: store, key: key),
               current.pendingPort == expected,
@@ -539,6 +540,7 @@ enum BigSyncReplicaBindingStateStore {
             restoredDatasetOwnerAccountScopeIdentifier: nil,
             pendingPort: nil
         )
+        try validateBeforeCommit()
         try persist(activated, store: store, key: key)
         return activated
     }

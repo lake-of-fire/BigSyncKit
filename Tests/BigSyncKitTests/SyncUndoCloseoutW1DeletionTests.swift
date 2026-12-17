@@ -39,6 +39,95 @@ extension SyncUndoCloseoutW1Tests {
         return (adapter, realm, managed, original)
     }
 
+#if DEBUG
+    @BigSyncBackgroundActor
+    func testFullBudgetVisitsDeletedNotesOnceAndPreservesUnstagedWork() async throws {
+        @BigSyncBackgroundActor final class Visits { var count = 0 }
+        let (adapter, realm) = try await fixture()
+        let visits = Visits()
+        let size = BigSyncUploadWindow.size
+        try realm.write {
+            for index in 0..<size {
+                let note = W1VersionedNote()
+                note.text = "draft-\(index)"
+                note.attachment = "private"
+                realm.add(note)
+                if index.isMultiple(of: 2) {
+                    try note.deleteVersionedNote()
+                } else {
+                    note.isDeleted = true
+                    try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+                }
+            }
+        }
+        try await adapter.didFinishImport()
+        let journals = realm.objects(BigSyncPendingMutation.self)
+        let receipts = realm.objects(BigSyncRecordConflict.self)
+        let generations = Set(journals.map { $0.generation })
+        let digests = Set(receipts.map { $0.localPayload })
+        XCTAssertEqual(journals.count, size)
+        XCTAssertEqual(digests.count, size / 2)
+        adapter._testEvidenceByteLimit = 0
+        adapter._testAfterUploadPreparationIdentityValidation = { visits.count += 1 }
+        defer {
+            adapter._testEvidenceByteLimit = nil
+            adapter._testAfterUploadPreparationIdentityValidation = nil
+        }
+        do {
+            _ = try await adapter.prepareUploadBatch(limit: size)
+            XCTFail("A full evidence budget must signal backpressure")
+        } catch BigSyncRecordContractError.evidenceCapacityExceeded {}
+        XCTAssertEqual(visits.count, size)
+        XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+        XCTAssertEqual(Set(journals.map { $0.generation }), generations)
+        XCTAssertEqual(Set(receipts.map { $0.localPayload }), digests)
+        XCTAssertEqual(realm.objects(W1VersionedNote.self).where { $0.attachment == "private" }.count, size / 2)
+
+        // A replay is still eligible even when no fresh marker fits. This
+        // time a sibling commits the write, so rollback cannot hide leaks.
+        adapter._testEvidenceByteLimit = nil
+        let staged = try await adapter.prepareUploadBatch(limit: 1)
+        XCTAssertEqual(staged.records.count, 1)
+        let remaining = Set(receipts.map { $0.id })
+        let withContext = realm.objects(W1VersionedNote.self).where { $0.attachment == "private" }.count
+        adapter._testEvidenceByteLimit = 0
+        visits.count = 0
+        let replay = try await adapter.prepareUploadBatch(limit: size)
+        XCTAssertEqual(replay.records.map(\.recordID), staged.records.map(\.recordID))
+        XCTAssertEqual(visits.count, size)
+        XCTAssertEqual(Set(receipts.map { $0.id }), remaining)
+        XCTAssertEqual(Set(journals.map { $0.generation }), generations)
+        XCTAssertEqual(realm.objects(W1VersionedNote.self).where { $0.attachment == "private" }.count, withContext)
+        XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).count, 1)
+    }
+#endif
+
+    @BigSyncBackgroundActor
+    func testDeletionPromotionRejectsAReauthoredReceipt() async throws {
+        let (adapter, realm, note, original) = try await versionedNoteFixture()
+        let context = try XCTUnwrap(adapter.recordRebaseContext)
+        try realm.write { try note.deleteVersionedNote() }
+        let name = original.recordID.recordName
+        let generation = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation)
+        do {
+            try realm.write {
+                let store = BigSyncRecordEvidenceStore(context: context, realm: realm)
+                let deletion = try XCTUnwrap(store.pendingDeletion(record: original, generation: generation,
+                    contract: BigSyncCompiledRecordContract.compile(note),
+                    revision: realm.objects(BigSyncRecordBaseline.self).first?.revision))
+                // Simulate a synchronous writer callback between admission and promotion.
+                try note.refreshChangeMetadataThrowing(explicitlyModified: true)
+                try store.consume(deletion, record: original)
+            }
+            XCTFail("An obsolete receipt must roll back its staged effects")
+        } catch let error as RealmSwiftInboundTargetChangedError {
+            XCTAssertEqual(error.recordName, name)
+        }
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation, generation)
+        XCTAssertEqual(realm.objects(BigSyncRecordConflict.self).first?.generation, generation)
+        XCTAssertEqual(realm.objects(BigSyncRecordConflict.self).count, 1)
+    }
+
     @BigSyncBackgroundActor
     func testVersionedNoteDeleteRebasesOnConcurrentServerEditWithoutLosingText() async throws {
         let (adapter, realm, note, original) = try await versionedNoteFixture()
@@ -1007,6 +1096,22 @@ extension SyncUndoCloseoutW1Tests {
         XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
         XCTAssertEqual(realm.objects(BigSyncRecordBaseline.self).first?.isComparisonInvalidated, true)
         XCTAssertEqual(adapter.realmProvider?.persistenceRealm?.objects(SyncedEntity.self).first?.entityState, .deletedLocally)
+#if DEBUG
+        let tracking = try XCTUnwrap(adapter.realmProvider?.persistenceRealm)
+        let generation = try XCTUnwrap(deletion.first?.generation)
+        adapter._testAfterDeletionCandidateSelection = {
+            adapter.cancelSynchronization()
+            try adapter.prepareForFencedMigrationAfterCancellation()
+        }
+        defer { adapter._testAfterDeletionCandidateSelection = nil }
+        do {
+            _ = try await adapter.preparedRecordDeletions(limit: 50, restrictedToEntityType: nil)
+            XCTFail("Cancelled preparation cannot repair tracking under a replacement owner")
+        } catch is CancellationError {}
+        adapter._testAfterDeletionCandidateSelection = nil
+        XCTAssertEqual(tracking.objects(SyncedEntity.self).first?.pendingGeneration, generation)
+        XCTAssertEqual(tracking.objects(SyncedEntity.self).first?.entityState, .deletedLocally)
+#endif
         let (restarted, reopened) = try await restart(adapter)
         let retried = try await restarted.preparedRecordDeletions(limit: 50, restrictedToEntityType: nil)
         XCTAssertTrue(retried.isEmpty, "The committed target disposition only needs cache completion")
