@@ -35,9 +35,11 @@ struct BigSyncEvidenceBudget {
             last = (realm.freeze(), budget.context, nil)
         }
 
-        fileprivate func bytes(in realm: Realm, context: BigSyncRecordRebaseContext) -> Int? {
-            guard let last, last.context == context,
-                  ObjectiveCSupport.convert(object: realm.freeze()) === ObjectiveCSupport.convert(object: last.snapshot)
+        /// Only skip a fresh candidate before opening a writer. A live
+        /// transaction may already have retired evidence in a model callback.
+        func bytes(in realm: Realm, context: BigSyncRecordRebaseContext) -> Int? {
+            guard realm.isFrozen, let last, last.context == context,
+                  ObjectiveCSupport.convert(object: realm) === ObjectiveCSupport.convert(object: last.snapshot)
             else { return nil }
             if let bytes = last.bytes { return bytes }
             // Count once on the first retry, using only committed rows.
@@ -70,6 +72,8 @@ struct BigSyncEvidenceBudget {
         case conflict(replacingID: String?)
     }
 
+    mutating func invalidateTotal() { used = nil }
+
     mutating func admit(_ additionalBytes: Int, in realm: Realm,
                         as admission: Admission = .submission()) throws {
         precondition(realm.isInWriteTransaction && additionalBytes >= 0)
@@ -85,14 +89,6 @@ struct BigSyncEvidenceBudget {
         }
         var replacementAllowance = 0
         if used == nil {
-            // A previous rollback can rule out another oversized candidate.
-            // Never authorize a write from this hint. A potential fit still
-            // scans live rows and performs the normal historical cleanup.
-            if case .submission = admission,
-               let bytes = rejections?.bytes(in: realm, context: context),
-               replacedBytes <= bytes, additionalBytes > limit - (bytes - replacedBytes) {
-                throw BigSyncRecordContractError.evidenceCapacityExceeded
-            }
             var total = 0
 #if DEBUG
             rejections?.scanCount += 1
