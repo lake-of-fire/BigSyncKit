@@ -613,6 +613,7 @@ public final class RealmSwiftAdapter:
     var _testBeforePendingRelationshipTrackingWrite:
         (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
     var _testEvidenceByteLimit: Int?
+    var _testUploadBudgetScanCount = 0
     var _testAfterDeletionCandidateSelection:
         (@BigSyncBackgroundActor @Sendable () throws -> Void)?
     var _testAfterUploadPreparationIdentityValidation:
@@ -6743,6 +6744,10 @@ public final class RealmSwiftAdapter:
         }
         let validateOwner = preparationOwnerValidator()
         var resultArray = [PreparedRecordUpload]()
+        let rejections = BigSyncEvidenceBudget.SubmissionRejections()
+#if DEBUG
+        defer { _testUploadBudgetScanCount += rejections.scanCount }
+#endif
         var window = [PreparedRecordUpload]()
         var windowSnapshots = [String: Realm]()
         var capacityReached = false
@@ -6752,7 +6757,7 @@ public final class RealmSwiftAdapter:
             guard !window.isEmpty else { return }
             try validateOwner()
             do {
-                let staged = try await stageUploadWindow(window, validateOwner: validateOwner)
+                let staged = try await stageUploadWindow(window, rejections: rejections, validateOwner: validateOwner)
                 resultArray.append(contentsOf: staged)
                 capacityReached = capacityReached || staged.count < window.count
             } catch BigSyncRecordContractError.evidenceCapacityExceeded {

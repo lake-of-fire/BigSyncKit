@@ -17,7 +17,7 @@ extension RealmSwiftAdapter {
     /// through without opening a write or carrying Realm values into a task.
     @BigSyncBackgroundActor
     func stageUploadWindow(
-        _ window: [PreparedRecordUpload],
+        _ window: [PreparedRecordUpload], rejections: BigSyncEvidenceBudget.SubmissionRejections,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) async throws -> [PreparedRecordUpload] {
         var output = [PreparedRecordUpload]()
@@ -42,7 +42,7 @@ extension RealmSwiftAdapter {
             }
             do {
                 let staged = try await stageContractGroup(window[start..<end], context: proof.context,
-                                                          in: realm, validateOwner: validateOwner)
+                                                          in: realm, rejections: rejections, validateOwner: validateOwner)
                 output.append(contentsOf: staged)
             } catch BigSyncRecordContractError.evidenceCapacityExceeded {
                 // Other target groups and any replayable submissions can
@@ -60,7 +60,8 @@ extension RealmSwiftAdapter {
     @BigSyncBackgroundActor
     private func stageContractGroup(
         _ items: ArraySlice<PreparedRecordUpload>, context: BigSyncRecordRebaseContext,
-        in realm: Realm, validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
+        in realm: Realm, rejections: BigSyncEvidenceBudget.SubmissionRejections,
+        validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) async throws -> [PreparedRecordUpload] {
         try validateOwner()
         do {
@@ -73,6 +74,7 @@ extension RealmSwiftAdapter {
                     budget = BigSyncEvidenceBudget(context: context, limit: limit)
                 }
 #endif
+                budget.rejections = rejections
                 var result = [PreparedRecordUpload]()
                 for item in items {
                     try validateOwner()
@@ -84,7 +86,11 @@ extension RealmSwiftAdapter {
                 }
                 try context.validate(in: realm)
                 try validateOwner()
-                guard !result.isEmpty else { throw UploadWindowRollback.noCandidateFits }
+                guard !result.isEmpty else {
+                    // No staged row or receipt can survive this rollback.
+                    rejections.remember(budget, in: realm)
+                    throw UploadWindowRollback.noCandidateFits
+                }
                 return result
             }
             try validateOwner()

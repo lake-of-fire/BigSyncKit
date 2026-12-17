@@ -17,6 +17,48 @@ struct BigSyncEvidenceBudget {
     let context: BigSyncRecordRebaseContext
     let limit: Int
     private(set) var used: Int?
+    var rejections: SubmissionRejections?
+
+    /// Local to one ordered selection. Realm reuses the native frozen handle
+    /// for the same file and read version. Hold it strongly, never just its
+    /// address. A miss (including eviction) always falls back to a fresh scan.
+    final class SubmissionRejections {
+        private var last: (snapshot: Realm, context: BigSyncRecordRebaseContext, bytes: Int?)?
+#if DEBUG
+        fileprivate(set) var scanCount = 0
+#endif
+
+        func remember(_ budget: BigSyncEvidenceBudget, in realm: Realm) {
+            guard budget.used != nil else { return }
+            // Reentrant model callbacks may have changed the live archive
+            // inside the write being rolled back. Never cache its total.
+            last = (realm.freeze(), budget.context, nil)
+        }
+
+        fileprivate func bytes(in realm: Realm, context: BigSyncRecordRebaseContext) -> Int? {
+            guard let last, last.context == context,
+                  ObjectiveCSupport.convert(object: realm.freeze()) === ObjectiveCSupport.convert(object: last.snapshot)
+            else { return nil }
+            if let bytes = last.bytes { return bytes }
+            // Count once on the first retry, using only committed rows.
+#if DEBUG
+            scanCount += 1
+#endif
+            var total = 0
+            for row in last.snapshot.objects(BigSyncRecordSubmission.self) where row.namespace == context.namespace {
+                total += row.payload.count
+            }
+            let conflicts = last.snapshot.objects(BigSyncRecordConflict.self).where {
+                $0.namespace == context.namespace && !$0.isResolved && !$0.isPreservationReceipt
+            }
+            for row in conflicts {
+                total += row.localPayload.count + row.incomingPayload.count
+            }
+            self.last?.bytes = total
+            return total
+        }
+    }
+
     init(context: BigSyncRecordRebaseContext,
          limit: Int = BigSyncRecordEvidenceLimits.maximumRealmBytes) {
         self.context = context
@@ -43,7 +85,18 @@ struct BigSyncEvidenceBudget {
         }
         var replacementAllowance = 0
         if used == nil {
+            // A previous rollback can rule out another oversized candidate.
+            // Never authorize a write from this hint. A potential fit still
+            // scans live rows and performs the normal historical cleanup.
+            if case .submission = admission,
+               let bytes = rejections?.bytes(in: realm, context: context),
+               replacedBytes <= bytes, additionalBytes > limit - (bytes - replacedBytes) {
+                throw BigSyncRecordContractError.evidenceCapacityExceeded
+            }
             var total = 0
+#if DEBUG
+            rejections?.scanCount += 1
+#endif
             var retired = [BigSyncRecordSubmission]()
             for row in realm.objects(BigSyncRecordSubmission.self) {
                 if row.namespace == context.namespace {
