@@ -32,15 +32,20 @@ struct BigSyncEvidenceBudget {
             guard budget.used != nil else { return }
             // Reentrant model callbacks may have changed the live archive
             // inside the write being rolled back. Never cache its total.
-            last = (realm.freeze(), budget.context, nil)
+            let snapshot = realm.freeze()
+            if matches(snapshot, context: budget.context) { return }
+            last = (snapshot, budget.context, nil)
+        }
+
+        private func matches(_ realm: Realm, context: BigSyncRecordRebaseContext) -> Bool {
+            guard realm.isFrozen, let last, last.context == context else { return false }
+            return ObjectiveCSupport.convert(object: realm) === ObjectiveCSupport.convert(object: last.snapshot)
         }
 
         /// Only skip a fresh candidate before opening a writer. A live
         /// transaction may already have retired evidence in a model callback.
         func bytes(in realm: Realm, context: BigSyncRecordRebaseContext) -> Int? {
-            guard realm.isFrozen, let last, last.context == context,
-                  ObjectiveCSupport.convert(object: realm) === ObjectiveCSupport.convert(object: last.snapshot)
-            else { return nil }
+            guard matches(realm, context: context), let last else { return nil }
             if let bytes = last.bytes { return bytes }
             // Count once on the first retry, using only committed rows.
 #if DEBUG

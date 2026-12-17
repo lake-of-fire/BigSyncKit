@@ -6721,7 +6721,7 @@ public final class RealmSwiftAdapter:
         withState state: SyncedEntityState,
         limit: Int,
         restrictedToEntityType restrictedEntityType: String? = nil,
-        replayFor blockedType: String? = nil
+        drainExistingSlotsFor blockedType: String? = nil
     ) async throws -> (items: [PreparedRecordUpload], capacityReached: Bool) {
 #if DEBUG
         // Read the RealmBackgroundActor-owned debug set before creating or
@@ -6761,7 +6761,7 @@ public final class RealmSwiftAdapter:
             try validateOwner()
             do {
                 let staged = try await stageUploadWindow(window, rejections: rejections,
-                    replayOnly: blockedType != nil, validateOwner: validateOwner)
+                    existingSlotsOnly: blockedType != nil, validateOwner: validateOwner)
                 resultArray.append(contentsOf: staged)
                 capacityReached = capacityReached || staged.count < window.count
             } catch BigSyncRecordContractError.evidenceCapacityExceeded {
@@ -6850,7 +6850,7 @@ public final class RealmSwiftAdapter:
             }
             // Only use the frozen hint to avoid opening a writer for a
             // known miss. Replays, replacements and plain models bypass it.
-            var remainingBytes: Int?
+            var capacityHint: (remaining: Int, type: Object.Type)?
             var archiveLimit = BigSyncRecordEvidenceLimits.maximumRealmBytes
 #if DEBUG
             archiveLimit = _testEvidenceByteLimit ?? archiveLimit
@@ -6870,7 +6870,7 @@ public final class RealmSwiftAdapter:
                     capacityReached = true
                     return
                 }
-                remainingBytes = remaining
+                capacityHint = (remaining, type)
             }
 #if DEBUG
             let isDummyRecord = dummyRecordIdentifiers.contains(entityIdentifier)
@@ -6893,10 +6893,12 @@ public final class RealmSwiftAdapter:
             // With some headroom, a smaller sibling may still fit. Bound the
             // cost of misses to its own encoded size instead of rescanning
             // the entire live archive. A fitting row must still pass live
-            // admission. Deletion receipts can change the encoded payload.
-            if let remainingBytes, record["isDeleted"] as? Bool != true {
+            // admission. Only versioned notes carry deletion receipts that
+            // can change the encoded payload inside the writer.
+            if let capacityHint,
+               !(record["isDeleted"] as? Bool == true && BigSyncRecordLifecycle.usesVersionedNoteDeletion(capacityHint.type)) {
                 do {
-                    guard try BigSyncRecordPayload.encode(record).count <= remainingBytes else {
+                    guard try BigSyncRecordPayload.encode(record).count <= capacityHint.remaining else {
                         capacityReached = true
                         return
                     }
@@ -9547,13 +9549,13 @@ public final class RealmSwiftAdapter:
     @BigSyncBackgroundActor
     func prepareDrainUploads(limit: Int, restrictedToEntityType: String?) async throws -> [PreparedRecordUpload] {
         try await selectRecordUploads(limit: limit, restrictedToEntityType: restrictedToEntityType,
-                                      allowReplayFallback: true)
+                                      allowExistingSlotFallback: true)
     }
 
     @BigSyncBackgroundActor
     private func selectRecordUploads(limit: Int, restrictedToEntityType: String?,
-                                     allowReplayFallback: Bool = false,
-                                     replayFor blockedType: String? = nil) async throws -> [PreparedRecordUpload] {
+                                     allowExistingSlotFallback: Bool = false,
+                                     drainExistingSlotsFor blockedType: String? = nil) async throws -> [PreparedRecordUpload] {
         let validatePreparationOwner = preparationOwnerValidator()
         try validatePreparationOwner()
         if !hasChanges {
@@ -9579,7 +9581,7 @@ public final class RealmSwiftAdapter:
 
             let selection = try await recordsToUpload(
                 withState: uploadingState, limit: innerLimit, restrictedToEntityType: targetEntityType,
-                replayFor: blockedType)
+                drainExistingSlotsFor: blockedType)
             capacityReached = capacityReached || selection.capacityReached
             recordsArray.append(contentsOf: selection.items)
 #if DEBUG
@@ -9614,9 +9616,9 @@ public final class RealmSwiftAdapter:
         }
         try validatePreparationOwner()
         if capacityReached && eligibleRecords.isEmpty {
-            if allowReplayFallback, let targetEntityType, priorityEntityTypeNames.contains(targetEntityType) {
+            if allowExistingSlotFallback, let targetEntityType, priorityEntityTypeNames.contains(targetEntityType) {
                 let retry = try await selectRecordUploads(limit: limit, restrictedToEntityType: nil,
-                                                          replayFor: targetEntityType)
+                                                          drainExistingSlotsFor: targetEntityType)
                 try validatePreparationOwner()
                 if !retry.isEmpty { return retry }
             }
@@ -11778,7 +11780,7 @@ extension RealmSwiftAdapter {
                submitted.fields["isDeleted"] != local["isDeleted"] {
                 submittedLiveNoteText = submitted.fields["text"]
             }
-            if Dictionary(uniqueKeysWithValues: submitted.fields.map { ($0.key, $0.value) }) == remote {
+            if try submitted.checkedFieldDigests() == remote {
                 base = remote
             } else if contract.declaration.deletion == .versionedNote,
                       localDeleted, !remoteDeleted,
@@ -12015,12 +12017,8 @@ extension RealmSwiftAdapter {
               try recordRebasePolicy(for: type.init()) != .disabled else { return nil }
         let object = try decodedComparisonObject(record, type: type)
         let snapshot = targetReadSnapshot ?? committedRealmReadSnapshot(in: realm)
-        let rawBase = snapshot.object(
-            ofType: BigSyncRecordBaseline.self, forPrimaryKey: record.recordID.recordName)
-        let base = rawBase.flatMap {
-            ($0.namespace == context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
-                ? $0 : nil
-        }
+        let base = BigSyncRecordEvidenceStore(context: context, realm: snapshot)
+            .comparisonBase(for: record.recordID.recordName)
         return .init(context: context,
                      revision: base?.revision,
                      fields: try BigSyncRecordFingerprint.fields(of: object),
@@ -12194,11 +12192,8 @@ extension RealmSwiftAdapter {
                         guard !cancelSync, recordRebaseContext == proof.context else { throw CancellationError() }
                         try proof.context.validate(in: realm)
                         try validateOwner()
-                        let rawBase = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
-                        let base = rawBase.flatMap {
-                            ($0.namespace == proof.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
-                                ? $0 : nil
-                        }
+                        let base = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
+                            .comparisonBase(for: name)
                         // Resume the exact accepted receipt if the target base
                         // committed before tracking acknowledgement. Tag and
                         // payload must both match; a newer base is not a match.
@@ -12220,7 +12215,7 @@ extension RealmSwiftAdapter {
                         if BigSyncRecordLifecycle.usesVersionedNoteDeletion(item.type),
                            (object as? SoftDeletable)?.isDeleted == true,
                            saved["isDeleted"] as? Bool != true,
-                           matchingSubmission(recordName: name, context: proof.context, in: realm)?.candidateIdentity
+                           try matchingSubmission(recordName: name, context: proof.context, in: realm)?.checkedCandidateIdentity()
                                 != proof.submissionIdentity { continue }
                         BigSyncRecordBaseline.install(recordName: name, namespace: proof.context.namespace,
                             fields: proof.fields, serverChangeTag: saved.recordChangeTag,
@@ -12233,10 +12228,12 @@ extension RealmSwiftAdapter {
                         if let submitted = matchingSubmission(recordName: name, context: proof.context, in: realm),
                            submitted.generation == preparedByID[saved.recordID]?.generation,
                            submitted.schemaSignature == proof.schemaSignature,
-                           submitted.comparisonRevision == proof.revision,
-                           submitted.candidateIdentity == proof.submissionIdentity,
-                           submitted.fields.reduce(into: [String: Data](), { $0[$1.key] = $1.value }) == proof.fields {
-                            realm.delete(submitted)
+                           submitted.comparisonRevision == proof.revision {
+                            let digests = try submitted.checkedFieldDigests()
+                            if digests == proof.fields,
+                               submitted.identity(payload: submitted.payload, fields: digests) == proof.submissionIdentity {
+                                realm.delete(submitted)
+                            }
                         }
                         accepted[name] = .init(context: proof.context, revision: current.revision)
                         generations[name] = preparedByID[saved.recordID]?.generation
@@ -12766,9 +12763,12 @@ extension RealmSwiftAdapter: CurrentMutationValidatingAdapter {
               let mutation = snapshot.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name),
               mutation.entityType == entity,
               pendingMutationIsEligibleForActiveTransport(mutation),
+              BigSyncRecordEvidenceStore(context: context, realm: snapshot)
+                .comparisonBase(for: name)?.revision == item.comparisonBase?.revision,
               let submitted = matchingSubmission(recordName: name, context: context, in: snapshot),
               submitted.generation == item.generation,
-              submitted.candidateIdentity == item.comparisonBase?.submissionIdentity,
+              let expectedIdentity = item.comparisonBase?.submissionIdentity,
+              submitted.candidateIdentity == expectedIdentity,
               let object = snapshot.object(ofType: type, forPrimaryKey: key),
               !BigSyncRecordLifecycle.isPhysicalDeletion(object) else { return false }
         guard BigSyncRecordLifecycle.usesVersionedNoteDeletion(type) else { return true }
