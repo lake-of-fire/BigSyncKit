@@ -24,6 +24,18 @@ public final class BigSyncRecordSubmission: Object {
         identity(payload: payload, fields: Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0.value) }))
     }
 
+    /// Called immediately after model code returns. Reject deletion followed
+    /// by recreation even when all the persisted values happen to match.
+    func matchesCandidate(_ snapshot: BigSyncRecordSubmission, payload: Data, fields: [String: Data]) -> Bool {
+        guard !isInvalidated, id == snapshot.id,
+              namespace.utf8.elementsEqual(snapshot.namespace.utf8),
+              recordName.utf8.elementsEqual(snapshot.recordName.utf8),
+              generation == snapshot.generation, comparisonRevision == snapshot.comparisonRevision,
+              schemaSignature == snapshot.schemaSignature, self.fields.count == fields.count,
+              fields.allSatisfy({ self.fields[$0.key] == $0.value }) else { return false }
+        return self.payload == payload
+    }
+
     // Staging already owns these bytes. Do not fetch the blob and every map
     // entry back through Realm just to hash the values we are inserting.
     func identity(payload: Data, fields: [String: Data]) -> String {
@@ -109,6 +121,10 @@ struct BigSyncRecordPayload: Codable {
             [$0, fields[$0]!.base64EncodedString()]
         })
     }
+
+    // The binary plist always has an eight-byte header and a 32-byte
+    // trailer, before counting any fields or the secure record archive.
+    static let minimumEncodedBytes = 8 + 32
 
     static func encode(_ record: CKRecord, supersededNoteDigest: String? = nil) throws -> Data {
         guard let snapshot = record.copy() as? CKRecord else {
@@ -476,9 +492,14 @@ struct BigSyncRecordEvidenceStore {
         _ row: BigSyncRecordSubmission, note: Object, name: String, identity: BigSyncMutationJournalIdentity
     ) throws -> SupersededNote? {
         try Task.checkCancellation()
-        guard row.recordName == name, row.namespace.utf8.elementsEqual(context.namespace.utf8),
-              BigSyncPendingMutation.wasCreatedInMutationJournalIdentity(row.generation, identity: identity),
-              let contract = try BigSyncCompiledRecordContract.compile(note) else {
+        guard !row.isInvalidated, row.recordName == name, row.namespace.utf8.elementsEqual(context.namespace.utf8),
+              BigSyncPendingMutation.wasCreatedInMutationJournalIdentity(row.generation, identity: identity) else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+        }
+        let candidate = BigSyncRecordSubmission(value: row)
+        let expected = Dictionary(uniqueKeysWithValues: candidate.fields.map { ($0.key, $0.value) })
+        guard let contract = try BigSyncCompiledRecordContract.compile(note),
+              !note.isInvalidated, row.matchesCandidate(candidate, payload: candidate.payload, fields: expected) else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(name)
         }
         let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
@@ -491,11 +512,14 @@ struct BigSyncRecordEvidenceStore {
             realm.delete(row)
             return nil
         }
-        let record = try BigSyncRecordPayload.decode(row.payload)
+        let record = try BigSyncRecordPayload.decode(candidate.payload)
         guard let zoneID = identity.recordAuthority?.transport.zoneID, record.recordID.zoneID == zoneID else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(name)
         }
-        let fields = try row.validatedFields(of: record, type: type(of: note))
+        let fields = try candidate.validatedFields(of: record, type: type(of: note))
+        guard row.matchesCandidate(candidate, payload: candidate.payload, fields: fields) else {
+            throw RealmSwiftInboundTargetChangedError(recordName: name)
+        }
         guard let text = fields["text"] else { throw BigSyncRecordRebaseError.inconsistentReceipt(name) }
         guard record["isDeleted"] as? Bool != true else { return nil }
         let prior = SupersededNote(namespace: context.namespace, schemaSignature: row.schemaSignature,

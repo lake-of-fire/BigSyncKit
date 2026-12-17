@@ -613,6 +613,9 @@ public final class RealmSwiftAdapter:
         (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
     var _testEvidenceByteLimit: Int?
     var _testUploadBudgetScanCount = 0
+    var _testUploadMaterializations = 0
+    var _testUploadStagingWrites = 0
+    var _testBeforeSubmissionValidation: (() throws -> Void)?
     var _testAfterDeletionCandidateSelection:
         (@BigSyncBackgroundActor @Sendable () throws -> Void)?
     var _testAfterUploadPreparationIdentityValidation:
@@ -6717,7 +6720,8 @@ public final class RealmSwiftAdapter:
     private func recordsToUpload(
         withState state: SyncedEntityState,
         limit: Int,
-        restrictedToEntityType restrictedEntityType: String? = nil
+        restrictedToEntityType restrictedEntityType: String? = nil,
+        replayFor blockedType: String? = nil
     ) async throws -> (items: [PreparedRecordUpload], capacityReached: Bool) {
 #if DEBUG
         // Read the RealmBackgroundActor-owned debug set before creating or
@@ -6756,7 +6760,8 @@ public final class RealmSwiftAdapter:
             guard !window.isEmpty else { return }
             try validateOwner()
             do {
-                let staged = try await stageUploadWindow(window, rejections: rejections, validateOwner: validateOwner)
+                let staged = try await stageUploadWindow(window, rejections: rejections,
+                    replayOnly: blockedType != nil, validateOwner: validateOwner)
                 resultArray.append(contentsOf: staged)
                 capacityReached = capacityReached || staged.count < window.count
             } catch BigSyncRecordContractError.evidenceCapacityExceeded {
@@ -6799,6 +6804,12 @@ public final class RealmSwiftAdapter:
             if !isOwnedEntityType(syncedEntity.entityType) {
                 return
             }
+            if let blockedType {
+                // Only this target Realm can free space for the blocked type.
+                guard syncedEntity.entityType != blockedType,
+                      let targets = realmProvider?.targetReaderRealmPerSchemaName,
+                      let blocked = targets[blockedType], targets[syncedEntity.entityType] == blocked else { return }
+            }
 
             let targetSnapshot: Realm?
             if let target = realmProvider?.targetReaderRealmPerSchemaName[syncedEntity.entityType] {
@@ -6806,6 +6817,11 @@ public final class RealmSwiftAdapter:
                 windowSnapshots[syncedEntity.entityType] = targetSnapshot
             } else {
                 targetSnapshot = nil
+            }
+            if blockedType != nil {
+                guard let targetSnapshot, let context = recordRebaseContext,
+                      matchingSubmission(recordName: syncedEntity.identifier,
+                                         context: context, in: targetSnapshot) != nil else { return }
             }
             guard syncedEntityIsEligibleForActiveAccount(
                 syncedEntity, targetReadSnapshot: targetSnapshot
@@ -6832,10 +6848,37 @@ public final class RealmSwiftAdapter:
                ) {
                 return
             }
+            // Only use the frozen hint to avoid opening a writer for a
+            // known miss. Replays, replacements and plain models bypass it.
+            var remainingBytes: Int?
+            var archiveLimit = BigSyncRecordEvidenceLimits.maximumRealmBytes
+#if DEBUG
+            archiveLimit = _testEvidenceByteLimit ?? archiveLimit
+#endif
+            if let targetSnapshot, let context = recordRebaseContext,
+               let bytes = rejections.bytes(in: targetSnapshot, context: context),
+               archiveLimit - bytes < BigSyncRecordEvidenceLimits.maximumRecordBytes,
+               let type = realmObjectClass(name: syncedEntity.entityType),
+               let contract = type as? BigSyncRecordContractProviding.Type,
+               contract.bigSyncRecordRebasePolicy != .disabled,
+               BigSyncRecordBaseline.isEnabled(in: targetSnapshot),
+               matchingSubmission(recordName: syncedEntity.identifier, context: context, in: targetSnapshot) == nil,
+               let key = getObjectIdentifier(for: syncedEntity),
+               targetSnapshot.object(ofType: type, forPrimaryKey: key) != nil {
+                let remaining = archiveLimit - bytes
+                guard remaining >= BigSyncRecordPayload.minimumEncodedBytes else {
+                    capacityReached = true
+                    return
+                }
+                remainingBytes = remaining
+            }
 #if DEBUG
             let isDummyRecord = dummyRecordIdentifiers.contains(entityIdentifier)
 #else
             let isDummyRecord = false
+#endif
+#if DEBUG
+            _testUploadMaterializations += 1
 #endif
             guard let record = try recordToUpload(
                 syncedEntity: syncedEntity,
@@ -6846,6 +6889,21 @@ public final class RealmSwiftAdapter:
                 windowSnapshots.removeAll(keepingCapacity: true)
                 try await markCommittedMissingUploadTargetDeleted(syncedEntity)
                 return
+            }
+            // With some headroom, a smaller sibling may still fit. Bound the
+            // cost of misses to its own encoded size instead of rescanning
+            // the entire live archive. A fitting row must still pass live
+            // admission. Deletion receipts can change the encoded payload.
+            if let remainingBytes, record["isDeleted"] as? Bool != true {
+                do {
+                    guard try BigSyncRecordPayload.encode(record).count <= remainingBytes else {
+                        capacityReached = true
+                        return
+                    }
+                } catch BigSyncRecordContractError.evidenceCapacityExceeded {
+                    capacityReached = true
+                    return
+                }
             }
             window.append(.init(record: record, generation: generation,
                 comparisonBase: try preparedComparisonBase(for: record, entityType: syncedEntity.entityType,
@@ -9481,6 +9539,21 @@ public final class RealmSwiftAdapter:
         limit: Int,
         restrictedToEntityType: String?
     ) async throws -> [PreparedRecordUpload] {
+        try await selectRecordUploads(limit: limit, restrictedToEntityType: restrictedToEntityType)
+    }
+
+    /// Only the owning CloudKit drain may cross a phase boundary. A nil
+    /// restriction alone would immediately select the same priority again.
+    @BigSyncBackgroundActor
+    func prepareDrainUploads(limit: Int, restrictedToEntityType: String?) async throws -> [PreparedRecordUpload] {
+        try await selectRecordUploads(limit: limit, restrictedToEntityType: restrictedToEntityType,
+                                      allowReplayFallback: true)
+    }
+
+    @BigSyncBackgroundActor
+    private func selectRecordUploads(limit: Int, restrictedToEntityType: String?,
+                                     allowReplayFallback: Bool = false,
+                                     replayFor blockedType: String? = nil) async throws -> [PreparedRecordUpload] {
         let validatePreparationOwner = preparationOwnerValidator()
         try validatePreparationOwner()
         if !hasChanges {
@@ -9496,7 +9569,8 @@ public final class RealmSwiftAdapter:
         var recordsArray = [PreparedRecordUpload]()
         let recordLimit = limit == 0 ? Int.max : limit
         var uploadingState = SyncedEntityState.new
-        let targetEntityType = restrictedToEntityType ?? prioritizedEntityTypeWithPendingUploadOrDeletion()
+        let targetEntityType = blockedType == nil
+            ? (restrictedToEntityType ?? prioritizedEntityTypeWithPendingUploadOrDeletion()) : nil
 
         var capacityReached = false
         var innerLimit = recordLimit
@@ -9504,7 +9578,8 @@ public final class RealmSwiftAdapter:
             try validatePreparationOwner()
 
             let selection = try await recordsToUpload(
-                withState: uploadingState, limit: innerLimit, restrictedToEntityType: targetEntityType)
+                withState: uploadingState, limit: innerLimit, restrictedToEntityType: targetEntityType,
+                replayFor: blockedType)
             capacityReached = capacityReached || selection.capacityReached
             recordsArray.append(contentsOf: selection.items)
 #if DEBUG
@@ -9538,7 +9613,15 @@ public final class RealmSwiftAdapter:
                 targetReadSnapshots: &targetSnapshots)
         }
         try validatePreparationOwner()
-        if capacityReached && eligibleRecords.isEmpty { throw BigSyncRecordContractError.evidenceCapacityExceeded }
+        if capacityReached && eligibleRecords.isEmpty {
+            if allowReplayFallback, let targetEntityType, priorityEntityTypeNames.contains(targetEntityType) {
+                let retry = try await selectRecordUploads(limit: limit, restrictedToEntityType: nil,
+                                                          replayFor: targetEntityType)
+                try validatePreparationOwner()
+                if !retry.isEmpty { return retry }
+            }
+            throw BigSyncRecordContractError.evidenceCapacityExceeded
+        }
         return try attachingRetainedDeletionQuarantineEvidence(to: eligibleRecords)
     }
     /// Prepares upload records together with an opaque snapshot of their local

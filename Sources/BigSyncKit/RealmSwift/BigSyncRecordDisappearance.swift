@@ -9,13 +9,15 @@ extension BigSyncRecordSubmission {
     func validatedFields(
         of record: CKRecord, type: Object.Type, adapter: RealmSwiftAdapter? = nil
     ) throws -> [String: Data] {
-        guard record.recordID.recordName == recordName, record.recordType == type.className() else {
-            throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
+        let name = record.recordID.recordName
+        guard !isInvalidated, name == recordName, record.recordType == type.className() else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
         }
+        let expected = fields.reduce(into: [String: Data](), { $0[$1.key] = $1.value })
         let object = try RealmSwiftAdapter.decodeComparisonRecord(record, type: type, adapter: adapter)
         let decoded = try BigSyncRecordFingerprint.fields(of: object)
-        guard decoded == fields.reduce(into: [String: Data](), { $0[$1.key] = $1.value }) else {
-            throw BigSyncRecordRebaseError.inconsistentReceipt(recordName)
+        guard !isInvalidated, decoded == expected else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(name)
         }
         return decoded
     }
@@ -111,23 +113,34 @@ extension RealmSwiftAdapter {
         _ submitted: BigSyncRecordSubmission, recordID: CKRecord.ID,
         type: Object.Type, context: BigSyncRecordRebaseContext, materializeAssets: Bool
     ) throws -> (record: CKRecord, fields: [String: Data], payload: Data) {
-        guard submitted.namespace.utf8.elementsEqual(context.namespace.utf8),
+        guard !submitted.isInvalidated, submitted.namespace.utf8.elementsEqual(context.namespace.utf8),
               submitted.id == BigSyncRecordPayload.identity([context.namespace, recordID.recordName]),
               submitted.recordName.utf8.elementsEqual(recordID.recordName.utf8),
               recordID.zoneID == recordZoneID,
               recordID.recordName.hasPrefix(type.className() + "."),
-              !submitted.generation.isEmpty,
-              let contract = try BigSyncCompiledRecordContract.compile(type.init()),
-              contract.acceptsBaselineSignature(submitted.schemaSignature) else {
+              !submitted.generation.isEmpty else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }
-        let payload = submitted.payload
+        // Contract lookup and decoding both construct user models. Detach the
+        // exact candidate first so synchronous deletion cannot invalidate a read.
+        let copy = submitted.isFrozen ? submitted : BigSyncRecordSubmission(value: submitted)
+        let payload = copy.payload
+#if DEBUG
+        try _testBeforeSubmissionValidation?()
+#endif
+        guard let contract = try BigSyncCompiledRecordContract.compile(type.init()),
+              contract.acceptsBaselineSignature(copy.schemaSignature) else {
+            throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
+        }
         let record = try BigSyncRecordPayload.decode(payload,
             assetManager: materializeAssets ? persistentAssetManager : nil)
         guard record.recordID == recordID else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }
-        let fields = try submitted.validatedFields(of: record, type: type, adapter: self)
+        let fields = try copy.validatedFields(of: record, type: type, adapter: self)
+        guard !submitted.isInvalidated,
+              submitted.isFrozen || submitted.matchesCandidate(copy, payload: payload, fields: fields)
+        else { throw RealmSwiftInboundTargetChangedError(recordName: recordID.recordName) }
         return (record, fields, payload)
     }
 

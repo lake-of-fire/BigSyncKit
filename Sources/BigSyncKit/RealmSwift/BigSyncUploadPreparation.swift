@@ -12,12 +12,50 @@ private enum UploadWindowRollback: Error {
     case noCandidateFits
 }
 
+private extension BigSyncRecordEvidenceStore {
+    func comparisonBase(for name: String) -> BigSyncRecordBaseline? {
+        guard let base = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name),
+              base.namespace == context.namespace || (base.isComparisonInvalidated && base.namespace.isEmpty)
+        else { return nil }
+        return base
+    }
+}
+
+/// No Realm values cross an await. Collect fresh rows until all model and
+/// identity callouts have returned, then admit consecutive rows together.
+private struct FreshSubmission {
+    let item: PreparedRecordUpload
+    let slotID: String
+    let generation: String
+    let proof: BigSyncPreparedRecordBase
+
+    func stage(in realm: Realm, budget: inout BigSyncEvidenceBudget) throws -> PreparedRecordUpload? {
+        let name = item.record.recordID.recordName
+        let store = BigSyncRecordEvidenceStore(context: proof.context, realm: realm)
+        guard realm.object(ofType: BigSyncRecordSubmission.self, forPrimaryKey: slotID) == nil,
+              realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation == generation,
+              !store.isBlocked(recordName: name) else {
+            throw RealmSwiftInboundTargetChangedError(recordName: name)
+        }
+        do {
+            let identity = try store.stage(record: item.record, generation: generation, proof: proof,
+                supersededNoteDigest: nil, slot: (slotID, nil), budget: &budget)
+            return .init(record: item.record, generation: generation, comparisonBase:
+                .init(context: proof.context, revision: proof.revision, fields: proof.fields,
+                      schemaSignature: proof.schemaSignature, submissionIdentity: identity))
+        } catch BigSyncRecordContractError.evidenceCapacityExceeded {
+            return nil
+        }
+    }
+}
+
 extension RealmSwiftAdapter {
     /// Group adjacent uploads for the same target. Non-contract rows pass
     /// through without opening a write or carrying Realm values into a task.
     @BigSyncBackgroundActor
     func stageUploadWindow(
         _ window: [PreparedRecordUpload], rejections: BigSyncEvidenceBudget.SubmissionRejections,
+        replayOnly: Bool,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) async throws -> [PreparedRecordUpload] {
         var output = [PreparedRecordUpload]()
@@ -26,7 +64,7 @@ extension RealmSwiftAdapter {
             try validateOwner()
             let item = window[start]
             guard let proof = item.comparisonBase, !proof.schemaSignature.isEmpty else {
-                output.append(item)
+                if !replayOnly { output.append(item) }
                 start += 1
                 continue
             }
@@ -42,7 +80,8 @@ extension RealmSwiftAdapter {
             }
             do {
                 let staged = try await stageContractGroup(window[start..<end], context: proof.context,
-                                                          in: realm, rejections: rejections, validateOwner: validateOwner)
+                                                          in: realm, rejections: rejections,
+                                                          replayOnly: replayOnly, validateOwner: validateOwner)
                 output.append(contentsOf: staged)
             } catch BigSyncRecordContractError.evidenceCapacityExceeded {
                 // Other target groups and any replayable submissions can
@@ -61,11 +100,15 @@ extension RealmSwiftAdapter {
     private func stageContractGroup(
         _ items: ArraySlice<PreparedRecordUpload>, context: BigSyncRecordRebaseContext,
         in realm: Realm, rejections: BigSyncEvidenceBudget.SubmissionRejections,
+        replayOnly: Bool,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) async throws -> [PreparedRecordUpload] {
         try validateOwner()
         do {
             let staged = try await writeTargetRealmPreservingEvidenceCache(realm) {
+#if DEBUG
+                _testUploadStagingWrites += 1
+#endif
                 try validateOwner()
                 guard recordRebaseContext == context else { throw CancellationError() }
                 var budget = BigSyncEvidenceBudget(context: context)
@@ -76,9 +119,19 @@ extension RealmSwiftAdapter {
 #endif
                 budget.rejections = rejections
                 var result = [PreparedRecordUpload]()
+                var fresh = [FreshSubmission]()
+                func flushFresh(_ budget: inout BigSyncEvidenceBudget) throws {
+                    guard !fresh.isEmpty else { return }
+                    budget.invalidateTotal()
+                    for row in fresh {
+                        if let staged = try row.stage(in: realm, budget: &budget) { result.append(staged) }
+                    }
+                    fresh.removeAll(keepingCapacity: true)
+                }
                 for item in items {
                     try validateOwner()
-                    if let staged = try stageContractUpload(item, in: realm, budget: &budget,
+                    if let staged = try stageContractUpload(item, in: realm, budget: &budget, replayOnly: replayOnly,
+                                                            enqueue: { fresh.append($0) }, flush: flushFresh,
                                                             validateOwner: validateOwner) {
                         result.append(staged)
                     }
@@ -86,6 +139,17 @@ extension RealmSwiftAdapter {
                 }
                 try context.validate(in: realm)
                 try validateOwner()
+                try flushFresh(&budget)
+                try validateOwner()
+                // A later model or journal callback can advance the accepted
+                // baseline without changing the pending local generation.
+                let store = BigSyncRecordEvidenceStore(context: context, realm: realm)
+                for upload in result {
+                    let name = upload.record.recordID.recordName
+                    guard store.comparisonBase(for: name)?.revision == upload.comparisonBase?.revision else {
+                        throw RealmSwiftInboundTargetChangedError(recordName: name)
+                    }
+                }
                 guard !result.isEmpty else {
                     // No staged row or receipt can survive this rollback.
                     rejections.remember(budget, in: realm)
@@ -104,6 +168,8 @@ extension RealmSwiftAdapter {
     @BigSyncBackgroundActor
     private func stageContractUpload(
         _ item: PreparedRecordUpload, in realm: Realm, budget: inout BigSyncEvidenceBudget,
+        replayOnly: Bool,
+        enqueue: (FreshSubmission) -> Void, flush: (inout BigSyncEvidenceBudget) throws -> Void,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) throws -> PreparedRecordUpload? {
         let record = item.record
@@ -136,19 +202,19 @@ extension RealmSwiftAdapter {
         if !deletingNote, try BigSyncRecordFingerprint.fields(of: object) != proof.fields {
             throw RealmSwiftInboundTargetChangedError(recordName: name)
         }
-        let rawBase = realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name)
-        let base = rawBase.flatMap {
-            ($0.namespace == proof.context.namespace || ($0.isComparisonInvalidated && $0.namespace.isEmpty))
-                ? $0 : nil
-        }
-        guard base?.revision == proof.revision else {
+        let base = store.comparisonBase(for: name)
+        guard !object.isInvalidated, base?.revision == proof.revision else {
             throw RealmSwiftInboundTargetChangedError(recordName: name)
         }
         let compiledContract = try BigSyncCompiledRecordContract.compile(object)
+        guard !object.isInvalidated, !pending.isInvalidated, base?.isInvalidated != true,
+              store.comparisonBase(for: name)?.revision == proof.revision else {
+            throw RealmSwiftInboundTargetChangedError(recordName: name)
+        }
         let deletion: BigSyncRecordEvidenceStore.PendingDeletion?
         do {
             deletion = deletingNote ? try store.pendingDeletion(record: record, generation: generation,
-                contract: compiledContract, revision: base?.revision) : nil
+                contract: compiledContract, revision: proof.revision) : nil
         } catch BigSyncRecordContractError.evidenceCapacityExceeded {
             return nil
         }
@@ -157,10 +223,17 @@ extension RealmSwiftAdapter {
         var replay: PreparedRecordUpload?
         let slot = try store.submissionSlot(recordName: name)
         try validateOwner()
-        guard !pending.isInvalidated, pending.generation == generation,
+        guard slot.previous?.isInvalidated != true, !pending.isInvalidated, pending.generation == generation,
               !object.isInvalidated, base?.isInvalidated != true else {
             throw RealmSwiftInboundTargetChangedError(recordName: name)
         }
+        if !deletingNote && slot.previous == nil {
+            if !replayOnly {
+                enqueue(.init(item: item, slotID: slot.id, generation: generation, proof: proof))
+            }
+            return nil
+        }
+        try flush(&budget)
         if let submitted = slot.previous, submitted.comparisonRevision == proof.revision,
            compiledContract?.acceptsBaselineSignature(submitted.schemaSignature)
                 ?? (submitted.schemaSignature == proof.schemaSignature) {
@@ -187,6 +260,10 @@ extension RealmSwiftAdapter {
                 } catch BigSyncRecordContractError.evidenceCapacityExceeded {
                     return nil
                 }
+                guard !object.isInvalidated, !pending.isInvalidated, pending.generation == generation,
+                      base?.isInvalidated != true, !submitted.isInvalidated else {
+                    throw RealmSwiftInboundTargetChangedError(recordName: name)
+                }
                 if supersededLiveNote {
                     supersededNoteDigest = BigSyncRecordPayload.noteDigest(candidate.fields)
                     submittedText = candidate.fields["text"]
@@ -205,6 +282,8 @@ extension RealmSwiftAdapter {
         if let replay {
             staged = replay
         } else {
+            guard !replayOnly else { return nil }
+            budget.invalidateTotal()
             let identity: String
             do {
                 identity = try store.stage(record: record, generation: generation, proof: proof,
@@ -225,6 +304,9 @@ extension RealmSwiftAdapter {
                 ? try BigSyncRecordFingerprint.fields(of: object)["text"] : nil
             BigSyncRecordLifecycle.scrubDeletedNote(object)
             guard try BigSyncRecordFingerprint.fields(of: object) == proof.fields else {
+                throw RealmSwiftInboundTargetChangedError(recordName: name)
+            }
+            guard base?.isInvalidated != true else {
                 throw RealmSwiftInboundTargetChangedError(recordName: name)
             }
             if let base, !base.isComparisonInvalidated,
