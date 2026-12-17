@@ -982,9 +982,43 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
-    func testOneSlotFullArchiveScansOncePerUnchangedRealmVersion() async throws {
+    func testRollbackDiscardsTemporaryArchiveBytesBeforeNextSibling() async throws {
+        let (adapter, realm) = try await fixture()
+        let context = try XCTUnwrap(adapter.recordRebaseContext)
+        try realm.write {
+            for key in ["a", "b"] {
+                let row = RetainedContractRow()
+                row.id = key
+                realm.add(row)
+                row.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        adapter._testEvidenceByteLimit = 32_768
+        adapter._testAfterUploadPreparationIdentityValidation = { [weak adapter] in
+            adapter?._testAfterUploadPreparationIdentityValidation = nil
+            let transient = BigSyncRecordConflict()
+            transient.id = "transient"
+            transient.namespace = context.namespace
+            transient.recordName = "unrelated"
+            transient.localPayload = Data(repeating: 1, count: 32_768)
+            realm.add(transient)
+        }
+        defer {
+            adapter._testAfterUploadPreparationIdentityValidation = nil
+            adapter._testEvidenceByteLimit = nil
+        }
+        let batch = try await adapter.prepareUploadBatch(limit: 1)
+        XCTAssertEqual(batch.records.map { $0.recordID.recordName }, [RetainedContractRow.className() + ".b"])
+        XCTAssertTrue(realm.objects(BigSyncRecordConflict.self).isEmpty)
+        XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).count, 1)
+    }
+
+    @BigSyncBackgroundActor
+    func testOneSlotFullArchiveScansOnlyTwicePerUnchangedRealmVersion() async throws {
         let (adapter, realm) = try await fixture()
         let count = 1 + 2 * BigSyncUploadWindow.size
+        let context = try XCTUnwrap(adapter.recordRebaseContext)
         try realm.write {
             for index in 0..<count {
                 let object = RetainedContractRow()
@@ -994,13 +1028,19 @@ final class SyncRetainedRecordContractTests: XCTestCase {
             }
         }
         try await adapter.didFinishImport()
-        adapter._testEvidenceByteLimit = 0
+        let archived = BigSyncRecordConflict()
+        archived.id = "unrelated"
+        archived.recordName = archived.id
+        archived.namespace = context.namespace
+        archived.localPayload = Data(repeating: 7, count: 32_768)
+        try realm.write { realm.add(archived) }
+        adapter._testEvidenceByteLimit = archived.localPayload.count
         defer { adapter._testEvidenceByteLimit = nil }
         do {
             _ = try await adapter.prepareUploadBatch(limit: 1)
             XCTFail("A full archive must report backpressure")
         } catch BigSyncRecordContractError.evidenceCapacityExceeded {}
-        XCTAssertEqual(adapter._testUploadBudgetScanCount, 1)
+        XCTAssertEqual(adapter._testUploadBudgetScanCount, 2)
         XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
         XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, count)
     }
@@ -1023,7 +1063,7 @@ final class SyncRetainedRecordContractTests: XCTestCase {
         let batch = try await adapter.prepareUploadBatch(limit: 1)
         let first = RetainedContractRow.className() + ".b"
         XCTAssertEqual(batch.records.map { $0.recordID.recordName }, [first])
-        XCTAssertEqual(adapter._testUploadBudgetScanCount, 2)
+        XCTAssertEqual(adapter._testUploadBudgetScanCount, 3)
         XCTAssertEqual(Array(realm.objects(BigSyncRecordSubmission.self).map(\.recordName)), [first])
         try await adapter.acknowledgeUploadedRecords(batch.records, from: batch)
         XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 3)

@@ -73,9 +73,6 @@ extension RealmSwiftAdapter {
                 if let limit = _testEvidenceByteLimit {
                     budget = BigSyncEvidenceBudget(context: context, limit: limit)
                 }
-                defer {
-                    if budget.used != nil { _testUploadBudgetScanCount += 1 }
-                }
 #endif
                 budget.rejections = rejections
                 var result = [PreparedRecordUpload]()

@@ -6744,6 +6744,9 @@ public final class RealmSwiftAdapter:
         let validateOwner = preparationOwnerValidator()
         var resultArray = [PreparedRecordUpload]()
         let rejections = BigSyncEvidenceBudget.SubmissionRejections()
+#if DEBUG
+        defer { _testUploadBudgetScanCount += rejections.scanCount }
+#endif
         var window = [PreparedRecordUpload]()
         var windowSnapshots = [String: Realm]()
         var capacityReached = false
