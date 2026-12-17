@@ -17,6 +17,27 @@ struct BigSyncEvidenceBudget {
     let context: BigSyncRecordRebaseContext
     let limit: Int
     private(set) var used: Int?
+    var rejections: SubmissionRejections?
+
+    /// Local to one ordered selection. Realm reuses the native frozen handle
+    /// for the same file and read version. Hold it strongly, never just its
+    /// address. A miss (including eviction) always falls back to a fresh scan.
+    final class SubmissionRejections {
+        private var last: (snapshot: Realm, context: BigSyncRecordRebaseContext, bytes: Int)?
+
+        func remember(_ budget: BigSyncEvidenceBudget, in realm: Realm) {
+            guard let bytes = budget.used else { return }
+            last = (realm.freeze(), budget.context, bytes)
+        }
+
+        fileprivate func bytes(in realm: Realm, context: BigSyncRecordRebaseContext) -> Int? {
+            guard let last, last.context == context,
+                  ObjectiveCSupport.convert(object: realm.freeze()) === ObjectiveCSupport.convert(object: last.snapshot)
+            else { return nil }
+            return last.bytes
+        }
+    }
+
     init(context: BigSyncRecordRebaseContext,
          limit: Int = BigSyncRecordEvidenceLimits.maximumRealmBytes) {
         self.context = context
@@ -43,6 +64,14 @@ struct BigSyncEvidenceBudget {
         }
         var replacementAllowance = 0
         if used == nil {
+            // A previous rollback can rule out another oversized candidate.
+            // Never authorize a write from this hint. A potential fit still
+            // scans live rows and performs the normal historical cleanup.
+            if case .submission = admission,
+               let bytes = rejections?.bytes(in: realm, context: context),
+               replacedBytes <= bytes, additionalBytes > limit - (bytes - replacedBytes) {
+                throw BigSyncRecordContractError.evidenceCapacityExceeded
+            }
             var total = 0
             var retired = [BigSyncRecordSubmission]()
             for row in realm.objects(BigSyncRecordSubmission.self) {
