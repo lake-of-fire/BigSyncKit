@@ -74,7 +74,7 @@ public extension ChangeMetadataRecordable where Self: Object {
         ).trackingStatus else {
             throw BigSyncRecordContractError.invalidDeclaration(objectSchema.className)
         }
-        if realm.configuration.objectTypes != nil,
+        if BigSyncRealmConfiguration.facts(for: realm).hasExplicitTypes,
            BigSyncLocalRecordEvidence.objectTypes.contains(where: { realm.schema[$0.className()] != nil }),
            !BigSyncLocalRecordEvidence.classNames.allSatisfy({ realm.schema[$0] != nil }) {
             throw BigSyncRecordContractError.missingEvidenceSchema(objectSchema.className)

@@ -35,6 +35,98 @@ final class BigSyncWorkerRequestCancellationTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testRestorationRetryAfterBlocksStartupAndExplicitRequests() async {
+        let fixture = makeFixture()
+        let clock = WorkerRetryClock()
+        fixture.synchronizer.accountRequestRetryClock = { clock.now }
+        let restoration = WorkerRestorationAttempts(
+            failure: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120])
+        )
+        fixture.worker._test_installPublicationRestorationOperation {
+            try await restoration.restore()
+        }
+
+        _ = await fixture.worker.synchronizeCloudKit()
+        XCTAssertEqual(
+            fixture.synchronizer.accountRequestRetryDelayNanoseconds, 120_000_000_000
+        )
+        XCTAssertTrue(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+
+        clock.advance(nanoseconds: 30_000_000_000)
+        await fixture.worker._test_runDelayedInitialSynchronization()
+        _ = await fixture.worker.synchronizeCloudKit()
+
+        let attemptsBeforeDeadline = await restoration.count
+        let preflightBeforeDeadline = await fixture.availability.count
+        XCTAssertEqual(attemptsBeforeDeadline, 1)
+        XCTAssertEqual(preflightBeforeDeadline, 0)
+        XCTAssertTrue(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+
+        clock.advance(nanoseconds: 90_000_000_000)
+        _ = await fixture.worker.synchronizeCloudKit()
+
+        let attemptsAfterDeadline = await restoration.count
+        let preflightAfterDeadline = await fixture.availability.count
+        XCTAssertEqual(attemptsAfterDeadline, 2)
+        XCTAssertEqual(preflightAfterDeadline, 1)
+    }
+
+    @BigSyncBackgroundActor
+    func testThrottleWhileStatusIsInFlightDelaysIdentityProbe() async throws {
+        let clock = WorkerRetryClock()
+        let started = expectation(description: "account status in flight")
+        let release = WorkerRestorationRelease()
+        let fixture = WorkerPreflightFixture(
+            identityProvider: {
+                XCTAssertEqual(clock.now, 120_000_000_000)
+                return "test-account"
+            },
+            accountStatus: {
+                started.fulfill()
+                await release.wait()
+                return .available
+            }
+        )
+        fixture.synchronizer.accountRequestRetryClock = { clock.now }
+        fixture.synchronizer.accountRequestRetrySleep = { delay in
+            XCTAssertEqual(delay, 120_000_000_000)
+            clock.advance(nanoseconds: delay)
+        }
+        let validation = Task { @BigSyncBackgroundActor in
+            try await fixture.synchronizer._test_validateAccountBootstrap()
+        }
+        await fulfillment(of: [started], timeout: 2)
+        fixture.synchronizer.retainAccountRequestRetryFloor(120)
+        await release.open()
+        try await validation.value
+        XCTAssertEqual(clock.now, 120_000_000_000)
+        await fixture.worker.cancelSynchronization()
+    }
+
+    @BigSyncBackgroundActor
+    func testAccountPreflightRetryAfterSurvivesWorkerCancellation() async {
+        let fixture = makeFixture { _ in
+            .failure(CKError(.serviceUnavailable, userInfo: [CKErrorRetryAfterKey: 120]))
+        }
+        let clock = WorkerRetryClock()
+        fixture.synchronizer.accountRequestRetryClock = { clock.now }
+
+        _ = await fixture.worker.synchronizeCloudKit()
+        XCTAssertTrue(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+        await fixture.worker.cancelSynchronization()
+
+        _ = await fixture.worker.synchronizeCloudKit()
+        let callsBeforeDeadline = await fixture.availability.count
+        XCTAssertEqual(callsBeforeDeadline, 1)
+        XCTAssertTrue(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+
+        clock.advance(nanoseconds: 120_000_000_000)
+        _ = await fixture.worker.synchronizeCloudKit()
+        let callsAfterDeadline = await fixture.availability.count
+        XCTAssertEqual(callsAfterDeadline, 2)
+    }
+
+    @BigSyncBackgroundActor
     func testObsoleteLifecycleRequestPreservesScheduledStartup() async {
         let fixture = makeFixture()
         fixture.worker._test_scheduleDormantInitialSynchronization()
@@ -92,6 +184,193 @@ final class BigSyncWorkerRequestCancellationTests: XCTestCase {
             XCTAssertEqual(fixture.transport.operationCount, 0)
             XCTAssertFalse(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
         }
+    }
+
+    @BigSyncBackgroundActor
+    func testResumeAfterLatePreflightOnlyRearmsRetryableDeadlines() async {
+        for allowsRetry in [true, false] {
+            let clock = WorkerRetryClock()
+            let entered = expectation(description: "preflight before pause")
+            let release = WorkerRestorationRelease()
+            let fixture = makeFixture { _ in
+                entered.fulfill()
+                await release.wait()
+                return .cloudKitFailure(retryAfter: 120, allowsRetry: allowsRetry)
+            }
+            fixture.synchronizer.accountRequestRetryClock = { clock.now }
+            let previous = WorkerLifecycleAdmission()
+            let request = Task { @BigSyncBackgroundActor in
+                await fixture.worker.synchronizeCloudKit(ifCurrent: { previous.isCurrent })
+            }
+            await fulfillment(of: [entered], timeout: 2)
+            previous.invalidate()
+            await fixture.worker.cancelSynchronization()
+            await release.open()
+            _ = await request.value
+            XCTAssertFalse(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+            _ = await fixture.worker.synchronizeCloudKit()
+            XCTAssertEqual(fixture.worker._test_hasScheduledAccountAvailabilityRetry, allowsRetry)
+            let preflights = await fixture.availability.count
+            XCTAssertEqual(preflights, 1)
+            XCTAssertEqual(fixture.transport.operationCount, 0)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testResumeAdoptsSupersededRetryWithoutRestartingDelay() async throws {
+        let clock = WorkerRetryClock()
+        let first = WorkerLifecycleAdmission()
+        let second = WorkerLifecycleAdmission()
+        let fixture = makeFixture { _ in
+            XCTAssertEqual(clock.now, 120_000_000_000)
+            return .unavailable(.noAccount)
+        }
+        fixture.synchronizer.accountRequestRetryClock = { clock.now }
+        fixture.synchronizer.retainAccountRequestRetryFloor(120)
+        let sleeping = expectation(description: "first lifecycle retry sleeping")
+        let release = WorkerRetryRelease()
+        let retry = try XCTUnwrap(fixture.worker._test_scheduleAccountAvailabilityRetry(
+            ifCurrent: { first.isCurrent }
+        ) { delay in
+            XCTAssertEqual(delay, 120_000_000_000)
+            sleeping.fulfill()
+            await release.wait()
+            clock.advance(nanoseconds: delay)
+        })
+        await fulfillment(of: [sleeping], timeout: 2)
+        first.invalidate()
+        _ = await fixture.worker.synchronizeCloudKit(ifCurrent: { second.isCurrent })
+        XCTAssertFalse(retry.isCancelled)
+        let before = await fixture.availability.count
+        XCTAssertEqual(before, 0)
+        await release.open()
+        await retry.value
+        let after = await fixture.availability.count
+        XCTAssertEqual(after, 1)
+        XCTAssertFalse(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+        XCTAssertEqual(fixture.transport.operationCount, 0)
+    }
+
+    @BigSyncBackgroundActor
+    func testSupersededPreflightPreservesWakeupsAndExtendsRetry() async throws {
+        let clock = WorkerRetryClock()
+        let preflightStarted = expectation(description: "foreground preflight started")
+        let preflightRelease = WorkerRestorationRelease()
+        let fixture = makeFixture { _ in
+            if clock.now == 0 {
+                preflightStarted.fulfill()
+                await preflightRelease.wait()
+                return .failure(CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120]))
+            }
+            XCTAssertEqual(clock.now, 120_000_000_000)
+            return .unavailable(.noAccount)
+        }
+        fixture.synchronizer.accountRequestRetryClock = { clock.now }
+        fixture.worker._test_scheduleDormantInitialSynchronization()
+        let retryStarted = expectation(description: "original retry sleeping")
+        let retryRelease = WorkerRetryRelease()
+        let retry = try XCTUnwrap(fixture.worker._test_scheduleAccountAvailabilityRetry { delay in
+            if clock.now == 0 {
+                XCTAssertEqual(delay, 30_000_000_000)
+                retryStarted.fulfill()
+                await retryRelease.wait()
+            } else {
+                XCTAssertEqual(delay, 90_000_000_000)
+            }
+            clock.advance(nanoseconds: delay)
+        })
+        addTeardownBlock {
+            retry.cancel()
+            await retryRelease.open()
+            await retry.value
+            await preflightRelease.open()
+        }
+        await fulfillment(of: [retryStarted], timeout: 2)
+
+        let admission = WorkerLifecycleAdmission()
+        let foreground = Task { @BigSyncBackgroundActor in
+            await fixture.worker.synchronizeCloudKit(ifCurrent: { admission.isCurrent })
+        }
+        await fulfillment(of: [preflightStarted], timeout: 2)
+        admission.invalidate()
+        await preflightRelease.open()
+        let result = await foreground.value
+
+        XCTAssertNil(result)
+        XCTAssertTrue(fixture.worker._test_hasScheduledInitialSynchronization)
+        XCTAssertTrue(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+        XCTAssertFalse(retry.isCancelled)
+        XCTAssertEqual(fixture.synchronizer.accountRequestRetryDelayNanoseconds, 120_000_000_000)
+
+        await retryRelease.open()
+        await retry.value
+        let preflights = await fixture.availability.count
+        XCTAssertEqual(preflights, 2)
+        XCTAssertEqual(clock.now, 120_000_000_000)
+        XCTAssertFalse(fixture.worker._test_hasScheduledInitialSynchronization)
+        XCTAssertEqual(fixture.transport.operationCount, 0)
+    }
+
+    @BigSyncBackgroundActor
+    func testStartupAloneTransfersSupersededPreflightDeadlineToRetry() async {
+        let clock = WorkerRetryClock()
+        let admission = WorkerLifecycleAdmission()
+        let fixture = makeFixture { _ in
+            admission.invalidate()
+            return .failure(CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 120]))
+        }
+        fixture.synchronizer.accountRequestRetryClock = { clock.now }
+        fixture.worker._test_scheduleDormantInitialSynchronization()
+        _ = await fixture.worker.synchronizeCloudKit(ifCurrent: { admission.isCurrent })
+        XCTAssertTrue(fixture.worker._test_hasScheduledInitialSynchronization)
+        XCTAssertFalse(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+        clock.advance(nanoseconds: 10_000_000_000)
+        await fixture.worker._test_runDelayedInitialSynchronization()
+        let calls = await fixture.availability.count
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(fixture.synchronizer.accountRequestRetryDelayNanoseconds, 110_000_000_000)
+        XCTAssertFalse(fixture.worker._test_hasScheduledInitialSynchronization)
+        XCTAssertTrue(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+    }
+
+    @BigSyncBackgroundActor
+    func testWorkerCancellationDuringScheduledPreflightCannotRearmRetry() async throws {
+        for startup in [true, false] {
+            let started = expectation(description: "scheduled preflight started")
+            let release = WorkerRestorationRelease()
+            let fixture = makeFixture { _ in
+                started.fulfill()
+                await release.wait()
+                return .failed
+            }
+            let scheduled: Task<Void, Never>
+            if startup {
+                scheduled = Task { @BigSyncBackgroundActor in
+                    await fixture.worker._test_runDelayedInitialSynchronization()
+                }
+            } else {
+                scheduled = try XCTUnwrap(fixture.worker._test_scheduleAccountAvailabilityRetry { _ in })
+            }
+            await fulfillment(of: [started], timeout: 2)
+            await fixture.worker.cancelSynchronization()
+            await release.open()
+            await scheduled.value
+            XCTAssertFalse(fixture.worker._test_hasScheduledInitialSynchronization)
+            XCTAssertFalse(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+            XCTAssertEqual(fixture.transport.operationCount, 0)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testDelayedStartupRetiresItsHandleAndCanScheduleRetry() async {
+        let fixture = makeFixture()
+        await fixture.worker._test_runDelayedInitialSynchronization()
+
+        let preflights = await fixture.availability.count
+        XCTAssertEqual(preflights, 1)
+        XCTAssertFalse(fixture.worker._test_hasScheduledInitialSynchronization)
+        XCTAssertTrue(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+        XCTAssertEqual(fixture.transport.operationCount, 0)
     }
 
     @BigSyncBackgroundActor
@@ -486,6 +765,33 @@ final class BigSyncScheduledRetryTests: XCTestCase, @unchecked Sendable {
     }
 
     @BigSyncBackgroundActor
+    func testRetryTimerHonorsExtensionWithoutLosingItsWakeup() async throws {
+        let fixture = makeFixture()
+        let clock = WorkerRetryClock()
+        fixture.synchronizer.accountRequestRetryClock = { clock.now }
+        let started = expectation(description: "original timer sleeping")
+        let release = WorkerRetryRelease()
+        let retry = try XCTUnwrap(fixture.worker._test_scheduleAccountAvailabilityRetry { delay in
+            if clock.now == 0 {
+                XCTAssertEqual(delay, 30_000_000_000)
+                started.fulfill()
+                await release.wait()
+            } else {
+                XCTAssertEqual(delay, 90_000_000_000)
+            }
+            clock.advance(nanoseconds: delay)
+        })
+        await fulfillment(of: [started], timeout: 2)
+        fixture.synchronizer.retainAccountRequestRetryFloor(120)
+        await release.open()
+        await retry.value
+        let count = await fixture.availability.count
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(clock.now, 120_000_000_000)
+        XCTAssertTrue(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
+    }
+
+    @BigSyncBackgroundActor
     func testLiveRetryPreservesDelayAndNextRetryAfterPreflightFailure() async throws {
         let fixture = makeFixture()
         let retry = try XCTUnwrap(fixture.worker._test_scheduleAccountAvailabilityRetry { delay in
@@ -510,6 +816,7 @@ final class BigSyncScheduledRetryTests: XCTestCase, @unchecked Sendable {
         let count = await fixture.availability.count
         XCTAssertEqual(count, 0)
         XCTAssertEqual(fixture.transport.operationCount, 0)
+        XCTAssertFalse(fixture.worker._test_hasScheduledAccountAvailabilityRetry)
     }
 
     @BigSyncBackgroundActor
@@ -665,10 +972,27 @@ private actor WorkerAvailabilityCalls {
 }
 
 private actor WorkerRestorationAttempts {
+    private let failure: Error
     private(set) var count = 0
+
+    init(failure: Error = CancellationError()) {
+        self.failure = failure
+    }
+
     func restore() throws {
         count += 1
-        if count == 1 { throw CancellationError() }
+        if count == 1 { throw failure }
+    }
+}
+
+private final class WorkerRetryClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: UInt64 = 0
+
+    var now: UInt64 { lock.withLock { time } }
+
+    func advance(nanoseconds: UInt64) {
+        lock.withLock { time += nanoseconds }
     }
 }
 
@@ -701,7 +1025,11 @@ private final class WorkerPreflightFixture {
     let worker: BigSyncBackgroundActor
     let synchronizer: CloudKitSynchronizer
 
-    init(statusProvider: CloudKitAccountAvailabilityGate.StatusProvider? = nil) {
+    init(
+        statusProvider: CloudKitAccountAvailabilityGate.StatusProvider? = nil,
+        identityProvider: @escaping CloudKitSynchronizer.AccountIdentifierProvider = { "test-account" },
+        accountStatus: @escaping CloudKitSynchronizer.AccountStatusProvider = { .available }
+    ) {
         let calls = availability
         worker = BigSyncBackgroundActor(accountAvailabilityGate: CloudKitAccountAvailabilityGate(
             statusProvider: { identifier in
@@ -717,8 +1045,8 @@ private final class WorkerPreflightFixture {
             database: transport,
             recordZoneID: zone,
             keyValueStore: WorkerMemoryStore(),
-            accountIdentifierProvider: { "test-account" },
-            accountStatusProvider: { .available },
+            accountIdentifierProvider: identityProvider,
+            accountStatusProvider: accountStatus,
             changeFeed: transport,
             subscriptionStore: transport,
             zoneStore: transport,

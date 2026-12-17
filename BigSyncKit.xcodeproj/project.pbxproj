@@ -75,6 +75,10 @@
 		9E08AD136CE32AB4796017F9 /* BigSyncClientIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E580C33ABB8851D4E5D6B3AA /* BigSyncClientIdentity.swift */; };
 		A060857E8A137E811018F5FE /* SyncedEntityType.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EC744C24DA41913CBC47C4B /* SyncedEntityType.swift */; };
 		A27109197DD310E8CB091873 /* SyncStatusViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 404173218AABA19A4C08DC5C /* SyncStatusViewModel.swift */; };
+		AB87174D5E8628331397E4D4 /* BigSyncConflictReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 449EF9B60EF505E1EB273871 /* BigSyncConflictReview.swift */; };
+		3F02D56C7ED1D6A944665371 /* BigSyncEvidenceBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3778706186544BF2DC79AEF /* BigSyncEvidenceBudget.swift */; };
+		73EAF75CCBFBA056B7561C5B /* BigSyncRealmConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AB26A05892AE4C844B46E78 /* BigSyncRealmConfiguration.swift */; };
+		DA003B30E8183C792CFBA5CD /* BigSyncUploadPreparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B468C46D35593586624138B /* BigSyncUploadPreparation.swift */; };
 		A2A073565589B2ACC1B6F3EE /* BigSyncRecordEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29F5D8D592505017315785FE /* BigSyncRecordEvidence.swift */; };
 		A4B736CBDA519F724728C9B0 /* CloudKitChangeFeedPublicAPITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90F522A5C3B1C836B6537459 /* CloudKitChangeFeedPublicAPITests.swift */; };
 		A8BD21855AFE1EC7B7F724BF /* SubscriptionIntentOrderingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10DBD385B5CEF95DE2B08D5F /* SubscriptionIntentOrderingTests.swift */; };
@@ -92,6 +96,8 @@
 		C2306533B62251C4BB84AA59 /* ModelAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31F48253723925F072D7A193 /* ModelAdapter.swift */; };
 		C2F27AC96AF74FCD9206219E /* SyncUndoCloseoutW1EvidenceFenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 395ADCB9F95E6546EEFF549A /* SyncUndoCloseoutW1EvidenceFenceTests.swift */; };
 		C43E4575AE89BC887B3C72E1 /* CloudKitSynchronizer+Private.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4917EC7D9AF2D7867807C196 /* CloudKitSynchronizer+Private.swift */; };
+		DD00AD9726074C19E77F57AC /* BigSyncDeadlineRace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46E8D180ABD82D7760A9D94F /* BigSyncDeadlineRace.swift */; };
+		D9D52A00DE9A82446B40F8A0 /* BigSyncLocalDomainAdmissionDeferredError.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0DA25A8507F191B0AECB2E1 /* BigSyncLocalDomainAdmissionDeferredError.swift */; };
 		C57E722A1349DEBD0932E8B1 /* CloudKitAccountAvailabilityGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57073F22EFD596BFE2391A92 /* CloudKitAccountAvailabilityGate.swift */; };
 		C64CFF8BDADCAC985E13AAC7 /* CloudKitRetryConstraints.swift in Sources */ = {isa = PBXBuildFile; fileRef = 718D6595C6AF721A7726556D /* CloudKitRetryConstraints.swift */; };
 		C990911670A720B92E033CC0 /* CloudKitSubscriptionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14EC661E8AC22672B05EA44B /* CloudKitSubscriptionStore.swift */; };
@@ -232,6 +238,10 @@
 		285AB6775BCEB9CC6CF79FF0 /* WorkerReviewReconciliationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkerReviewReconciliationTests.swift; sourceTree = "<group>"; };
 		29A56E9AF9697066D1A63F04 /* HotfixSubscriptionSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotfixSubscriptionSafetyTests.swift; sourceTree = "<group>"; };
 		29DF3B15E7668F3049EB9B22 /* DomainPrepublicationFollowUpTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DomainPrepublicationFollowUpTests.swift; sourceTree = "<group>"; };
+		449EF9B60EF505E1EB273871 /* BigSyncConflictReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncConflictReview.swift; sourceTree = "<group>"; };
+		A3778706186544BF2DC79AEF /* BigSyncEvidenceBudget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncEvidenceBudget.swift; sourceTree = "<group>"; };
+		7AB26A05892AE4C844B46E78 /* BigSyncRealmConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncRealmConfiguration.swift; sourceTree = "<group>"; };
+		4B468C46D35593586624138B /* BigSyncUploadPreparation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncUploadPreparation.swift; sourceTree = "<group>"; };
 		29F5D8D592505017315785FE /* BigSyncRecordEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncRecordEvidence.swift; sourceTree = "<group>"; };
 		2AD94190617E4A1CA211C2CA /* CloudKitSynchronizer+Sync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CloudKitSynchronizer+Sync.swift"; sourceTree = "<group>"; };
 		2B01CAB5AE907C24170EEB1F /* BigSyncDurablePublicationEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncDurablePublicationEvidence.swift; sourceTree = "<group>"; };
@@ -254,6 +264,8 @@
 		4E8A869A61FBDA8CD4ADAF76 /* ChangeFeedMigrationResumeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangeFeedMigrationResumeTests.swift; sourceTree = "<group>"; };
 		519B578D9E23C6ED68EE4C36 /* SyncedDevice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncedDevice.swift; sourceTree = "<group>"; };
 		56895A4BBBE9211A556CEF07 /* DequeModule.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = DequeModule.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		46E8D180ABD82D7760A9D94F /* BigSyncDeadlineRace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncDeadlineRace.swift; sourceTree = "<group>"; };
+		B0DA25A8507F191B0AECB2E1 /* BigSyncLocalDomainAdmissionDeferredError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncLocalDomainAdmissionDeferredError.swift; sourceTree = "<group>"; };
 		57073F22EFD596BFE2391A92 /* CloudKitAccountAvailabilityGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudKitAccountAvailabilityGate.swift; sourceTree = "<group>"; };
 		573C544F6B0039442FD4222A /* ModelAdapterDeletionConflictSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelAdapterDeletionConflictSafetyTests.swift; sourceTree = "<group>"; };
 		58CDB4D39314DDAFE352E728 /* QSCloudKitSynchronizer+RealmSwift.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "QSCloudKitSynchronizer+RealmSwift.swift"; sourceTree = "<group>"; };
@@ -464,6 +476,8 @@
 				5A8E38AE17A1F4B3BF91902D /* BigSyncClientIdentity+InjectedStore.swift */,
 				2B01CAB5AE907C24170EEB1F /* BigSyncDurablePublicationEvidence.swift */,
 				5923FA4D740AEE173C2736CB /* BigSyncLocalStateConfiguration.swift */,
+				46E8D180ABD82D7760A9D94F /* BigSyncDeadlineRace.swift */,
+				B0DA25A8507F191B0AECB2E1 /* BigSyncLocalDomainAdmissionDeferredError.swift */,
 				57073F22EFD596BFE2391A92 /* CloudKitAccountAvailabilityGate.swift */,
 				7A23A3D639AD4B86CE5DCB0A /* CloudKitChangeFeed.swift */,
 				FF4BAFDCBEC068C8D560EFFC /* CloudKitDatabase.swift */,
@@ -553,6 +567,10 @@
 				A449FA4DC3573137B2E9902C /* BigSyncRecordBaseline.swift */,
 				155272D453C6270813A16A45 /* BigSyncRecordContract.swift */,
 				ECEC4B07DFB8ED4AC3AA16DD /* BigSyncRecordDisappearance.swift */,
+				449EF9B60EF505E1EB273871 /* BigSyncConflictReview.swift */,
+				A3778706186544BF2DC79AEF /* BigSyncEvidenceBudget.swift */,
+				7AB26A05892AE4C844B46E78 /* BigSyncRealmConfiguration.swift */,
+				4B468C46D35593586624138B /* BigSyncUploadPreparation.swift */,
 				29F5D8D592505017315785FE /* BigSyncRecordEvidence.swift */,
 				C71A7BAF73963646994D4CFC /* BigSyncRecordEvidenceInspection.swift */,
 				0C6D064F983DCAD34EAB1D7A /* BigSyncRecordIdentity.swift */,
@@ -730,6 +748,8 @@
 				9E08AD136CE32AB4796017F9 /* BigSyncClientIdentity.swift in Sources */,
 				EC2C04C0259DA95CE83F651E /* BigSyncDurablePublicationEvidence.swift in Sources */,
 				E1B46D56E3EAF6846463DFA3 /* BigSyncLocalStateConfiguration.swift in Sources */,
+				DD00AD9726074C19E77F57AC /* BigSyncDeadlineRace.swift in Sources */,
+				D9D52A00DE9A82446B40F8A0 /* BigSyncLocalDomainAdmissionDeferredError.swift in Sources */,
 				C57E722A1349DEBD0932E8B1 /* CloudKitAccountAvailabilityGate.swift in Sources */,
 				41827599F5782941F64DBF57 /* CloudKitChangeFeed.swift in Sources */,
 				CE4CDE06370BD24A2B72AF77 /* CloudKitDatabase.swift in Sources */,
@@ -760,6 +780,10 @@
 				D580513FB18514424E397EA0 /* BigSyncRecordBaseline.swift in Sources */,
 				E95C0E1250C97A7001A5721F /* BigSyncRecordContract.swift in Sources */,
 				D45E601F6460FC97EFDAD137 /* BigSyncRecordDisappearance.swift in Sources */,
+				AB87174D5E8628331397E4D4 /* BigSyncConflictReview.swift in Sources */,
+				3F02D56C7ED1D6A944665371 /* BigSyncEvidenceBudget.swift in Sources */,
+				73EAF75CCBFBA056B7561C5B /* BigSyncRealmConfiguration.swift in Sources */,
+				DA003B30E8183C792CFBA5CD /* BigSyncUploadPreparation.swift in Sources */,
 				A2A073565589B2ACC1B6F3EE /* BigSyncRecordEvidence.swift in Sources */,
 				F1BE29151B5BD3C2FE716105 /* BigSyncRecordEvidenceInspection.swift in Sources */,
 				3503CF8AFB06176CB97F1DC3 /* BigSyncRecordIdentity.swift in Sources */,

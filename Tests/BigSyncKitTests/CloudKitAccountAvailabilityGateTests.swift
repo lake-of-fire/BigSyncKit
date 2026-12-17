@@ -4,6 +4,13 @@ import XCTest
 @testable import BigSyncKit
 
 final class CloudKitAccountAvailabilityGateTests: XCTestCase {
+    func testCancellationAfterSettlementRetainsOnlyServerBackoff() {
+        let failure = CloudKitAccountAvailability.cloudKitFailure(retryAfter: 120, allowsRetry: true)
+        XCTAssertEqual(CloudKitAccountAvailabilityGate.deliver(failure, cancelled: true), failure)
+        XCTAssertEqual(CloudKitAccountAvailabilityGate.deliver(.available, cancelled: true), .failed)
+        XCTAssertEqual(CloudKitAccountAvailabilityGate.deliver(.available, cancelled: false), .available)
+    }
+
     func testInjectableAsyncStatusProviderIsUsed() async {
         let gate = CloudKitAccountAvailabilityGate(
             statusProvider: { identifier in

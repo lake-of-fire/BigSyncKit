@@ -522,7 +522,13 @@ public actor BigSyncBackgroundActor {
     @BigSyncBackgroundActor
     private var initialSynchronizationTask: Task<Void, Never>?
     @BigSyncBackgroundActor
-    private var accountAvailabilityRetryTask: Task<Void, Never>?
+    private var accountAvailabilityRetryTask: Task<Void, Never>? {
+        didSet { if accountAvailabilityRetryTask == nil { retryOwner = nil } }
+    }
+    @BigSyncBackgroundActor
+    private var retryOwner: (@Sendable () -> Bool)?
+    @BigSyncBackgroundActor
+    private var resumeDeferredRetry = false
     @BigSyncBackgroundActor
     private var publicationRestorationTask: Task<Void, Never>?
     @BigSyncBackgroundActor
@@ -623,14 +629,25 @@ public actor BigSyncBackgroundActor {
         let compatibilityVersion = synchronizer.compatibilityVersion
         configuration.logger.info("QSCloudKitSynchronizer >> Local compatibility version: \(compatibilityVersion)")
 
+        scheduleInitialSynchronization(for: synchronizer)
+    }
+
+    @BigSyncBackgroundActor
+    private func scheduleInitialSynchronization(
+        for synchronizer: CloudKitSynchronizer,
+        delayNanoseconds: UInt64 = BigSyncBackgroundActor.initialSynchronizationDelayNanoseconds
+    ) {
+        initialSynchronizationTask?.cancel()
         initialSynchronizationTask = Task(priority: .utility) { @BigSyncBackgroundActor [weak self] in
-            guard let self else { return }
             do {
-                try await Task.sleep(nanoseconds: Self.initialSynchronizationDelayNanoseconds)
+                try await Task.sleep(nanoseconds: delayNanoseconds)
             } catch {
                 return
             }
-            _ = await self.synchronizeCloudKit(expectedSynchronizer: synchronizer)
+            guard !Task.isCancelled, let self, self.realmSynchronizer === synchronizer else { return }
+            _ = await self.synchronizeCloudKit(
+                expectedSynchronizer: synchronizer, wakeup: self.initialSynchronizationTask
+            )
         }
     }
 
@@ -781,6 +798,8 @@ public actor BigSyncBackgroundActor {
     private func startPublicationRestorationIfNeeded() {
         guard publicationRestorationTask == nil,
               !publicationRestorationDidSucceed,
+              let synchronizer = realmSynchronizer,
+              synchronizer.accountRequestRetryDelayNanoseconds == nil,
               let operation = publicationRestorationOperation else { return }
         let attemptID = UUID()
         publicationRestorationAttemptID = attemptID
@@ -794,10 +813,12 @@ public actor BigSyncBackgroundActor {
                 // A failure before the first foreground request must not
                 // consume that request just joining an already-failed task.
                 self.publicationRestorationTask = nil
-                if let synchronizer = self.realmSynchronizer {
+                if self.realmSynchronizer === synchronizer {
                     let constraints = CloudKitRetryConstraints(error)
-                    if constraints.requiresDeferredRetry
-                        || constraints.codes.contains(.accountTemporarilyUnavailable) {
+                    synchronizer.retainAccountRequestRetryFloor(constraints.serverMinimum)
+                    if constraints.isErrorGraphComplete,
+                       !constraints.blocksAccountOperations,
+                       constraints.requiresDeferredRetry {
                         self.scheduleAccountAvailabilityRetry(expectedSynchronizer: synchronizer)
                     }
                 }
@@ -825,15 +846,10 @@ public actor BigSyncBackgroundActor {
         // startup/retry work belonging to another request.
         guard !Task.isCancelled, ifCurrent() else { return nil }
 
-        // An explicit request supersedes the delayed startup request. Leaving
-        // both alive performs a second full drain ten seconds after every
-        // configuration, or queues it behind a long initial reupload.
-        initialSynchronizationTask?.cancel()
-        initialSynchronizationTask = nil
-        accountAvailabilityRetryTask?.cancel()
-        accountAvailabilityRetryTask = nil
-
         guard let realmSynchronizer else {
+            // No worker can own a pending wakeup. A configured worker keeps
+            // its timers until this request actually wins admission below.
+            retireWakeups(winner: nil)
             logger?.warning("QSCloudKitSynchronizer >> Synchronization requested before background synchronizer configuration completed")
             return nil
         }
@@ -999,9 +1015,22 @@ public actor BigSyncBackgroundActor {
         return outcome
     }
 
+    /// Keep scheduled work cancellable through restoration and preflight.
+    /// Only a settled request may supersede another wakeup, and the winner
+    /// must release its own handle without cancelling itself.
+    @BigSyncBackgroundActor
+    private func retireWakeups(winner: Task<Void, Never>?) {
+        if initialSynchronizationTask != winner { initialSynchronizationTask?.cancel() }
+        if accountAvailabilityRetryTask != winner { accountAvailabilityRetryTask?.cancel() }
+        initialSynchronizationTask = nil
+        accountAvailabilityRetryTask = nil
+        resumeDeferredRetry = false
+    }
+
     @BigSyncBackgroundActor
     private func synchronizeCloudKit(
         expectedSynchronizer: CloudKitSynchronizer,
+        wakeup: Task<Void, Never>? = nil,
         failureHandler: BigSyncSynchronizationFailureHandler? = nil,
         ifCurrent: @escaping @Sendable () -> Bool = { true }
     ) async -> CloudKitSynchronizer.SynchronizationResult? {
@@ -1009,6 +1038,37 @@ public actor BigSyncBackgroundActor {
               realmSynchronizer === expectedSynchronizer else {
             return nil
         }
+        defer {
+            // A newer foreground lifecycle can arrive while the old timer is
+            // still sleeping. Adopt only an obsolete owner, keeping the exact
+            // timer, the retry budget and the server's minimum delay.
+            if wakeup == nil, !Task.isCancelled, ifCurrent(),
+               realmSynchronizer === expectedSynchronizer,
+               expectedSynchronizer.accountRequestRetryDelayNanoseconds != nil {
+                if let retryOwner, !retryOwner() {
+                    self.retryOwner = ifCurrent
+                } else if resumeDeferredRetry, accountAvailabilityRetryTask == nil {
+                    scheduleAccountAvailabilityRetry(expectedSynchronizer: expectedSynchronizer, ifCurrent: ifCurrent)
+                }
+            }
+            // A different caller can retain a server floor even after losing
+            // admission. If it interrupted the only scheduled wakeup, hand
+            // that wakeup to the bounded retry scheduler. Never clear a
+            // replacement task or revive a cancelled or settled request.
+            if let wakeup, initialSynchronizationTask == wakeup || accountAvailabilityRetryTask == wakeup {
+                if initialSynchronizationTask == wakeup { initialSynchronizationTask = nil }
+                let owner = retryOwner ?? ifCurrent
+                if accountAvailabilityRetryTask == wakeup { accountAvailabilityRetryTask = nil }
+                if accountAvailabilityRetryTask == nil,
+                   expectedSynchronizer.accountRequestRetryDelayNanoseconds != nil {
+                    scheduleAccountAvailabilityRetry(expectedSynchronizer: expectedSynchronizer, ifCurrent: owner)
+                }
+            }
+        }
+        guard expectedSynchronizer.accountRequestRetryDelayNanoseconds == nil else {
+            return nil
+        }
+        resumeDeferredRetry = false
         // Check durable account-port gate before cold-start publication
         // restoration so an account switch never deadlocks behind restoration.
         guard !expectedSynchronizer
@@ -1044,23 +1104,31 @@ public actor BigSyncBackgroundActor {
         }
         let containerIdentifier = expectedSynchronizer.containerIdentifier
 
+        // Restoration may have suspended while another preflight was throttled.
+        guard !Task.isCancelled, ifCurrent(),
+              realmSynchronizer === expectedSynchronizer,
+              expectedSynchronizer.accountRequestRetryDelayNanoseconds == nil else { return nil }
         if performsAccountAvailabilityPreflight {
             let availability = await accountAvailabilityGate.availability(
                 for: containerIdentifier
             )
-            guard !Task.isCancelled, ifCurrent(),
-                  realmSynchronizer === expectedSynchronizer else {
-                return nil
+            guard realmSynchronizer === expectedSynchronizer else { return nil }
+            if case .cloudKitFailure(let retryAfter, let allowsRetry) = availability {
+                expectedSynchronizer.retainAccountRequestRetryFloor(retryAfter)
+                // Pause can precede delivery of the server's deadline. A
+                // retired request cannot arm a timer, but a new live resume
+                // must know whether that deadline permits a deferred retry.
+                if let retryAfter, retryAfter > 0, expectedSynchronizer.accountRequestRetryDelayNanoseconds != nil {
+                    resumeDeferredRetry = allowsRetry
+                }
             }
+            guard !Task.isCancelled, ifCurrent() else { return nil }
             switch availability {
             case .available:
-                accountAvailabilityRetryTask?.cancel()
-                accountAvailabilityRetryTask = nil
-                accountAvailabilityRetryAttemptCount = 0
-                // Do NOT clear accountValidationRequired or
-                // cancelledDueToUnauthentication prematurely here: synchronize()
-                // must perform full account-identity validation first.
+                // Only the drain's admission may retire a successful preflight.
+                break
             case .unavailable(let status):
+                retireWakeups(winner: wakeup)
                 logger?.info(
                     "QSCloudKitSynchronizer >> Synchronization deferred because iCloud account status is \(status.rawValue)"
                 )
@@ -1078,25 +1146,39 @@ public actor BigSyncBackgroundActor {
                 }
                 return nil
             case .failed:
+                retireWakeups(winner: wakeup)
                 logger?.warning("QSCloudKitSynchronizer >> Synchronization deferred because iCloud account status failed")
                 scheduleAccountAvailabilityRetry(
                     expectedSynchronizer: expectedSynchronizer,
                     ifCurrent: ifCurrent
                 )
                 return nil
+            case .cloudKitFailure(_, let allowsRetry):
+                retireWakeups(winner: wakeup)
+                if allowsRetry {
+                    scheduleAccountAvailabilityRetry(
+                        expectedSynchronizer: expectedSynchronizer,
+                        ifCurrent: ifCurrent
+                    )
+                }
+                return nil
             }
-        } else {
-            // Callers may already have proved private-database access with a
-            // successful CloudKit operation. Avoid repeating the callback-only
-            // account-status preflight in that case; synchronize() still
-            // fetches and fences the exact account identifier before any work.
-            accountAvailabilityRetryAttemptCount = 0
         }
 
         guard !Task.isCancelled, ifCurrent(),
-              realmSynchronizer === expectedSynchronizer else { return nil }
+              realmSynchronizer === expectedSynchronizer,
+              expectedSynchronizer.accountRequestRetryDelayNanoseconds == nil else {
+            return nil
+        }
         do {
-            let result = try await expectedSynchronizer.synchronize(failureHandler: failureHandler)
+            let result = try await expectedSynchronizer.synchronize(failureHandler: failureHandler) {
+                guard ifCurrent(), !Task.isCancelled,
+                      self.realmSynchronizer === expectedSynchronizer,
+                      expectedSynchronizer.accountRequestRetryDelayNanoseconds == nil else { return false }
+                self.retireWakeups(winner: wakeup)
+                self.accountAvailabilityRetryAttemptCount = 0
+                return true
+            }
             guard !Task.isCancelled, ifCurrent(),
                   realmSynchronizer === expectedSynchronizer else {
                 return nil
@@ -1131,24 +1213,46 @@ public actor BigSyncBackgroundActor {
             return
         }
         accountAvailabilityRetryAttemptCount += 1
+        let delay = max(
+            30_000_000_000,
+            expectedSynchronizer.accountRequestRetryDelayNanoseconds ?? 0
+        )
         accountAvailabilityRetryTask?.cancel()
+        retryOwner = ifCurrent
+        resumeDeferredRetry = false
         accountAvailabilityRetryTask = Task(priority: .utility) {
             @BigSyncBackgroundActor [weak self, weak expectedSynchronizer] in
+            guard !Task.isCancelled, let wakeup = self?.accountAvailabilityRetryTask else { return }
+            defer {
+                // A failed sleep or an expired lifecycle is no longer a wakeup.
+                // Preserve any successor installed while this task was suspended.
+                if self?.accountAvailabilityRetryTask == wakeup {
+                    self?.accountAvailabilityRetryTask = nil
+                }
+            }
             do {
-                try await sleep(30_000_000_000)
+                try await sleep(delay)
+                // A settled preflight can extend this timer's deadline even
+                // when its own caller was cancelled before scheduling a retry.
+                // Keep the same task and attempt budget through each extension.
+                while !Task.isCancelled,
+                      self?.realmSynchronizer === expectedSynchronizer,
+                      let remaining = expectedSynchronizer?.accountRequestRetryDelayNanoseconds {
+                    try await sleep(remaining)
+                }
             } catch {
                 return
             }
             // A cancelled timer may already be queued to resume on this
             // actor. It must not clear a newer retry's handle. Promote weak
             // ownership only after sleeping so idle retries retain no worker.
-            guard !Task.isCancelled, ifCurrent(),
-                  let self, let expectedSynchronizer,
-                  realmSynchronizer === expectedSynchronizer else { return }
-            accountAvailabilityRetryTask = nil
+            guard !Task.isCancelled, let self, let expectedSynchronizer,
+                  realmSynchronizer === expectedSynchronizer,
+                  accountAvailabilityRetryTask == wakeup, let owner = retryOwner, owner() else { return }
             _ = await synchronizeCloudKit(
                 expectedSynchronizer: expectedSynchronizer,
-                ifCurrent: ifCurrent
+                wakeup: wakeup,
+                ifCurrent: owner
             )
         }
     }
@@ -1160,10 +1264,10 @@ public actor BigSyncBackgroundActor {
         let diagnosticCorrelationID = BigSyncDebugDiagnostics.currentOrNewCorrelationID()
         BigSyncDebugDiagnostics.record(.syncAttemptCancelled, correlationID: diagnosticCorrelationID)
 #endif
-        initialSynchronizationTask?.cancel()
-        initialSynchronizationTask = nil
-        accountAvailabilityRetryTask?.cancel()
-        accountAvailabilityRetryTask = nil
+        let deferred = (resumeDeferredRetry || accountAvailabilityRetryTask != nil)
+            && realmSynchronizer?.accountRequestRetryDelayNanoseconds != nil
+        retireWakeups(winner: nil)
+        resumeDeferredRetry = deferred
         accountAvailabilityRetryAttemptCount = 0
         publicationRestorationAttemptID = UUID()
         publicationRestorationTask?.cancel()
@@ -1437,17 +1541,24 @@ public actor BigSyncBackgroundActor {
         startPublicationRestorationIfNeeded()
     }
 
-    /// Hold only the existing retry sleep; production callers always use
-    /// Task.sleep and the unchanged thirty-second account-status delay.
+    /// Hold the same retry sleep used by production, including server floors.
     @BigSyncBackgroundActor
     func _test_scheduleAccountAvailabilityRetry(
+        ifCurrent: @escaping @Sendable () -> Bool = { true },
         sleep: @escaping @Sendable (UInt64) async throws -> Void
     ) -> Task<Void, Never>? {
         guard let synchronizer = realmSynchronizer else { return nil }
         scheduleAccountAvailabilityRetry(
-            expectedSynchronizer: synchronizer, sleep: sleep
+            expectedSynchronizer: synchronizer, ifCurrent: ifCurrent, sleep: sleep
         )
         return accountAvailabilityRetryTask
+    }
+
+    @BigSyncBackgroundActor
+    func _test_runDelayedInitialSynchronization() async {
+        guard let realmSynchronizer else { return }
+        scheduleInitialSynchronization(for: realmSynchronizer, delayNanoseconds: 0)
+        await initialSynchronizationTask?.value
     }
 
     @BigSyncBackgroundActor

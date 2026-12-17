@@ -117,9 +117,7 @@ public extension ChangeMetadataRecordable {
         }
 
         let containsMutationJournal = preparedWrite?.containsMutationJournal
-            ?? realm.schema.objectSchema.contains(where: {
-                $0.className == BigSyncPendingMutation.className()
-            })
+            ?? BigSyncRealmConfiguration.facts(for: realm).hasJournal
         guard containsMutationJournal else {
             assertionFailure(
                 "Realm containing \(entityType) is missing BigSyncPendingMutation"

@@ -181,6 +181,10 @@ extension CloudKitSynchronizer {
         } catch let error as CKError
                     where error.code == .notAuthenticated
                     || error.code == .accountTemporarilyUnavailable {
+            // Account stops without a server directive are ordinary negative
+            // restoration evidence. Keep a retry floor visible to admission.
+            let constraints = CloudKitRetryConstraints(error)
+            guard !constraints.hasRetryDirective else { throw error }
             return nil
         }
     }

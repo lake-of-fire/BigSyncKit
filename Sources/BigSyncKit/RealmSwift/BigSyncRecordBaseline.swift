@@ -196,44 +196,70 @@ enum BigSyncRecordFingerprint {
     }
 
     static func fields(of object: Object) throws -> [String: Data] {
-        try Dictionary(uniqueKeysWithValues: properties(of: object).map { property in
-            let value = object[property.name]
-            let digest: Data
+        let properties = properties(of: object)
+        var fields = [String: Data](minimumCapacity: properties.count)
+        for property in properties {
+            let name = property.name
+            let value = object[name]
+            let type = property.type
             if property.isMap {
-                let entries = try mapEntries(value, type: property.type)
-                digest = frame(entries.sorted {
-                    BigSyncStringIdentity.mapKeyPrecedes($0.0, $1.0)
-                }.flatMap {
-                    [Data($0.0.utf8), $0.1]
-                })
+                fields[name] = try mapDigest(value, type: type)
             } else if property.isArray || property.isSet {
                 guard let collection = value as? RLMSwiftCollectionBase else {
-                    throw BigSyncRecordRebaseError.unsupportedField(property.name)
+                    throw BigSyncRecordRebaseError.unsupportedField(name)
                 }
-                var elements = try (0..<collection._rlmCollection.count).map {
-                    try scalar(collection._rlmCollection[$0], type: property.type)
+                let storage = collection._rlmCollection
+                let count = storage.count
+                guard count > 0 else {
+                    fields[name] = emptyCollectionDigest
+                    continue
                 }
-                if property.isSet { elements.sort { $0.lexicographicallyPrecedes($1) } }
-                digest = frame(elements)
+                var hash = SHA256()
+                if property.isSet {
+                    // Only unordered sets need the intermediate element digests.
+                    var elements = try (0..<count).map { try scalar(storage[$0], type: type) }
+                    elements.sort { $0.lexicographicallyPrecedes($1) }
+                    for digest in elements { append(digest, to: &hash) }
+                } else {
+                    for index in 0..<count {
+                        append(try scalar(storage[index], type: type), to: &hash)
+                    }
+                }
+                fields[name] = Data(hash.finalize())
             } else {
-                digest = try scalar(value, type: property.type)
+                fields[name] = try scalar(value, type: type)
             }
-            return (property.name, digest)
-        })
+        }
+        return fields
     }
 
-    private static func frame(_ parts: [Data]) -> Data {
+    // Preserve the released length-prefixed SHA-256 format. Stream the
+    // length directly from the stack instead of allocating a Data per part.
+    private static func append(_ part: Data, to hash: inout SHA256) {
+        var length = UInt64(part.count).bigEndian
+        withUnsafeBytes(of: &length) { hash.update(bufferPointer: $0) }
+        hash.update(data: part)
+    }
+
+    private static let emptyCollectionDigest = Data(SHA256.hash(data: Data()))
+    private static let missingDigest = scalarDigest(nil)
+    private static let falseDigest = scalarDigest(Data([0]))
+    private static let trueDigest = scalarDigest(Data([1]))
+    private static let emptyScalarDigest = scalarDigest(Data())
+
+    private static func scalarDigest(_ bytes: Data?) -> Data {
         var hash = SHA256()
-        for part in parts {
-            var length = UInt64(part.count).bigEndian
-            withUnsafeBytes(of: &length) { hash.update(data: Data($0)) }
-            hash.update(data: part)
-        }
+        // An eight-byte length of one followed by the presence byte.
+        hash.update(data: bytes == nil ? absentHeader : presentHeader)
+        if let bytes { append(bytes, to: &hash) }
         return Data(hash.finalize())
     }
 
+    private static let absentHeader = Data([0, 0, 0, 0, 0, 0, 0, 1, 0])
+    private static let presentHeader = Data([0, 0, 0, 0, 0, 0, 0, 1, 1])
+
     private static func scalar(_ value: Any?, type: PropertyType) throws -> Data {
-        guard let value, !(value is NSNull) else { return frame([Data([0])]) }
+        guard let value, !(value is NSNull) else { return missingDigest }
         let bytes: Data
         switch type {
         case .int:
@@ -241,7 +267,7 @@ enum BigSyncRecordFingerprint {
             bytes = Data(String(number.int64Value).utf8)
         case .bool:
             guard let number = value as? NSNumber else { throw unsupported(type) }
-            bytes = Data([number.boolValue ? 1 : 0])
+            return number.boolValue ? trueDigest : falseDigest
         case .float, .double:
             guard let number = value as? NSNumber else { throw unsupported(type) }
             let numberValue = type == .float ? Double(number.floatValue) : number.doubleValue
@@ -266,14 +292,14 @@ enum BigSyncRecordFingerprint {
         default:
             throw unsupported(type)
         }
-        return frame([Data([1]), bytes])
+        return bytes.isEmpty ? emptyScalarDigest : scalarDigest(bytes)
     }
 
     private static func unsupported(_ type: PropertyType) -> BigSyncRecordRebaseError {
         .unsupportedField(String(describing: type))
     }
 
-    private static func mapEntries(_ value: Any?, type: PropertyType) throws -> [(String, Data)] {
+    private static func mapDigest(_ value: Any?, type: PropertyType) throws -> Data {
         // Read the same decoded Realm representation used for lists and sets.
         // Casting Map<String, Int> cannot handle Int8/16/32/64, optional values,
         // or PersistableEnum wrappers even though the schema advertises them as
@@ -283,13 +309,21 @@ enum BigSyncRecordFingerprint {
               let map = collection._rlmCollection as? RLMDictionary<AnyObject, AnyObject> else {
             throw unsupported(type)
         }
-        return try map.allKeys.map { rawKey in
-            guard let key = rawKey as? String,
-                  let value = map.object(forKey: rawKey) else {
-                throw unsupported(type)
-            }
-            return (key, try scalar(value, type: type))
+        guard map.count > 0 else { return emptyCollectionDigest }
+        // Keep Realm's original key for lookup, including when two keys
+        // compare equal in Swift but have distinct UTF-8 spellings.
+        var keys = try map.allKeys.map { rawKey -> (String, AnyObject) in
+            guard let key = rawKey as? String else { throw unsupported(type) }
+            return (key, rawKey)
         }
+        keys.sort { BigSyncStringIdentity.mapKeyPrecedes($0.0, $1.0) }
+        var hash = SHA256()
+        for (key, rawKey) in keys {
+            guard let element = map.object(forKey: rawKey) else { throw unsupported(type) }
+            append(Data(key.utf8), to: &hash)
+            append(try scalar(element, type: type), to: &hash)
+        }
+        return Data(hash.finalize())
     }
 }
 
@@ -363,8 +397,7 @@ extension BigSyncRecordBaseline {
     }
 
     static func isEnabled(in realm: Realm) -> Bool {
-        isEnabled(in: realm.configuration)
-            && realm.schema.objectSchema.contains { $0.className == className() }
+        BigSyncRealmConfiguration.facts(for: realm).hasRecordBaselines
     }
 
     static func isEnabled(in configuration: Realm.Configuration) -> Bool {

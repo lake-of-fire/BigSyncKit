@@ -853,7 +853,10 @@ public let cloudKitSynchronizerErrorKey = "CloudKitSynchronizerErrorKey"
 /// Revokes account authority immediately while actor-isolated durable
 /// invalidation catches up.
 final class AccountScopeAuthorityFence: @unchecked Sendable {
-    private let lock = NSLock()
+    // An injected store can deliver CKAccountChanged on the committing thread.
+    // Let its observer revoke authority immediately, then check the generation
+    // again on return. Cross-thread notifications still serialize with commits.
+    private let lock = NSRecursiveLock()
     private var isPoisoned = true
     private var rotatesGeneration = false
     private var invalidationGeneration: UInt64 = 0
@@ -891,7 +894,7 @@ final class AccountScopeAuthorityFence: @unchecked Sendable {
 
     /// Serializes one non-suspending authority commit against synchronous
     /// poison delivery. A poison that wins first rejects the commit; a poison
-    /// arriving during the body waits and immediately revokes its result.
+    /// delivered reentrantly invalidates the result of the in-progress commit.
     func withAuthorizedInvalidationGeneration<T>(
         _ expected: UInt64,
         _ body: () throws -> T
@@ -901,7 +904,9 @@ final class AccountScopeAuthorityFence: @unchecked Sendable {
         guard !isPoisoned, invalidationGeneration == expected else {
             return nil
         }
-        return try body()
+        let result = try body()
+        guard !isPoisoned, invalidationGeneration == expected else { return nil }
+        return result
     }
 
     /// Commits only an explicitly requested port whose destination account was
@@ -915,7 +920,9 @@ final class AccountScopeAuthorityFence: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard invalidationGeneration == expected else { return nil }
-        return try body()
+        let result = try body()
+        guard invalidationGeneration == expected else { return nil }
+        return result
     }
 
     @discardableResult
@@ -1432,6 +1439,12 @@ public class CloudKitSynchronizer: NSObject {
     internal var retrySleepUntil: Date?
     @BigSyncBackgroundActor
     private var unpersistedTransientRetryState: TransientRetryState?
+    @BigSyncBackgroundActor
+    private var accountRequestRetryNotBefore: UInt64 = 0
+    @BigSyncBackgroundActor
+    internal var accountRequestRetryClock: @Sendable () -> UInt64 = {
+        DispatchTime.now().uptimeNanoseconds
+    }
     /// In-memory mirror of the current account-scoped durable retry count.
     /// An explicit cancellation stops the active sleep but deliberately keeps
     /// a server-directed floor durable; account replacement rejects and clears
@@ -1730,7 +1743,8 @@ public class CloudKitSynchronizer: NSObject {
 
     internal func markConfiguredZoneEstablished(
         _ zoneID: CKRecordZone.ID,
-        accountScopeIdentifier: String
+        accountScopeIdentifier: String,
+        validating context: RunContext? = nil
     ) throws {
         var state = try storedZoneLifecycleState(
             zoneID,
@@ -1740,14 +1754,17 @@ public class CloudKitSynchronizer: NSObject {
             accountScopeIdentifier: accountScopeIdentifier
         )
         if state["established"] as? Bool == true {
+            if let context { try checkSynchronizationAttempt(context.attemptID) }
             return
         }
         state["established"] = true
         try persistZoneLifecycleState(
             state,
             zoneID: zoneID,
-            accountScopeIdentifier: accountScopeIdentifier
+            accountScopeIdentifier: accountScopeIdentifier,
+            validating: context
         )
+        if let context { try checkRunContext(context) }
     }
 
     internal func markConfiguredZoneTerminal(
@@ -1870,15 +1887,38 @@ public class CloudKitSynchronizer: NSObject {
     private func persistZoneLifecycleState(
         _ state: [String: Any],
         zoneID: CKRecordZone.ID,
-        accountScopeIdentifier: String
+        accountScopeIdentifier: String,
+        validating context: RunContext? = nil
     ) throws {
         let key = zoneLifecycleStateKey(
             zoneID,
             accountScopeIdentifier: accountScopeIdentifier
         )
         let previousValue = try keyValueStore.bigSyncDurableObject(forKey: key)
+        // Reading existing state can reenter the owner. Recheck the exact
+        // run after those reads, then serialize only the marker mutation
+        // against synchronous account notifications. Keep binding reads and
+        // durability verification outside the commit's critical section.
+        let generation: UInt64?
+        if let context {
+            guard accountScopeIdentifier == context.accountScopeIdentifier,
+                  let authorized = accountScopeAuthorityFence.authorizedInvalidationGenerationSnapshot
+            else { throw CancellationError() }
+            try checkRunContext(context)
+            generation = authorized
+        } else {
+            generation = nil
+        }
         do {
-            try keyValueStore.bigSyncSetDurably(value: state, forKey: key)
+            if let generation {
+                guard try accountScopeAuthorityFence.withAuthorizedInvalidationGeneration(generation, {
+                    try Task.checkCancellation()
+                    try keyValueStore.bigSyncSetDurably(value: state, forKey: key)
+                    return true
+                }) == true else { throw CancellationError() }
+            } else {
+                try keyValueStore.bigSyncSetDurably(value: state, forKey: key)
+            }
             guard let persisted = try storedZoneLifecycleState(
                 zoneID,
                 accountScopeIdentifier: accountScopeIdentifier
@@ -2197,6 +2237,7 @@ public class CloudKitSynchronizer: NSObject {
         logger.info("QSCloudKitSynchronizer >> Begin synchronization...")
         if !synchronizationDrainIsActive {
             synchronizationDrainIsActive = true
+            consecutiveTokenRecoveryRetries = 0
             synchronizationDrainDidImportChanges = false
             synchronizationDrainMode = syncMode
         }
@@ -2417,7 +2458,8 @@ public class CloudKitSynchronizer: NSObject {
 
     @BigSyncBackgroundActor
     internal func synchronize(
-        failureHandler: BigSyncSynchronizationFailureHandler?
+        failureHandler: BigSyncSynchronizationFailureHandler?,
+        admitRequest: @BigSyncBackgroundActor () -> Bool = { true }
     ) async throws -> SynchronizationResult {
         guard !portActivationRequiresWorkerRestart else {
             let error = BigSyncCloudAccountPortError.workerRestartRequired
@@ -2433,7 +2475,9 @@ public class CloudKitSynchronizer: NSObject {
         let requestID = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                if Task.isCancelled {
+                // No suspension between the worker handing off its wakeups
+                // and the drain taking ownership of this request.
+                guard !Task.isCancelled, admitRequest() else {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -2651,6 +2695,7 @@ public class CloudKitSynchronizer: NSObject {
             validationAttemptID,
             fenceGeneration: authority.fenceGeneration
         )
+        try await waitForAccountAdmission(validationAttemptID, fenceGeneration: authority.fenceGeneration)
         try validatePendingReplicaBinding(context)
         let currentAccountIdentifier = try await accountIdentifierProvider()
         try checkAccountValidationAttempt(
@@ -2694,6 +2739,10 @@ public class CloudKitSynchronizer: NSObject {
 
     internal func revalidateRunContext(_ context: RunContext) async throws {
         try checkRunContext(context)
+        while let remaining = accountRequestRetryDelayNanoseconds {
+            try await accountRequestRetrySleep(remaining)
+            try checkRunContext(context)
+        }
         let currentAccountIdentifier = try await accountIdentifierProvider()
         try checkRunContext(context)
         guard currentAccountIdentifier == context.accountIdentifier else {
@@ -2857,6 +2906,22 @@ public class CloudKitSynchronizer: NSObject {
     }
 
     @BigSyncBackgroundActor
+    internal var accountRequestRetrySleep: @Sendable (UInt64) async throws -> Void = { nanoseconds in
+        try await BigSyncRetrySleep.sleep(for: Double(nanoseconds) / 1_000_000_000)
+    }
+
+    // A concurrent caller can receive a new server minimum during any account
+    // probe. Recheck just before each request, with the original authority.
+    @BigSyncBackgroundActor
+    private func waitForAccountAdmission(_ attemptID: UUID, fenceGeneration: UInt64) async throws {
+        try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+        while let remaining = accountRequestRetryDelayNanoseconds {
+            try await accountRequestRetrySleep(remaining)
+            try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+        }
+    }
+
+    @BigSyncBackgroundActor
     private func validateAccountAvailabilityIfNeeded(
         attemptID: UUID,
         fenceGeneration: UInt64
@@ -2867,6 +2932,7 @@ public class CloudKitSynchronizer: NSObject {
         )
         guard accountValidationRequired
                 || cancelledDueToUnauthentication else { return }
+        try await waitForAccountAdmission(attemptID, fenceGeneration: fenceGeneration)
         let status = try await accountStatusProvider()
         try checkAccountValidationAttempt(
             attemptID,
@@ -3011,6 +3077,7 @@ public class CloudKitSynchronizer: NSObject {
             ) as? String
             preparedReplicaBinding = nil
         }
+        try await waitForAccountAdmission(validationAttemptID, fenceGeneration: validationFenceGeneration)
         let currentAccountIdentifier = try await accountIdentifierProvider()
         try checkAccountValidationAttempt(
             validationAttemptID,
@@ -3044,6 +3111,7 @@ public class CloudKitSynchronizer: NSObject {
             }
             // Confirm the provider still reports the same replacement account
             // before either publishing a port gate or preparing reconciliation.
+            try await waitForAccountAdmission(validationAttemptID, fenceGeneration: validationFenceGeneration)
             confirmedAccountIdentifier = try await accountIdentifierProvider()
             try checkAccountValidationAttempt(
                 validationAttemptID,
@@ -3323,6 +3391,7 @@ public class CloudKitSynchronizer: NSObject {
             validationAttemptID,
             fenceGeneration: validationFenceGeneration
         )
+        try await waitForAccountAdmission(validationAttemptID, fenceGeneration: validationFenceGeneration)
         let revalidatedAccountIdentifier = try await accountIdentifierProvider()
         try checkAccountValidationAttempt(
             validationAttemptID,
@@ -3381,6 +3450,35 @@ public class CloudKitSynchronizer: NSObject {
         // granting any run or journal writer authority.
         let fenceGeneration = accountScopeAuthorityFence
             .invalidationGenerationSnapshot
+
+        @BigSyncBackgroundActor
+        func checkPortActivation(_ requirementError: Error) throws {
+            try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+            guard !syncing, !synchronizationDrainIsActive,
+                  try pendingCloudAccountPortRequirement() == expected else {
+                throw requirementError
+            }
+            try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+        }
+
+        @BigSyncBackgroundActor
+        func readPortAccountIdentifier(_ requirementError: Error) async throws -> String {
+            try await waitForAccountAdmission(attemptID, fenceGeneration: fenceGeneration)
+            try checkPortActivation(requirementError)
+            let accountIdentifier: String
+            do {
+                accountIdentifier = try await accountIdentifierProvider()
+            } catch {
+                retainAccountRequestRetryFloor(CloudKitRetryConstraints(error).serverMinimum)
+                try checkPortActivation(requirementError)
+                throw error
+            }
+            try checkPortActivation(requirementError)
+            return accountIdentifier
+        }
+
+        try await waitForAccountAdmission(attemptID, fenceGeneration: fenceGeneration)
+        try checkPortActivation(BigSyncCloudAccountPortError.corruptRequirement)
         let statusProvider = accountStatusProvider
         let availability = await CloudKitAccountAvailabilityGate(
             statusProvider: { _ in
@@ -3388,18 +3486,14 @@ public class CloudKitSynchronizer: NSObject {
                     let status = try await statusProvider()
                     return status == .available ? .available : .unavailable(status)
                 } catch {
-                    return .failed
+                    return .failure(error)
                 }
             }
         ).availability(for: containerIdentifier)
-        try checkAccountValidationAttempt(
-            attemptID,
-            fenceGeneration: fenceGeneration
-        )
-        guard !syncing, !synchronizationDrainIsActive,
-              try pendingCloudAccountPortRequirement() == expected else {
-            throw BigSyncCloudAccountPortError.corruptRequirement
+        if case .cloudKitFailure(let retryAfter, _) = availability {
+            retainAccountRequestRetryFloor(retryAfter)
         }
+        try checkPortActivation(BigSyncCloudAccountPortError.corruptRequirement)
         switch availability {
         case .available:
             break
@@ -3410,32 +3504,22 @@ public class CloudKitSynchronizer: NSObject {
             default:
                 throw CKError(.accountTemporarilyUnavailable)
             }
-        case .failed:
+        case .failed, .cloudKitFailure:
             throw CKError(.accountTemporarilyUnavailable)
         }
-        let accountIdentifier = try await accountIdentifierProvider()
-        try checkAccountValidationAttempt(
-            attemptID,
-            fenceGeneration: fenceGeneration
+        let accountIdentifier = try await readPortAccountIdentifier(
+            BigSyncCloudAccountPortError.corruptRequirement
         )
         guard Self.accountScopeIdentifier(for: accountIdentifier)
-                == expected.destinationAccountScopeIdentifier,
-              try pendingCloudAccountPortRequirement() == expected else {
+                == expected.destinationAccountScopeIdentifier else {
             throw BigSyncCloudAccountPortError.corruptRequirement
         }
-        let confirmedAccountIdentifier = try await accountIdentifierProvider()
-        try checkAccountValidationAttempt(
-            attemptID,
-            fenceGeneration: fenceGeneration
+        let confirmedAccountIdentifier = try await readPortAccountIdentifier(
+            OneOffRecordZoneResetError.cloudKitAccountChanged
         )
-        guard confirmedAccountIdentifier == accountIdentifier,
-              try pendingCloudAccountPortRequirement() == expected else {
+        guard confirmedAccountIdentifier == accountIdentifier else {
             throw OneOffRecordZoneResetError.cloudKitAccountChanged
         }
-        try checkAccountValidationAttempt(
-            attemptID,
-            fenceGeneration: fenceGeneration
-        )
 
         guard try accountScopeAuthorityFence
             .withRevalidatedPortGeneration(fenceGeneration, {
@@ -3443,7 +3527,16 @@ public class CloudKitSynchronizer: NSObject {
                     expected,
                     store: keyValueStore,
                     key: replicaBindingStateKey
-                )
+                ) {
+                    // Loading the pending binding can reenter the account observer.
+                    try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
+                }
+                // A committed port must retire this worker even if the store
+                // delivers an account notification or the legacy marker fails.
+                accountValidationRequired = true
+                cancelSync = true
+                portActivationRequiresWorkerRestart = true
+                try checkAccountValidationAttempt(attemptID, fenceGeneration: fenceGeneration)
                 try keyValueStore.bigSyncSetDurably(
                     value: confirmedAccountIdentifier,
                     forKey: cloudKitAccountIdentifierKey
@@ -3452,9 +3545,6 @@ public class CloudKitSynchronizer: NSObject {
             }) == true else {
             throw CancellationError()
         }
-        accountValidationRequired = true
-        cancelSync = true
-        portActivationRequiresWorkerRestart = true
     }
 
     /// Stops an ordinary journal wakeup at the durable replica-binding gate.
@@ -3762,6 +3852,27 @@ public class CloudKitSynchronizer: NSObject {
     internal func clearPersistedTransientRetryState() {
         unpersistedTransientRetryState = nil
         try? keyValueStore.bigSyncRemoveDurably(forKey: transientRetryStateKey)
+    }
+
+    /// The identity may be unknown when an account request is throttled.
+    /// Retain its deadline on this container's synchronizer until it expires.
+    @BigSyncBackgroundActor
+    internal func retainAccountRequestRetryFloor(_ minimum: TimeInterval?) {
+        guard let minimum, minimum > 0,
+              let duration = UInt64(exactly: (minimum * 1_000_000_000).rounded(.up))
+        else { return }
+        let deadline = accountRequestRetryClock().addingReportingOverflow(duration)
+        accountRequestRetryNotBefore = max(
+            accountRequestRetryNotBefore,
+            deadline.overflow ? .max : deadline.partialValue
+        )
+    }
+
+    @BigSyncBackgroundActor
+    internal var accountRequestRetryDelayNanoseconds: UInt64? {
+        let now = accountRequestRetryClock()
+        guard accountRequestRetryNotBefore > now else { return nil }
+        return accountRequestRetryNotBefore - now
     }
 
     @BigSyncBackgroundActor
@@ -4083,8 +4194,7 @@ public class CloudKitSynchronizer: NSObject {
                 if migration.mode == .encryptedDataReset {
                     try clearConfiguredZoneTerminal(
                         modelAdapter.recordZoneID,
-                        accountScopeIdentifier: context.accountScopeIdentifier,
-                        resetEstablished: true
+                        accountScopeIdentifier: context.accountScopeIdentifier
                     )
                 }
                 migration.phase = .completed
@@ -4105,13 +4215,17 @@ public class CloudKitSynchronizer: NSObject {
         // A database cursor is not record-zone evidence. It may predate this
         // configured zone, so only the adapter's valid server record proof or
         // a previously persisted lifecycle marker may establish the zone.
-        if try await migratingAdapter.hasChangeFeedEstablishedServerEvidence() {
+        let hasEstablishedServerEvidence = try await migratingAdapter
+            .hasChangeFeedEstablishedServerEvidence()
+        try await revalidateRunContext(context)
+        if hasEstablishedServerEvidence {
             try markConfiguredZoneEstablished(
                 modelAdapter.recordZoneID,
-                accountScopeIdentifier: context.accountScopeIdentifier
+                accountScopeIdentifier: context.accountScopeIdentifier,
+                validating: context
             )
+            try checkRunContext(context)
         }
-        try await revalidateRunContext(context)
 
         try await migratingAdapter.prepareChangeFeedReset(
             accountScopeIdentifier: context.accountScopeIdentifier,
@@ -4190,8 +4304,7 @@ public class CloudKitSynchronizer: NSObject {
             // marker makes the crash window safely resumable.
             try clearConfiguredZoneTerminal(
                 modelAdapter.recordZoneID,
-                accountScopeIdentifier: migration.accountScopeIdentifier,
-                resetEstablished: true
+                accountScopeIdentifier: migration.accountScopeIdentifier
             )
         }
         migration.phase = .completed
