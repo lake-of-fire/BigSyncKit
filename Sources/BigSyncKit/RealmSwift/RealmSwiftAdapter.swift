@@ -427,7 +427,14 @@ func decodedCloudKitMap(_ value: Any?) -> [String: Any]? {
           ), let dictionary = raw as? NSDictionary else { return nil }
     // Inspect Foundation's literal keys before bridging to Swift Dictionary,
     // whose canonical String equality can silently discard a stored member.
-    let keys = dictionary.allKeys.compactMap { $0 as? String }
+    let keys = dictionary.allKeys.compactMap { value -> String? in
+        guard let key = value as? String,
+              key.utf8.first != 0x24, !key.utf8.contains(0x2E) else {
+            // Realm rejects leading "$" and any "." while inserting a key.
+            return nil
+        }
+        return key
+    }
     guard keys.count == dictionary.count,
           BigSyncStringIdentity.mapKeysAreUnambiguous(keys),
           let result = dictionary as? [String: Any],
@@ -4290,8 +4297,11 @@ public final class RealmSwiftAdapter:
         if property.isMap && property.type == .object {
             throw malformed("a supported scalar Realm map")
         }
-        if (property.isSet || property.isArray || property.isMap),
-           !record.allKeys().contains(key) {
+        let isCollection = property.isSet || property.isArray || property.isMap
+        if isCollection, property.type != .object, property.isOptional {
+            throw malformed("a Realm collection with nonoptional elements")
+        }
+        if isCollection, value == nil {
             // Full zone-change fetches use desiredKeys == nil, so an absent
             // collection field is the CloudKit representation of an empty
             // collection. Realm collections cannot be assigned nil.
@@ -4311,7 +4321,16 @@ public final class RealmSwiftAdapter:
                 )
                 return
             }
-            clearCollection(property: property, on: object)
+            switch property.type {
+            case .int, .string, .bool, .float, .double, .data, .date, .UUID:
+                if property.isMap {
+                    object.setValue([String: Any](), forKey: key)
+                } else {
+                    object.setValue([Any](), forKey: key)
+                }
+            default:
+                throw malformed("a supported Realm collection element type")
+            }
             return
         }
 
@@ -4732,59 +4751,6 @@ public final class RealmSwiftAdapter:
             }
             try Task.checkCancellation()
             object.setValue(value, forKey: key)
-        }
-    }
-
-    private static func clearCollection(property: Property, on object: Object) {
-        let key = property.name
-        if property.isSet {
-            switch property.type {
-            case .int:
-                object.setValue(Set<Int>(), forKey: key)
-            case .string:
-                object.setValue(Set<String>(), forKey: key)
-            case .bool:
-                object.setValue(Set<Bool>(), forKey: key)
-            case .float:
-                object.setValue(Set<Float>(), forKey: key)
-            case .double:
-                object.setValue(Set<Double>(), forKey: key)
-            case .data:
-                object.setValue(Set<Data>(), forKey: key)
-            case .date:
-                object.setValue(Set<Date>(), forKey: key)
-            case .UUID:
-                object.setValue(Set<UUID>(), forKey: key)
-            default:
-                object.setValue([], forKey: key)
-            }
-        } else if property.isArray {
-            switch property.type {
-            case .int:
-                object.setValue(List<Int>(), forKey: key)
-            case .string:
-                if object[key] is List<URL> {
-                    object.setValue(List<URL>(), forKey: key)
-                } else {
-                    object.setValue(List<String>(), forKey: key)
-                }
-            case .bool:
-                object.setValue(List<Bool>(), forKey: key)
-            case .float:
-                object.setValue(List<Float>(), forKey: key)
-            case .double:
-                object.setValue(List<Double>(), forKey: key)
-            case .data:
-                object.setValue(List<Data>(), forKey: key)
-            case .date:
-                object.setValue(List<Date>(), forKey: key)
-            case .UUID:
-                object.setValue(List<UUID>(), forKey: key)
-            default:
-                object.setValue([], forKey: key)
-            }
-        } else if property.isMap {
-            object.setValue([String: Any](), forKey: key)
         }
     }
 
@@ -6835,6 +6801,21 @@ public final class RealmSwiftAdapter:
                 )
             }
 
+            func relationshipRecordName(for target: Object, primaryKey: String) throws -> String {
+                guard let targetEntityType = property.objectClassName else {
+                    throw unsupportedProperty()
+                }
+                let targetIdentifier = Self.getTargetObjectStringIdentifier(
+                    for: target, usingPrimaryKey: primaryKey
+                )
+                guard !targetIdentifier.isEmpty else {
+                    throw unsupportedProperty()
+                }
+                let recordName = "\(targetEntityType).\(targetIdentifier)"
+                try Self.validateCloudKitRecordName(recordName)
+                return recordName
+            }
+
             //            if object.objectSchema.className == "HistoryRecord" && property.name == "content" && record.id == "6657C67E-95EC-479B-B5F5-9F7F44EAB1C5" {
             //                debugPrint(property)
             //            }
@@ -6863,15 +6844,12 @@ public final class RealmSwiftAdapter:
                     if let value = object[property.name] {
                         guard let target = value as? Object,
                               let targetPrimaryKey = type(of: target).primaryKey()
-                                ?? target.objectSchema.primaryKeyProperty?.name,
-                              let targetEntityType = property.objectClassName else {
+                                ?? target.objectSchema.primaryKeyProperty?.name else {
                             throw unsupportedProperty()
                         }
-                        let targetIdentifier = Self.getTargetObjectStringIdentifier(for: target, usingPrimaryKey: targetPrimaryKey)
-                        let referenceIdentifier = "\(targetEntityType).\(targetIdentifier)"
-                        try Self.validateCloudKitRecordName(referenceIdentifier)
-                        let recordID = CKRecord.ID(recordName: referenceIdentifier, zoneID: zoneID)
-                        record[property.name] = recordID.recordName as CKRecordValue
+                        record[property.name] = try relationshipRecordName(
+                            for: target, primaryKey: targetPrimaryKey
+                        ) as CKRecordValue
                     } else {
                         record[property.name] = nil
                     }
@@ -6892,11 +6870,9 @@ public final class RealmSwiftAdapter:
                                 throw unsupportedProperty()
                             }
                             if (object as? SoftDeletable)?.isDeleted == true { continue }
-                            let targetIdentifier = Self.getTargetObjectStringIdentifier(for: object, usingPrimaryKey: targetPrimaryKey)
-                            let referenceIdentifier = "\(property.objectClassName!).\(targetIdentifier)"
-                            try Self.validateCloudKitRecordName(referenceIdentifier)
-                            let recordID = CKRecord.ID(recordName: referenceIdentifier, zoneID: zoneID)
-                            referenceArray.append(recordID.recordName)
+                            referenceArray.append(try relationshipRecordName(
+                                for: object, primaryKey: targetPrimaryKey
+                            ))
                         }
                         record[property.name] = referenceArray.isEmpty
                             ? nil
@@ -7010,11 +6986,9 @@ public final class RealmSwiftAdapter:
                                 throw unsupportedProperty()
                             }
                             if (object as? SoftDeletable)?.isDeleted == true { continue }
-                            let targetIdentifier = Self.getTargetObjectStringIdentifier(for: object, usingPrimaryKey: targetPrimaryKey)
-                            let referenceIdentifier = "\(property.objectClassName!).\(targetIdentifier)"
-                            try Self.validateCloudKitRecordName(referenceIdentifier)
-                            let recordID = CKRecord.ID(recordName: referenceIdentifier, zoneID: zoneID)
-                            referenceArray.append(recordID.recordName)
+                            referenceArray.append(try relationshipRecordName(
+                                for: object, primaryKey: targetPrimaryKey
+                            ))
                         }
                         record[property.name] = referenceArray.isEmpty
                             ? nil

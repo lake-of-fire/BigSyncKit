@@ -240,12 +240,15 @@ extension BigSyncRecordPayload {
         }
         let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
         // Preflight before altering a supplied template or staging assets.
-        // The existing Swift dictionary wire boundary cannot retain keys that
-        // differ only by canonical Unicode spelling.
+        // Collection transport has no representation for nil elements, and
+        // the map wire format cannot retain canonically equivalent keys.
         let properties = schema.properties
         let primaryKey = schema.primaryKeyProperty?.name
-        for property in properties where property.isMap && !skipped.contains(property.name) {
-            guard BigSyncStringIdentity.realmMapKeysAreUnambiguous(object[property.name]) else {
+        for property in properties
+            where (property.isMap || (property.isOptional && (property.isArray || property.isSet)))
+                && !skipped.contains(property.name) {
+            guard !property.isOptional,
+                  !property.isMap || BigSyncStringIdentity.realmMapKeysAreUnambiguous(object[property.name]) else {
                 throw BigSyncRecordRebaseError.unsupportedField(property.name)
             }
         }

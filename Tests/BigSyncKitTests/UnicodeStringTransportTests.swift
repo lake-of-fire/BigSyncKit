@@ -24,6 +24,9 @@ private final class UnicodeStringTransportRow: Object, ChangeMetadataRecordable,
     @Persisted var floatWeights: Map<String, Float>
     @Persisted var doubleWeights: Map<String, Double>
     @Persisted var dates: Map<String, Date>
+    @Persisted var published: Date?
+    @Persisted var dateList: List<Date>
+    @Persisted var dateSet: MutableSet<Date>
     @Persisted var blobs: Map<String, Data>
     @Persisted var identifiersByKey: Map<String, UUID>
     @Persisted var identifiers: List<UUID>
@@ -371,6 +374,32 @@ final class UnicodeStringTransportTests: XCTestCase {
             XCTAssertEqual(row.counts.count, 2)
             XCTAssertTrue(adapter.serverDifferencePropertyNames(record: record, object: row)
                 .contains("counts"), "A Swift dictionary must not collapse the second stored key")
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testDatePayloadComparisonUsesFingerprintMillisecondBoundaries() async throws {
+        try await withFixture { adapter, _ in
+            func row(_ time: TimeInterval) -> UnicodeStringTransportRow {
+                let value = Date(timeIntervalSinceReferenceDate: time)
+                let object = UnicodeStringTransportRow()
+                object.published = value
+                object.dateList.append(value)
+                object.dateSet.insert(value)
+                object.dates["entry"] = value
+                return object
+            }
+            let local = row(1000.0004)
+            let baseline = try BigSyncRecordFingerprint.fields(of: local)
+            for time in [1000.0001, 1000.0006] {
+                let remote = row(time)
+                let record = try Self.record(remote, adapter)
+                let fields = try BigSyncRecordFingerprint.fields(of: remote)
+                let changed = Set(baseline.keys.filter { baseline[$0] != fields[$0] })
+                let expected: Set<String> = time < 1000.0005 ? [] : ["published", "dateList", "dateSet", "dates"]
+                XCTAssertEqual(changed, expected)
+                XCTAssertEqual(Set(adapter.serverDifferencePropertyNames(record: record, object: local)), expected)
+            }
         }
     }
 

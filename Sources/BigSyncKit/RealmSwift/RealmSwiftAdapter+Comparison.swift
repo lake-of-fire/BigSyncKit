@@ -168,7 +168,7 @@ extension RealmSwiftAdapter {
                         let sortedNew = Set(newValue).sorted()
                         let sortedExisting = Array(existingValue).sorted()
                         guard sortedNew.count == sortedExisting.count else { return true }
-                        return zip(sortedNew, sortedExisting).contains { abs($0.timeIntervalSince($1)) >= 0.001 }
+                        return zip(sortedNew, sortedExisting).contains { !BigSyncRecordFingerprint.datesEqual($0, $1) }
                     case .UUID:
                         guard let newValue = newValue as? [String], let existingValue = existingValue as? RealmSwift.MutableSet<UUID> else { return true }
                         let decoded = newValue.compactMap(UUID.init(uuidString:))
@@ -226,7 +226,7 @@ extension RealmSwiftAdapter {
                     case .date:
                         guard let newValue = newValue as? [Date], let existingValue = existingValue as? RealmSwift.List<Date> else { return true }
                         guard newValue.count == existingValue.count else { return true }
-                        return zip(newValue, existingValue).contains { abs($0.timeIntervalSince($1)) >= 0.001 }
+                        return zip(newValue, existingValue).contains { !BigSyncRecordFingerprint.datesEqual($0, $1) }
                     case .UUID:
                         guard let newValue = newValue as? [String], let existingValue = existingValue as? RealmSwift.List<UUID> else { return true }
                         let decoded = newValue.compactMap(UUID.init(uuidString:))
@@ -271,7 +271,7 @@ extension RealmSwiftAdapter {
                         guard newValue.count == existingValue.count else { return true }
                         for (key, value) in newValue {
                             guard let existingDate = existingValue[key],
-                                  abs(value.timeIntervalSince(existingDate)) < 0.001 else {
+                                  BigSyncRecordFingerprint.datesEqual(value, existingDate) else {
                                 return true
                             }
                         }
@@ -328,11 +328,13 @@ extension RealmSwiftAdapter {
                         return newValue != existingValue
                     case .date:
                         guard let newValue = newValue as? Date, let existingValue = existingValue as? Date else { return true }
-                        // Realm and CloudKit persist dates at millisecond
-                        // precision even though Foundation exposes a finer
-                        // grained value.
-                        return abs(newValue.timeIntervalSince(existingValue))
-                            >= 0.001
+                        // Preserve the conflict clock tolerance for lifecycle metadata.
+                        // Payload dates must agree with the accepted record fingerprint.
+                        if BigSyncRecordFingerprint.metadata.contains(key),
+                           (key != "createdAt" || BigSyncRecordLifecycle.metadataFields(for: object).contains(key)) {
+                            return abs(newValue.timeIntervalSince(existingValue)) >= 0.001
+                        }
+                        return !BigSyncRecordFingerprint.datesEqual(newValue, existingValue)
                     case .UUID:
                         guard let newValue = newValue as? String, let newUUID = UUID(uuidString: newValue), let existingValue = existingValue as? UUID else { return true }
                         return newUUID != existingValue

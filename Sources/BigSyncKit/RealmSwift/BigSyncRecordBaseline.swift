@@ -164,6 +164,15 @@ enum BigSyncRecordFingerprint {
         "createdAt", "modifiedAt", "explicitlyModifiedAt",
     ]
 
+    static func milliseconds(_ date: Date) -> Int64? {
+        Int64(exactly: (date.timeIntervalSinceReferenceDate * 1_000).rounded())
+    }
+
+    static func datesEqual(_ lhs: Date, _ rhs: Date) -> Bool {
+        guard let value = milliseconds(lhs) else { return false }
+        return value == milliseconds(rhs)
+    }
+
     static func properties(of object: Object) -> [Property] {
         let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
         return properties(of: object, schema: object.objectSchema, skipped: skipped)
@@ -286,9 +295,7 @@ enum BigSyncRecordFingerprint {
             else { throw unsupported(type) }
         case .date:
             guard let date = value as? Date else { throw unsupported(type) }
-            let milliseconds = (date.timeIntervalSinceReferenceDate * 1_000).rounded()
-            guard milliseconds.isFinite,
-                  let integer = Int64(exactly: milliseconds) else { throw unsupported(type) }
+            guard let integer = milliseconds(date) else { throw unsupported(type) }
             bytes = Data(String(integer).utf8)
         case .data:
             guard let data = value as? Data else { throw unsupported(type) }
