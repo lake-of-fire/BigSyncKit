@@ -3845,7 +3845,7 @@ public class CloudKitSynchronizer: NSObject {
             guard (try? validateOwnership()) != nil else { return }
             if existing?.accountScopeIdentifier != state.accountScopeIdentifier
                 || (existing?.notBefore ?? .distantPast) < state.notBefore {
-                try keyValueStore.bigSyncSetDurably(value: [
+                try keyValueStore.bigSyncSetReplayableState([
                     "accountScopeIdentifier": state.accountScopeIdentifier,
                     "notBefore": state.notBefore,
                     "consecutiveFailures": state.consecutiveFailures,
@@ -3863,7 +3863,7 @@ public class CloudKitSynchronizer: NSObject {
     @BigSyncBackgroundActor
     internal func clearPersistedTransientRetryState() {
         unpersistedTransientRetryState = nil
-        try? keyValueStore.bigSyncRemoveDurably(forKey: transientRetryStateKey)
+        try? keyValueStore.bigSyncSetReplayableState(nil, forKey: transientRetryStateKey)
     }
 
     /// The identity may be unknown when an account request is throttled.

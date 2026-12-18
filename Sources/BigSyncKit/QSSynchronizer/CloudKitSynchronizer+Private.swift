@@ -74,9 +74,10 @@ extension CloudKitSynchronizer {
 
     @BigSyncBackgroundActor
     func readStoredDatabaseTokenDurably() throws -> DatabaseChangeCursor? {
-        guard let data = try keyValueStore.bigSyncDurableObject(
+        guard let stored = try keyValueStore.bigSyncDurableObject(
             forKey: userDefaultsKey(for: databaseServerChangeTokenKey)
-        ) as? Data else { return nil }
+        ) else { return nil }
+        guard let data = stored as? Data else { throw CloudKitChangeFeedError.corruptCursor }
         return DatabaseChangeCursor(serializedData: data)
     }
 
@@ -84,10 +85,7 @@ extension CloudKitSynchronizer {
     func persistDatabaseToken(_ token: DatabaseChangeCursor?) throws {
         let key = userDefaultsKey(for: databaseServerChangeTokenKey)
         if let token {
-            try keyValueStore.bigSyncSetDurably(
-                value: token.serializedData,
-                forKey: key
-            )
+            try keyValueStore.bigSyncSetReplayableState(token.serializedData, forKey: key)
         } else {
             try keyValueStore.bigSyncRemoveDurably(forKey: key)
         }

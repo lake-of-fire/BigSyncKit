@@ -342,6 +342,7 @@ private final class SyncPhaseFailureDelegate: NSObject, CloudKitSynchronizerDele
 final class SyncPhaseAttemptOwnershipTests: XCTestCase {
     @BigSyncBackgroundActor
     private func withFixture(priorities: [String] = [], migrating: Bool = false, store: SyncPhaseStore? = nil,
+        beforeAtomicReplace: (() throws -> Void)? = nil,
         _ body: @BigSyncBackgroundActor (CloudKitSynchronizer, SyncPhaseAdapter, SyncPhaseProbe, SyncPhaseTransport) async throws -> Void
     ) async throws {
         let probe = SyncPhaseProbe()
@@ -352,9 +353,16 @@ final class SyncPhaseAttemptOwnershipTests: XCTestCase {
             : SyncPhaseAdapter(zoneID: zone, probe: probe, priorities: priorities)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
+        let storage: any DurableKeyValueStore
+        if let beforeAtomicReplace {
+            storage = FileKeyValueStore(fileURL: directory.appendingPathComponent("sync.plist"),
+                                        beforeAtomicReplace: beforeAtomicReplace)
+        } else {
+            storage = store ?? SyncPhaseStore()
+        }
         let sync = CloudKitSynchronizer(identifier: UUID().uuidString,
             containerIdentifier: "iCloud.test.phase-ownership", database: SyncPhaseDatabase(),
-            recordZoneID: zone, keyValueStore: store ?? SyncPhaseStore(),
+            recordZoneID: zone, keyValueStore: storage,
             accountIdentifierProvider: { await probe.accountIdentifier() }, accountStatusProvider: { await probe.accountStatus() },
             progressHandler: { probe.onProgress?($0) },
             changeFeed: transport, subscriptionStore: transport, zoneStore: transport,
@@ -1173,6 +1181,99 @@ extension SyncPhaseAttemptOwnershipTests {
             XCTAssertEqual(mutations, 0)
             successor.cancel()
             await successor.value
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testFileStoreRetriesUnpublishedDeadlineBeforeNextFetch() async throws {
+        var fail = false
+        try await withFixture(beforeAtomicReplace: {
+            if fail { throw POSIXError(.ENOSPC) }
+        }) { sync, _, _, transport in
+            let context = try XCTUnwrap(sync.activeRunContext)
+            let deadline = Date().addingTimeInterval(137)
+            let file = try XCTUnwrap(sync.keyValueStore as? FileKeyValueStore)
+            fail = true
+            sync.persistTransientRetryState(context: context, notBefore: deadline, consecutiveFailures: 1)
+            XCTAssertNotNil(file.lastPersistenceError)
+            fail = false
+            XCTAssertNil(try file.durableObject(forKey: sync.durableStateKey("TransientRetryState.v2")))
+            sync.beginSynchronization()
+            let worker = try XCTUnwrap(sync.synchronizationTask)
+            let watchdog = ProcessInfo.processInfo.systemUptime + 3
+            while sync.retrySleepUntil == nil, sync.syncing,
+                  ProcessInfo.processInfo.systemUptime < watchdog {
+                await Task.yield()
+            }
+            XCTAssertEqual(sync.retrySleepUntil, deadline)
+            XCTAssertEqual(sync._test_persistedTransientRetryNotBefore(
+                accountScopeIdentifier: context.accountScopeIdentifier
+            ), deadline)
+            let fetches = await transport.databaseFetchCount
+            XCTAssertEqual(fetches, 0)
+            worker.cancel()
+            await worker.value
+            fail = true
+            sync.clearPersistedTransientRetryState()
+            fail = false
+            XCTAssertNoThrow(try file.validateDurability())
+            sync.clearPersistedTransientRetryState()
+            XCTAssertNil(try file.durableObject(forKey: sync.durableStateKey("TransientRetryState.v2")))
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testUnpublishedCursorCanReplayButUnrelatedFailureStillBlocks() async throws {
+        var fail = false
+        try await withFixture(beforeAtomicReplace: {
+            if fail { throw POSIXError(.ENOSPC) }
+        }) { sync, _, _, _ in
+            let file = try XCTUnwrap(sync.keyValueStore as? FileKeyValueStore)
+            let old = DatabaseChangeCursor(serializedData: Data("old".utf8))
+            let new = DatabaseChangeCursor(serializedData: Data("new".utf8))
+            try sync.persistDatabaseToken(old)
+            fail = true
+            XCTAssertThrowsError(try sync.persistDatabaseToken(new))
+            fail = false
+            try file.validateDurability()
+            XCTAssertEqual(try sync.readStoredDatabaseTokenDurably(), old)
+            try sync.persistDatabaseToken(new)
+            XCTAssertEqual(try sync.readStoredDatabaseTokenDurably(), new)
+            fail = true
+            XCTAssertThrowsError(try file.setDurably(value: "intent", forKey: "recovery"))
+            fail = false
+            try sync.persistDatabaseToken(old)
+            XCTAssertThrowsError(try file.validateDurability())
+            XCTAssertThrowsError(try sync.readStoredDatabaseTokenDurably())
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testWrongTypedDatabaseCursorRequestsRecoveryBeforeFetching() async throws {
+        try await withFixture(beforeAtomicReplace: {}) { sync, _, probe, transport in
+            let file = try XCTUnwrap(sync.keyValueStore as? FileKeyValueStore)
+            let key = sync.durableStateKey("QSDatabaseServerChangeTokenKey")
+            XCTAssertNil(try sync.readStoredDatabaseTokenDurably())
+            try file.setDurably(value: "not cursor data", forKey: key)
+            XCTAssertThrowsError(try sync.readStoredDatabaseTokenDurably()) { error in
+                XCTAssertEqual(error as? CloudKitChangeFeedError, .corruptCursor)
+            }
+            sync.syncing = true
+            sync.consecutiveTokenRecoveryRetries = 3
+            await sync.performSynchronization()
+            let fetches = await transport.databaseFetchCount
+            XCTAssertEqual(fetches, 0)
+            XCTAssertNil(try file.durableObject(forKey: key))
+            XCTAssertEqual(probe.savedTokens.count, 1)
+            if let saved = probe.savedTokens.first { XCTAssertNil(saved) }
+            let plist = try PropertyListSerialization.propertyList(
+                from: Data(contentsOf: file.fileURL), options: [], format: nil
+            ) as? [String: Any]
+            XCTAssertTrue(try XCTUnwrap(plist).values.contains { value in
+                guard let state = value as? [String: Any] else { return false }
+                return state["mode"] as? String == ChangeFeedResetMode.serverReconciliation.rawValue
+                    && state["phase"] as? String == "requested"
+            })
         }
     }
 
