@@ -96,11 +96,11 @@ extension RealmSwiftAdapter {
                     )
                     let expectedRecordName = "\(expectedEntityType).\(targetIdentifier)"
                     if let recordName = newValue as? String {
-                        return recordName != expectedRecordName
+                        return !BigSyncStringIdentity.equal(recordName, expectedRecordName)
                     }
                     if let reference = newValue as? CKRecord.Reference {
                         return reference.recordID.zoneID != zoneID
-                            || reference.recordID.recordName != expectedRecordName
+                            || !BigSyncStringIdentity.equal(reference.recordID.recordName, expectedRecordName)
                     }
                     return true
                 }
@@ -119,7 +119,7 @@ extension RealmSwiftAdapter {
                     }
 
                     if let existingValue = existingValue as? String {
-                        return existingValue != newObjectIdentifier
+                        return !BigSyncStringIdentity.equal(existingValue, newObjectIdentifier)
                     }
                 } else if let newValue = newValue as? CKAsset {
                     if let fileURL = newValue.fileURL,
@@ -144,7 +144,7 @@ extension RealmSwiftAdapter {
                                     ?? linkedObject.objectSchema.primaryKeyProperty!.name
                                 return "\(expectedEntityType).\(Self.getTargetObjectStringIdentifier(for: linkedObject, usingPrimaryKey: primaryKey))"
                             }
-                        return Set(newValue) != Set(existingRecordNames)
+                        return !BigSyncStringIdentity.unorderedValuesEqual(newValue, existingRecordNames)
                     case .int:
                         guard let newValue = newValue as? [Int], let existingValue = existingValue as? RealmSwift.MutableSet<Int> else { return true }
                         return Set(newValue) != Set(existingValue)
@@ -192,7 +192,7 @@ extension RealmSwiftAdapter {
                                     ?? linkedObject.objectSchema.primaryKeyProperty!.name
                                 return "\(expectedEntityType).\(Self.getTargetObjectStringIdentifier(for: linkedObject, usingPrimaryKey: primaryKey))"
                             }
-                        return newValue != existingRecordNames
+                        return !BigSyncStringIdentity.orderedValuesEqual(newValue, existingRecordNames)
                     case .int:
                         guard let newValue = newValue as? [Int], let existingValue = existingValue as? RealmSwift.List<Int> else { return true }
                         return newValue != Array(existingValue)

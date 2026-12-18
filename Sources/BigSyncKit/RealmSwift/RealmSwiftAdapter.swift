@@ -4892,9 +4892,21 @@ public final class RealmSwiftAdapter:
         guard self.realmProvider === realmProvider else { throw CancellationError() }
         guard let persistenceRealm = realmProvider.persistenceRealm else { return false }
 
+        // Realm string primary keys are byte-exact. Swift String equality
+        // would group distinct parents or retire a replacement child intent.
         struct RelationshipGroupKey: Hashable, Sendable {
             let syncedEntityID: String
             let relationshipName: String
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.relationshipName == rhs.relationshipName
+                    && BigSyncStringIdentity.equal(lhs.syncedEntityID, rhs.syncedEntityID)
+            }
+
+            func hash(into hasher: inout Hasher) {
+                hasher.combine(relationshipName)
+                hasher.combine(Data(syncedEntityID.utf8))
+            }
         }
 
         struct RelationshipElement: Equatable, Sendable {
@@ -4903,6 +4915,21 @@ public final class RealmSwiftAdapter:
             let sourceRecordChangeTag: String?
             let expectedModifiedAt: Date?
             let expectedExplicitlyModifiedAt: Date?
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                func matches(_ a: String?, _ b: String?) -> Bool {
+                    switch (a, b) {
+                    case let (.some(a), .some(b)): return BigSyncStringIdentity.equal(a, b)
+                    case (.none, .none): return true
+                    default: return false
+                    }
+                }
+                return lhs.position == rhs.position
+                    && matches(lhs.targetIdentifier, rhs.targetIdentifier)
+                    && matches(lhs.sourceRecordChangeTag, rhs.sourceRecordChangeTag)
+                    && lhs.expectedModifiedAt == rhs.expectedModifiedAt
+                    && lhs.expectedExplicitlyModifiedAt == rhs.expectedExplicitlyModifiedAt
+            }
         }
 
         struct RelationshipGroup: Sendable {
@@ -5037,6 +5064,7 @@ public final class RealmSwiftAdapter:
 
             enum RelationshipApplicationOutcome {
                 case applied
+                case unchanged
                 case stale
                 case superseded
                 case missingObject
@@ -5108,9 +5136,11 @@ public final class RealmSwiftAdapter:
                     applicationOutcome = .stale
                     return
                 }
+                let targetIdentifiers = group.targetIdentifiers
                 var targetObjects = [Object]()
-                targetObjects.reserveCapacity(group.targetIdentifiers.count)
-                for targetIdentifier in group.targetIdentifiers {
+                targetObjects.reserveCapacity(targetIdentifiers.count)
+                for targetIdentifier in targetIdentifiers {
+                    try Task.checkCancellation()
                     guard let parsedIdentifier = getObjectIdentifier(
                         stringObjectId: targetIdentifier,
                         entityType: className
@@ -5133,6 +5163,16 @@ public final class RealmSwiftAdapter:
                         applicationOutcome = .unsupportedCollectionBridge
                         return
                     }
+                    // Tracking cleanup may have been interrupted after the
+                    // previous target write committed. Consume the same intent
+                    // without rewriting the links or reporting a second change.
+                    if array.count == targetObjects.count,
+                       targetObjects.enumerated().allSatisfy({ index, target in
+                           (collection._rlmCollection[UInt(index)] as? Object)?.isSameObject(as: target) == true
+                       }) {
+                        applicationOutcome = .unchanged
+                        return
+                    }
                     array.removeAllObjects()
                     for targetObject in targetObjects {
                         array.add(targetObject)
@@ -5147,15 +5187,28 @@ public final class RealmSwiftAdapter:
                         applicationOutcome = .unsupportedCollectionBridge
                         return
                     }
+                    if set.count <= targetObjects.count,
+                       set.count == Set(targetIdentifiers.map { Data($0.utf8) }).count,
+                       targetObjects.allSatisfy({ set.contains($0) }) {
+                        applicationOutcome = .unchanged
+                        return
+                    }
                     set.removeAllObjects()
                     for targetObject in targetObjects {
                         set.add(targetObject)
                     }
                 } else {
-                    originObject.setValue(
-                        targetObjects.first,
-                        forKey: group.key.relationshipName
-                    )
+                    let current = originObject[group.key.relationshipName] as? Object
+                    if let next = targetObjects.first {
+                        if current?.isSameObject(as: next) == true {
+                            applicationOutcome = .unchanged
+                            return
+                        }
+                    } else if current == nil {
+                        applicationOutcome = .unchanged
+                        return
+                    }
+                    originObject.setValue(targetObjects.first, forKey: group.key.relationshipName)
                 }
                 // Realm KVO can synchronously reenter the adapter during
                 // assignment. Reject a retired owner before this write commits.
