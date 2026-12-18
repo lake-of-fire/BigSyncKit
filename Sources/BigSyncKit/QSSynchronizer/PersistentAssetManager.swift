@@ -28,7 +28,7 @@ class PersistentAssetManager {
     private var resolvedAssetDirectory: URL?
     private let cacheQueue = DispatchQueue(label: "PersistentAssetManager.Cache")
     
-    private func assetDirectoryLocked() -> URL {
+    private func assetDirectoryLocked() throws -> URL {
         if let resolvedAssetDirectory {
             return resolvedAssetDirectory
         }
@@ -39,9 +39,7 @@ class PersistentAssetManager {
         var directoryURL = (rootDirectoryURL ?? defaultRootURL)
             .appendingPathComponent(identifier)
         
-        if !FileManager.default.fileExists(atPath: directoryURL.path) {
-            try? FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: nil)
-        }
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
         try? directoryURL.setResourceValues(resourceValues)
@@ -62,8 +60,13 @@ class PersistentAssetManager {
 
             let unique = ProcessInfo.processInfo.globallyUniqueString
             let fileName = "\(Self.fileNamePrefix(forRecordID: recordID))_\(unique)"
-            var url = assetDirectoryLocked().appendingPathComponent(fileName)
-            try data.write(to: url, options: .atomicWrite)
+            var url = try assetDirectoryLocked().appendingPathComponent(fileName)
+            do {
+                try data.write(to: url, options: .atomicWrite)
+            } catch {
+                resolvedAssetDirectory = nil
+                throw error
+            }
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? url.setResourceValues(values)
@@ -88,7 +91,10 @@ class PersistentAssetManager {
     /// record causes unbounded growth during repeated offline edits.
     func clearAssetFiles() {
         cacheQueue.sync {
-            let directoryURL = assetDirectoryLocked()
+            guard let directoryURL = try? assetDirectoryLocked() else {
+                cachedAssets.removeAll()
+                return
+            }
             // Foundation directory enumeration can route through CoreServices and
             // block while resolving unrelated mounted volumes. These directories
             // contain only flat files owned by this manager, so POSIX enumeration

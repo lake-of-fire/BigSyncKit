@@ -228,6 +228,34 @@ final class SubscriptionCacheRevalidationTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testOwnedSubscriptionsWithRecordTypeFiltersAreRepaired() async throws {
+        let (sync, services) = fixture()
+        let zone = sync.recordZoneID
+        try await sync.subscribeForChangesInDatabase()
+        try await sync.subscribeForChanges(in: zone)
+        let databaseID = try XCTUnwrap(sync.subscriptionIDForDatabaseSubscription())
+        let zoneID = try XCTUnwrap(sync.subscriptionID(forRecordZoneID: zone))
+        let info = CKSubscription.NotificationInfo()
+        info.shouldSendContentAvailable = true
+        let databaseSubscription = CKDatabaseSubscription(subscriptionID: databaseID)
+        databaseSubscription.notificationInfo = info
+        databaseSubscription.recordType = "Bookmark"
+        let zoneSubscription = CKRecordZoneSubscription(zoneID: zone, subscriptionID: zoneID)
+        zoneSubscription.notificationInfo = info
+        zoneSubscription.recordType = "Bookmark"
+        await services.replaceSubscription(databaseSubscription)
+        await services.replaceSubscription(zoneSubscription)
+        try await sync.subscribeForChangesInDatabase()
+        try await sync.subscribeForChanges(in: zone)
+        let saves = await services.saveCount
+        XCTAssertEqual(saves, 4)
+        let database = try await services.subscription(withID: databaseID)
+        let recordZone = try await services.subscription(withID: zoneID)
+        XCTAssertNil(try XCTUnwrap(database as? CKDatabaseSubscription).recordType)
+        XCTAssertNil(try XCTUnwrap(recordZone as? CKRecordZoneSubscription).recordType)
+    }
+
+    @BigSyncBackgroundActor
     func testCachedZoneIDRecreatesMissingServerSubscription() async throws {
         let (synchronizer, services) = fixture()
         let zoneID = synchronizer.recordZoneID

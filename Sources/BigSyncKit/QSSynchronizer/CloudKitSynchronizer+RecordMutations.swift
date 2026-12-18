@@ -494,9 +494,8 @@ extension CloudKitSynchronizer {
                 if !observations.isEmpty {
                     let outcomes: [InboundLiveResult]
                     do {
-                        for candidate in uncertain where observations.contains(where: {
-                            $0.recordID == candidate.record.recordID
-                        }) {
+                        let observedIDs = Set(observations.map(\.recordID))
+                        for candidate in uncertain where observedIDs.contains(candidate.record.recordID) {
                             try retryBudget.register(.init(recordID: candidate.record.recordID,
                                 generation: candidate.generation),
                                 maximumPerGeneration: Self.maximumHandledRecordRetries,
@@ -507,7 +506,11 @@ extension CloudKitSynchronizer {
                         try validateInboundLiveResults(outcomes, records: observations)
                         try checkSynchronizationAttempt(attemptID)
                         if let context = activeRunContext { try checkRunContext(context) }
-                        try await adapter.persistImportedChanges()
+                        let appliedRelationship = try await persistImportedChanges(for: adapter)
+                        try checkSynchronizationAttempt(attemptID)
+                        if appliedRelationship || InboundProcessingOutcomes(liveResults: outcomes).appliedModelChanges {
+                            synchronizationDrainDidApplyModelChanges = true
+                        }
                         try checkSynchronizationAttempt(attemptID)
                         if let context = activeRunContext { try checkRunContext(context) }
                         try await adapter.didFinishImport()
@@ -769,7 +772,11 @@ extension CloudKitSynchronizer {
                     for: attemptID, preserving: unresolvedFailures
                 )
                 do {
-                    try await adapter.persistImportedChanges()
+                    let appliedRelationship = try await persistImportedChanges(for: adapter)
+                    try checkSynchronizationAttempt(attemptID)
+                    if appliedRelationship || InboundProcessingOutcomes(liveResults: results).appliedModelChanges {
+                        synchronizationDrainDidApplyModelChanges = true
+                    }
                 } catch {
                     try Task.checkCancellation()
                     try checkSynchronizationAttempt(attemptID)

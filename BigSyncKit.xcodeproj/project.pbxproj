@@ -24,6 +24,7 @@
 		3002AA2B9D8B010AB640136E /* WorkerReviewReconciliationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 285AB6775BCEB9CC6CF79FF0 /* WorkerReviewReconciliationTests.swift */; };
 		316D9A9305E452F821839289 /* SyncedEntityState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5900E8EA44C1DBD7E8733C77 /* SyncedEntityState.swift */; };
 		321963E53133632A9C35A162 /* RealmSwiftAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7461825A00D368BA1B328E9 /* RealmSwiftAdapter.swift */; };
+		40CC02830CEFA1113C96B1C0 /* RealmSwiftAdapter+Comparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30836949CE5F13665B052CB /* RealmSwiftAdapter+Comparison.swift */; };
 		334155ECC742E1C968DF7A7E /* PersistentAssetManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F411F5A4643CA9FDD6AD95B5 /* PersistentAssetManager.swift */; };
 		3503CF8AFB06176CB97F1DC3 /* BigSyncRecordIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C6D064F983DCAD34EAB1D7A /* BigSyncRecordIdentity.swift */; };
 		35D8AA83372F3AE55EE740F8 /* libRealmSwiftGaps.a in Frameworks */ = {isa = PBXBuildFile; fileRef = F1B215E4FDB5FE4BF55E7C7D /* libRealmSwiftGaps.a */; };
@@ -318,6 +319,7 @@
 		C2FE70B3276CAA208E8647D2 /* SyncStaleBaseReproductionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStaleBaseReproductionTests.swift; sourceTree = "<group>"; };
 		C71A7BAF73963646994D4CFC /* BigSyncRecordEvidenceInspection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncRecordEvidenceInspection.swift; sourceTree = "<group>"; };
 		C7461825A00D368BA1B328E9 /* RealmSwiftAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealmSwiftAdapter.swift; sourceTree = "<group>"; };
+		D30836949CE5F13665B052CB /* RealmSwiftAdapter+Comparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RealmSwiftAdapter+Comparison.swift"; sourceTree = "<group>"; };
 		CD495927486A1B40B2B8DBA3 /* DefaultRealmSwiftAdapterProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DefaultRealmSwiftAdapterProvider.swift; sourceTree = "<group>"; };
 		CEBC1E9D00806ECF10EA6685 /* BigSyncServerRecordEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BigSyncServerRecordEvidence.swift; sourceTree = "<group>"; };
 		CEFA76DF2859126D762A60B4 /* SyncEpochBundleReproductionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEpochBundleReproductionTests.swift; sourceTree = "<group>"; };
@@ -581,6 +583,7 @@
 				73F4DCFDFCE608B084E2B80B /* PendingRelationship.swift */,
 				58CDB4D39314DDAFE352E728 /* QSCloudKitSynchronizer+RealmSwift.swift */,
 				C7461825A00D368BA1B328E9 /* RealmSwiftAdapter.swift */,
+				D30836949CE5F13665B052CB /* RealmSwiftAdapter+Comparison.swift */,
 				9871614820D729F0CB2D9925 /* RebuildProvenance.swift */,
 				F505BB8B89E2E9BF10241774 /* ServerToken.swift */,
 				EB1193B4C901E7AA060A4AE9 /* SyncedEntity.swift */,
@@ -794,6 +797,7 @@
 				02D03BE92F26412C61A3BB31 /* PendingRelationship.swift in Sources */,
 				9A1BF58FA7646A413503C6AC /* QSCloudKitSynchronizer+RealmSwift.swift in Sources */,
 				321963E53133632A9C35A162 /* RealmSwiftAdapter.swift in Sources */,
+				40CC02830CEFA1113C96B1C0 /* RealmSwiftAdapter+Comparison.swift in Sources */,
 				2903950443D1BBCFD05BCB1B /* RebuildProvenance.swift in Sources */,
 				88A374E034B19339A140C999 /* ServerToken.swift in Sources */,
 				0052B5D9D5CC3BF0CDFFC0B9 /* SyncedEntity.swift in Sources */,

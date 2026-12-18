@@ -7,6 +7,7 @@ import RealmSwift
 /// cache a live registration, journal identity, account or write authority.
 final class BigSyncRealmConfiguration: Sendable {
     let identity: String
+    let schemaNames: Set<String>
     let hasExplicitTypes: Bool
     let hasRecordBaselines: Bool
     let hasCompleteEvidence: Bool
@@ -21,6 +22,7 @@ final class BigSyncRealmConfiguration: Sendable {
         identity = BigSyncMutationTrackingRegistry.identity(for: configuration)
         readOnly = configuration.readOnly
         let names = Set(realm.schema.objectSchema.map(\.className))
+        schemaNames = names
         let explicitTypes = configuration.objectTypes
         hasExplicitTypes = explicitTypes != nil
         hasSubmissions = names.contains(BigSyncRecordSubmission.className())

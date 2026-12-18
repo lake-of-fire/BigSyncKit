@@ -177,8 +177,6 @@ struct BigSyncPendingMutationSnapshot: Sendable {
     let accountScopeIdentifier: String?
     let replicaBindingGenerationIdentifier: String?
     let generation: String
-    let changedAt: Date
-    let isDeletion: Bool
 }
 
 enum BigSyncMutationTrackingRegistry {

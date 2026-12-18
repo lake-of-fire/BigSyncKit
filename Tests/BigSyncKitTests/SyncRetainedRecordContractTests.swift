@@ -334,6 +334,20 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testIdenticalContractReplayAdvancesEvidenceWithoutReportingNewData() async throws {
+        let (adapter, realm) = try await fixture()
+        let incoming = record(adapter)
+        let inserted = try await deliver([incoming], to: adapter)
+        XCTAssertTrue(InboundProcessingOutcomes(liveResults: inserted).appliedModelChanges)
+        let replay = try await deliver([incoming], to: adapter)
+        XCTAssertFalse(InboundProcessingOutcomes(liveResults: replay).appliedModelChanges)
+        XCTAssertEqual(try value(realm).title, "original")
+        let edited = try await deliver([record(adapter, title: "edited", time: 20)], to: adapter)
+        XCTAssertTrue(InboundProcessingOutcomes(liveResults: edited).appliedModelChanges)
+        XCTAssertEqual(try value(realm).title, "edited")
+    }
+
+    @BigSyncBackgroundActor
     func testReceivedClearThenReopenCanEachReachQuietState() async throws {
         let (adapter, realm) = try await fixture()
         let first = try BigSyncLifetimeID.next(after: "E0", nonce: nonce)
@@ -1909,6 +1923,42 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
 #endif
+
+    @BigSyncBackgroundActor
+    func testPlainRowsDoNotSplitContractStagingWindow() async throws {
+        let (adapter, realm) = try await fixture()
+        try realm.write {
+            for index in 0..<6 {
+                let contract = RetainedContractRow()
+                contract.id = "contract-\(index)"
+                let plain = UnadoptedContractRow()
+                plain.id = "plain-\(index)"
+                realm.add(contract)
+                contract.refreshChangeMetadata(explicitlyModified: true)
+                realm.add(plain)
+                plain.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        // Journal discovery may group types. Interleave explicitly so this
+        // exercises the same staging window on every Realm version.
+        let selected = try await adapter.preparedRecordsToUpload(limit: 12, restrictedToEntityType: nil)
+        let contracts = selected.filter { $0.record.recordType == RetainedContractRow.className() }
+        let plain = selected.filter { $0.record.recordType == UnadoptedContractRow.className() }
+        XCTAssertEqual(contracts.count, 6)
+        XCTAssertEqual(plain.count, 6)
+        let mixed = zip(contracts, plain).flatMap { [$0.0, $0.1] }
+#if DEBUG
+        adapter._testUploadStagingWrites = 0
+#endif
+        let staged = try await adapter.stageUploadWindow(mixed, rejections: .init(),
+            existingSlotsOnly: false, validateOwner: {})
+        XCTAssertEqual(staged.map(\.record.recordID), mixed.map(\.record.recordID))
+#if DEBUG
+        XCTAssertEqual(adapter._testUploadStagingWrites, 1)
+#endif
+        XCTAssertNoThrow(try adapter.validateCurrentUploadTargets(staged))
+    }
 
     @BigSyncBackgroundActor
     func testBoundedUploadWindowsAndStableConfiguration() async throws {
