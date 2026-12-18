@@ -111,7 +111,8 @@ extension RealmSwiftAdapter {
     /// can hash its exact candidate without bridging the managed blob again.
     func validatedSubmission(
         _ submitted: BigSyncRecordSubmission, recordID: CKRecord.ID,
-        type: Object.Type, context: BigSyncRecordRebaseContext, materializeAssets: Bool
+        type: Object.Type, context: BigSyncRecordRebaseContext, materializeAssets: Bool,
+        assetWindow: PersistentAssetManager.PreparationWindow? = nil
     ) throws -> (record: CKRecord, fields: [String: Data], payload: Data) {
         guard !submitted.isInvalidated, submitted.namespace.utf8.elementsEqual(context.namespace.utf8),
               submitted.id == BigSyncRecordPayload.identity([context.namespace, recordID.recordName]),
@@ -133,7 +134,7 @@ extension RealmSwiftAdapter {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }
         let record = try BigSyncRecordPayload.decode(payload,
-            assetManager: materializeAssets ? persistentAssetManager : nil)
+            assetManager: materializeAssets ? persistentAssetManager : nil, assetWindow: assetWindow)
         guard record.recordID == recordID else {
             throw BigSyncRecordRebaseError.inconsistentReceipt(recordID.recordName)
         }

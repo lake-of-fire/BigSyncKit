@@ -551,6 +551,18 @@ public final class RealmSwiftAdapter:
         )
     }()
     private let assetDirectoryURL: URL?
+    @BigSyncBackgroundActor
+    private var assetCleanupGeneration: UInt64 = 0
+    @BigSyncBackgroundActor
+    private var activeUploadBatches = 0
+
+    // A lookup, account check or modify operation may suspend with live
+    // CKAsset URLs. A nested import is not terminal for those consumers.
+    @BigSyncBackgroundActor
+    func beginUploadBatchUse() { activeUploadBatches += 1 }
+
+    @BigSyncBackgroundActor
+    func endUploadBatchUse() { activeUploadBatches -= 1 }
 
     var realmProvider: RealmProvider?
 
@@ -948,6 +960,7 @@ public final class RealmSwiftAdapter:
             observedJournalRecordNames.removeAll(keepingCapacity: false)
             hasChanges = false
             hasChangesCount = 0
+            assetCleanupGeneration &+= 1
             persistentAssetManager.clearAssetFiles()
         }
 
@@ -6452,7 +6465,14 @@ public final class RealmSwiftAdapter:
         } else {
             results = allResults.where { $0.state == state.rawValue }
         }
-        let validateOwner = preparationOwnerValidator()
+        let validatePreparation = preparationOwnerValidator()
+        let assetGeneration = assetCleanupGeneration
+        // The staging writer invokes this again after acquiring Realm's lock,
+        // before the evidence encoder can read retired asset paths.
+        let validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void = {
+            try validatePreparation()
+            guard self.assetCleanupGeneration == assetGeneration else { throw CancellationError() }
+        }
         var resultArray = [PreparedRecordUpload]()
         let rejections = BigSyncEvidenceBudget.SubmissionRejections()
 #if DEBUG
@@ -6463,12 +6483,12 @@ public final class RealmSwiftAdapter:
         var rejected = false
         let count = results.count
 
-        func flush() async throws {
+        func flush(_ assetWindow: PersistentAssetManager.PreparationWindow) async throws {
             guard !window.isEmpty else { return }
             try validateOwner()
             do {
                 let staged = try await stageUploadWindow(window, rejections: rejections,
-                    existingSlotsOnly: blockedType != nil, validateOwner: validateOwner)
+                    existingSlotsOnly: blockedType != nil, assetWindow: assetWindow, validateOwner: validateOwner)
                 resultArray.append(contentsOf: staged)
                 if staged.count < window.count { rejected = true }
             } catch BigSyncRecordContractError.evidenceCapacityExceeded {
@@ -6484,23 +6504,42 @@ public final class RealmSwiftAdapter:
             var offset = 0
             while offset < count && resultArray.count < limit {
                 try validateOwner()
+                let firstResult = resultArray.count
+                let assetWindow = PersistentAssetManager.PreparationWindow()
+                defer {
+                    // Also runs for all-hint misses, rollback and cancellation.
+                    if assetWindow.hasClaims {
+                        // An uncertain save replays the archived generation. Its
+                        // file may differ from the current row's for the same ID.
+                        var kept = Set<String>()
+                        for item in resultArray[firstResult...] {
+                            for key in item.record.allKeys() {
+                                if let url = (item.record[key] as? CKAsset)?.fileURL {
+                                    kept.insert(url.lastPathComponent)
+                                }
+                            }
+                        }
+                        persistentAssetManager.finish(assetWindow, keeping: kept)
+                    }
+                }
                 let end = offset + min(BigSyncUploadWindow.size, limit - resultArray.count, count - offset)
                 while offset < end {
                     let candidate = results[offset]
                     offset += 1
                     let name = candidate.identifier
                     if !quarantinedNames.contains(name), include(name) {
-                        try await appendUploadRecords(startingAt: candidate)
+                        try await appendUploadRecords(startingAt: candidate, assetWindow: assetWindow)
                         try validateOwner()
                     }
                 }
                 windowSnapshots.removeAll(keepingCapacity: true)
-                try await flush()
+                try await flush(assetWindow)
                 if rejected && !resultArray.isEmpty { break }
             }
         }
 
-        func appendUploadRecords(startingAt syncedEntity: SyncedEntity) async throws {
+        func appendUploadRecords(startingAt syncedEntity: SyncedEntity,
+                                 assetWindow: PersistentAssetManager.PreparationWindow) async throws {
             if let restrictedEntityType, syncedEntity.entityType != restrictedEntityType {
                 return
             }
@@ -6590,7 +6629,8 @@ public final class RealmSwiftAdapter:
             guard let record = try recordToUpload(
                 syncedEntity: syncedEntity,
                 isDummyRecord: isDummyRecord,
-                targetReadSnapshot: targetSnapshot
+                targetReadSnapshot: targetSnapshot,
+                assetWindow: assetWindow
             ) else {
                 // Missing-target recovery may advance the committed cut.
                 windowSnapshots.removeAll(keepingCapacity: true)
@@ -6688,7 +6728,8 @@ public final class RealmSwiftAdapter:
         isDummyRecord: Bool,
         targetZoneID: CKRecordZone.ID? = nil,
         includeAllProperties: Bool = false,
-        targetReadSnapshot: Realm? = nil
+        targetReadSnapshot: Realm? = nil,
+        assetWindow: PersistentAssetManager.PreparationWindow? = nil
     ) throws -> CKRecord? {
         try Self.validateCloudKitRecordName(syncedEntity.identifier)
         let record = if let targetZoneID {
@@ -6767,7 +6808,8 @@ public final class RealmSwiftAdapter:
                 }
             }
             return try BigSyncRecordPayload.record(from: object, recordID: record.recordID,
-                template: template, assetManager: forceDataTypeInsteadOfAsset ? nil : persistentAssetManager)
+                template: template, assetManager: forceDataTypeInsteadOfAsset ? nil : persistentAssetManager,
+                assetWindow: assetWindow)
         }
 
         let skippedKeys: Set<String>
@@ -6804,21 +6846,6 @@ public final class RealmSwiftAdapter:
                 )
             }
 
-            func relationshipRecordName(for target: Object, primaryKey: String) throws -> String {
-                guard let targetEntityType = property.objectClassName else {
-                    throw unsupportedProperty()
-                }
-                let targetIdentifier = Self.getTargetObjectStringIdentifier(
-                    for: target, usingPrimaryKey: primaryKey
-                )
-                guard !targetIdentifier.isEmpty else {
-                    throw unsupportedProperty()
-                }
-                let recordName = "\(targetEntityType).\(targetIdentifier)"
-                try Self.validateCloudKitRecordName(recordName)
-                return recordName
-            }
-
             //            if object.objectSchema.className == "HistoryRecord" && property.name == "content" && record.id == "6657C67E-95EC-479B-B5F5-9F7F44EAB1C5" {
             //                debugPrint(property)
             //            }
@@ -6842,44 +6869,30 @@ public final class RealmSwiftAdapter:
                 // authored collection. Delegates above retain their override.
                 guard property.type != .linkingObjects else { continue }
 
-                if property.type == PropertyType.object,
-                   !property.isArray, !property.isSet, !property.isMap {
-                    if let value = object[property.name] {
-                        guard let target = value as? Object,
-                              let targetPrimaryKey = type(of: target).primaryKey()
-                                ?? target.objectSchema.primaryKeyProperty?.name else {
+                if property.type == .object, !property.isMap {
+                    let value = object[property.name]
+                    if property.isArray || property.isSet {
+                        var names = [String]()
+                        let supported = try Self.visitRelationshipNames(value, property: property) { name in
+                            try Self.validateCloudKitRecordName(name)
+                            names.append(name)
+                            return true
+                        }
+                        guard supported else { throw unsupportedProperty() }
+                        record[property.name] = names.isEmpty ? nil : names as CKRecordValue
+                    } else if let value {
+                        guard let target = value as? Object, let type = property.objectClassName,
+                              let name = BigSyncRecordIdentity.rawRecordName(for: target, entityType: type) else {
                             throw unsupportedProperty()
                         }
-                        record[property.name] = try relationshipRecordName(
-                            for: target, primaryKey: targetPrimaryKey
-                        ) as CKRecordValue
+                        try Self.validateCloudKitRecordName(name)
+                        record[property.name] = name as CKRecordValue
                     } else {
                         record[property.name] = nil
                     }
                 } else if property.isSet {
                     let value = object[property.name]
                     switch property.type {
-                    case .object:
-                        /// We may get MutableSet<Cat> here
-                        /// The item cannot be casted as MutableSet<Object>
-                        /// It can be casted at a low-level type `SetBase`
-                        /// Updated -- see: https://github.com/caiyue1993/IceCream/pull/256#issuecomment-1034336992
-                        guard let set = value as? RLMSwiftCollectionBase else { throw unsupportedProperty() }
-                        var referenceArray = [String]()
-                        let wrappedSet = set._rlmCollection
-                        for index in 0..<wrappedSet.count {
-                            guard let object = wrappedSet[index] as? Object,
-                                  let targetPrimaryKey = (type(of: object).primaryKey() ?? object.objectSchema.primaryKeyProperty?.name) else {
-                                throw unsupportedProperty()
-                            }
-                            if (object as? SoftDeletable)?.isDeleted == true { continue }
-                            referenceArray.append(try relationshipRecordName(
-                                for: object, primaryKey: targetPrimaryKey
-                            ))
-                        }
-                        record[property.name] = referenceArray.isEmpty
-                            ? nil
-                            : referenceArray as CKRecordValue
                     case .int:
                         guard let set = value as? MutableSet<Int> else { throw unsupportedProperty() }
                         let array = Array(set)
@@ -6975,27 +6988,6 @@ public final class RealmSwiftAdapter:
                     // Array handling forked from IceCream: https://github.com/caiyue1993/IceCream/blob/b29dfe81e41cc929c8191c3266189a7070cb5bc5/IceCream/Classes/CKRecordConvertible.swift
                     let value = object[property.name]
                     switch property.type {
-                    case .object:
-                        /// We may get List<Cat> here
-                        /// The item cannot be casted as List<Object>
-                        /// It can be casted at a low-level type `ListBase`
-                        /// Updated -- see: https://github.com/caiyue1993/IceCream/pull/256#issuecomment-1034336992
-                        guard let list = value as? RLMSwiftCollectionBase else { throw unsupportedProperty() }
-                        var referenceArray = [String]()
-                        let wrappedArray = list._rlmCollection
-                        for index in 0..<wrappedArray.count {
-                            guard let object = wrappedArray[index] as? Object,
-                                  let targetPrimaryKey = (type(of: object).primaryKey() ?? object.objectSchema.primaryKeyProperty?.name) else {
-                                throw unsupportedProperty()
-                            }
-                            if (object as? SoftDeletable)?.isDeleted == true { continue }
-                            referenceArray.append(try relationshipRecordName(
-                                for: object, primaryKey: targetPrimaryKey
-                            ))
-                        }
-                        record[property.name] = referenceArray.isEmpty
-                            ? nil
-                            : referenceArray as CKRecordValue
                     case .int:
                         guard let list = value as? List<Int> else { throw unsupportedProperty() }
                         let array = Array(list)
@@ -9324,6 +9316,7 @@ public final class RealmSwiftAdapter:
             }
         }
 
+        let assetGeneration = assetCleanupGeneration
         var recordsArray = [PreparedRecordUpload]()
         let recordLimit = limit == 0 ? Int.max : limit
         var uploadingState = SyncedEntityState.new
@@ -9387,6 +9380,14 @@ public final class RealmSwiftAdapter:
                 if !retry.items.isEmpty { return retry }
             }
             return .init(items: [], blockedTypes: blockedTypes)
+        }
+        // A terminal import may have cleared files across a preparation await.
+        // Reject that selection before handing any stale paths to transport.
+        if assetGeneration != assetCleanupGeneration,
+           eligibleRecords.contains(where: { item in
+               item.record.allKeys().contains { item.record[$0] is CKAsset }
+           }) {
+            throw CancellationError()
         }
         return .init(items: try attachingRetainedDeletionQuarantineEvidence(to: eligibleRecords))
     }
@@ -9991,13 +9992,14 @@ public final class RealmSwiftAdapter:
         try validateOwner()
         progress("adapter-import-quarantine-completed")
         try validateOwner()
-        // didFinishImport is reached only after the operation that consumed
-        // prepared CKAssets is terminal. Realm data, not these files, owns any
-        // still-pending generation, so future retries can safely rematerialize
-        // their current values without retaining superseded offline versions.
+        // An overlapping import cannot retire another batch's live files.
+        // Leave them for the consuming operation's terminal import.
         progress("adapter-import-assets-started")
         try validateOwner()
-        persistentAssetManager.clearAssetFiles()
+        if activeUploadBatches == 0 {
+            assetCleanupGeneration &+= 1
+            persistentAssetManager.clearAssetFiles()
+        }
         progress("adapter-import-assets-completed")
         try validateOwner()
         progress("adapter-import-status-started")
@@ -12465,8 +12467,9 @@ extension RealmSwiftAdapter {
             else { continue }
             try validateConflictAuthority()
             let name = selected.name, typeName = selected.entity
-            let incoming = try selected.incomingRecord(zone: recordZoneID,
-                reviewedSnapshot: reviewedSnapshot, assetManager: persistentAssetManager)
+            // Keep the archived bytes inline, as for conflict review. An import
+            // can clear upload files while this decision waits for its writer.
+            let incoming = try selected.incomingRecord(zone: recordZoneID, reviewedSnapshot: reviewedSnapshot)
 #if DEBUG
             try await _testBeforeRecordConflictDecisionWrite?()
 #endif

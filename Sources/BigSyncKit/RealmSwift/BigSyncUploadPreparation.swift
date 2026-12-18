@@ -115,7 +115,7 @@ extension RealmSwiftAdapter {
     @BigSyncBackgroundActor
     func stageUploadWindow(
         _ window: [PreparedRecordUpload], rejections: BigSyncEvidenceBudget.SubmissionRejections,
-        existingSlotsOnly: Bool,
+        existingSlotsOnly: Bool, assetWindow: PersistentAssetManager.PreparationWindow? = nil,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) async throws -> [PreparedRecordUpload] {
         // Plain rows do not touch evidence and need not split a writer.
@@ -152,7 +152,8 @@ extension RealmSwiftAdapter {
             do {
                 let staged = try await stageContractGroup(group[...], context: proof.context,
                                                           in: realm, rejections: rejections,
-                                                          existingSlotsOnly: existingSlotsOnly, validateOwner: validateOwner)
+                                                          existingSlotsOnly: existingSlotsOnly,
+                                                          assetWindow: assetWindow, validateOwner: validateOwner)
                 for upload in staged {
                     guard let index = indices[upload.record.recordID] else {
                         throw BigSyncRecordRebaseError.inconsistentReceipt(upload.record.recordID.recordName)
@@ -176,7 +177,7 @@ extension RealmSwiftAdapter {
     private func stageContractGroup(
         _ items: ArraySlice<PreparedRecordUpload>, context: BigSyncRecordRebaseContext,
         in realm: Realm, rejections: BigSyncEvidenceBudget.SubmissionRejections,
-        existingSlotsOnly: Bool,
+        existingSlotsOnly: Bool, assetWindow: PersistentAssetManager.PreparationWindow?,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) async throws -> [PreparedRecordUpload] {
         try validateOwner()
@@ -198,7 +199,8 @@ extension RealmSwiftAdapter {
                 for item in items {
                     try validateOwner()
                     if let row = try prepareContractUpload(item, context: context, in: realm,
-                                                          existingSlotsOnly: existingSlotsOnly, validateOwner: validateOwner) {
+                                                          existingSlotsOnly: existingSlotsOnly,
+                                                          assetWindow: assetWindow, validateOwner: validateOwner) {
                         deferred.append(row)
                     }
                     try validateOwner()
@@ -240,7 +242,7 @@ extension RealmSwiftAdapter {
     @BigSyncBackgroundActor
     private func prepareContractUpload(
         _ item: PreparedRecordUpload, context: BigSyncRecordRebaseContext, in realm: Realm,
-        existingSlotsOnly: Bool,
+        existingSlotsOnly: Bool, assetWindow: PersistentAssetManager.PreparationWindow?,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) throws -> DeferredSubmission? {
         let record = item.record
@@ -330,7 +332,7 @@ extension RealmSwiftAdapter {
                 let candidate: (record: CKRecord, fields: [String: Data], payload: Data)
                 do {
                     candidate = try validatedSubmission(submitted, recordID: record.recordID, type: type,
-                        context: proof.context, materializeAssets: !supersededLiveNote)
+                        context: proof.context, materializeAssets: !supersededLiveNote, assetWindow: assetWindow)
                 } catch BigSyncRecordContractError.evidenceCapacityExceeded {
                     return nil
                 }

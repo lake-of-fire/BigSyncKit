@@ -10,6 +10,52 @@ extension RealmSwiftAdapter {
         !serverDifferencePropertyNames(record: record, object: object, firstOnly: true).isEmpty
     }
 
+    // Realm collections are invariant in their target type. Walk the backing
+    // collection once and apply the same soft-delete rule on upload and replay.
+    static func visitRelationshipNames(
+        _ value: Any?, property: Property, visit: (String) throws -> Bool
+    ) rethrows -> Bool {
+        guard let collection = (value as? RLMSwiftCollectionBase)?._rlmCollection,
+              let type = property.objectClassName else { return false }
+        for index in 0..<collection.count {
+            guard let target = collection[index] as? Object else { return false }
+            if (target as? SoftDeletable)?.isDeleted == true { continue }
+            guard let name = BigSyncRecordIdentity.rawRecordName(for: target, entityType: type),
+                  try visit(name) else { return false }
+        }
+        return true
+    }
+
+    private func relationshipCollectionMatches(
+        _ value: Any?, local: Any?, property: Property
+    ) -> Bool {
+        let names: [String]
+        if value == nil {
+            names = []
+        } else if let strings = value as? [String] {
+            names = strings
+        } else if let references = value as? [CKRecord.Reference] {
+            guard references.allSatisfy({ $0.recordID.zoneID == zoneID }) else { return false }
+            names = references.map { $0.recordID.recordName }
+        } else {
+            return false
+        }
+
+        // Matching complete names also checks the entity prefix and key spelling.
+        if property.isSet {
+            var remaining = Set(names.map { Data($0.utf8) })
+            return Self.visitRelationshipNames(local, property: property) {
+                remaining.remove(Data($0.utf8)) != nil
+            } && remaining.isEmpty
+        }
+        var index = 0
+        return Self.visitRelationshipNames(local, property: property) { name in
+            guard index < names.count, BigSyncStringIdentity.equal(name, names[index]) else { return false }
+            index += 1
+            return true
+        } && index == names.count
+    }
+
     func serverDifferencePropertyNames(
         record: CKRecord,
         object: Object,
@@ -30,8 +76,8 @@ extension RealmSwiftAdapter {
         for property in objectProperties where !skippedKeys.contains(property.name) {
             let key = property.name
 
-            // Skip the primary key
-            if key == primaryKey {
+            // Derived backlinks have no corresponding CloudKit field.
+            if key == primaryKey || property.type == .linkingObjects {
                 continue
             }
 
@@ -68,6 +114,10 @@ extension RealmSwiftAdapter {
                     return false
                 }
 
+                if property.type == .object, !property.isMap, property.isSet || property.isArray {
+                    return !relationshipCollectionMatches(newValue, local: existingValue, property: property)
+                }
+
                 // Handle one side being nil first
                 guard !(newValue == nil && existingValue == nil) else {
                     return false
@@ -87,14 +137,10 @@ extension RealmSwiftAdapter {
                    !property.isArray,
                    !property.isSet,
                    let expectedEntityType = property.objectClassName,
-                   let existingObject = existingValue as? Object,
-                   let primaryKey = type(of: existingObject).primaryKey()
-                    ?? existingObject.objectSchema.primaryKeyProperty?.name {
-                    let targetIdentifier = Self.getTargetObjectStringIdentifier(
-                        for: existingObject,
-                        usingPrimaryKey: primaryKey
-                    )
-                    let expectedRecordName = "\(expectedEntityType).\(targetIdentifier)"
+                   let existingObject = existingValue as? Object {
+                    guard let expectedRecordName = BigSyncRecordIdentity.rawRecordName(
+                        for: existingObject, entityType: expectedEntityType
+                    ) else { return true }
                     if let recordName = newValue as? String {
                         return !BigSyncStringIdentity.equal(recordName, expectedRecordName)
                     }
@@ -131,20 +177,6 @@ extension RealmSwiftAdapter {
 
                 if property.isSet {
                     switch property.type {
-                    case .object:
-                        guard let newValue = newValue as? [String],
-                              let existingValue = existingValue as? RLMSwiftCollectionBase,
-                              let expectedEntityType = property.objectClassName else {
-                            return true
-                        }
-                        let existingRecordNames = (0..<existingValue._rlmCollection.count)
-                            .compactMap { existingValue._rlmCollection[$0] as? Object }
-                            .map { linkedObject -> String in
-                                let primaryKey = type(of: linkedObject).primaryKey()
-                                    ?? linkedObject.objectSchema.primaryKeyProperty!.name
-                                return "\(expectedEntityType).\(Self.getTargetObjectStringIdentifier(for: linkedObject, usingPrimaryKey: primaryKey))"
-                            }
-                        return !BigSyncStringIdentity.unorderedValuesEqual(newValue, existingRecordNames)
                     case .int:
                         guard let newValue = newValue as? [Int], let existingValue = existingValue as? RealmSwift.MutableSet<Int> else { return true }
                         return Set(newValue) != Set(existingValue)
@@ -179,20 +211,6 @@ extension RealmSwiftAdapter {
                     }
                 } else if property.isArray {
                     switch property.type {
-                    case .object:
-                        guard let newValue = newValue as? [String],
-                              let existingValue = existingValue as? RLMSwiftCollectionBase,
-                              let expectedEntityType = property.objectClassName else {
-                            return true
-                        }
-                        let existingRecordNames = (0..<existingValue._rlmCollection.count)
-                            .compactMap { existingValue._rlmCollection[$0] as? Object }
-                            .map { linkedObject -> String in
-                                let primaryKey = type(of: linkedObject).primaryKey()
-                                    ?? linkedObject.objectSchema.primaryKeyProperty!.name
-                                return "\(expectedEntityType).\(Self.getTargetObjectStringIdentifier(for: linkedObject, usingPrimaryKey: primaryKey))"
-                            }
-                        return !BigSyncStringIdentity.orderedValuesEqual(newValue, existingRecordNames)
                     case .int:
                         guard let newValue = newValue as? [Int], let existingValue = existingValue as? RealmSwift.List<Int> else { return true }
                         return newValue != Array(existingValue)

@@ -167,7 +167,8 @@ struct BigSyncRecordPayload: Codable {
         return encoded
     }
 
-    static func decode(_ data: Data, assetManager: PersistentAssetManager? = nil) throws -> CKRecord {
+    static func decode(_ data: Data, assetManager: PersistentAssetManager? = nil,
+                       assetWindow: PersistentAssetManager.PreparationWindow? = nil) throws -> CKRecord {
         guard data.count <= BigSyncRecordEvidenceLimits.maximumRecordBytes else {
             throw BigSyncRecordContractError.evidenceCapacityExceeded
         }
@@ -179,7 +180,7 @@ struct BigSyncRecordPayload: Codable {
         for (key, bytes) in payload.assets {
             if let assetManager {
                 record[key] = CKAsset(fileURL: try assetManager.store(data: bytes,
-                    forRecordID: record.recordID.recordName, propertyName: key))
+                    forRecordID: record.recordID.recordName, propertyName: key, window: assetWindow))
             } else {
                 // The normal inbound decoder accepts inline Data for Data
                 // properties too. Read-only conflict previews need no files.
@@ -231,7 +232,8 @@ extension BigSyncRecordPayload {
     /// interpretation of Realm collections, UUIDs or encoded integer fields.
     static func record(
         from object: Object, recordID: CKRecord.ID, template: CKRecord? = nil,
-        assetManager: PersistentAssetManager? = nil
+        assetManager: PersistentAssetManager? = nil,
+        assetWindow: PersistentAssetManager.PreparationWindow? = nil
     ) throws -> CKRecord {
         let schema = object.objectSchema
         let record = template ?? CKRecord(recordType: schema.className, recordID: recordID)
@@ -316,7 +318,7 @@ extension BigSyncRecordPayload {
                     : NSNumber(value: number.int64Value)
             } else if property.type == .data, let bytes = value as? Data, let assetManager {
                 record[key] = CKAsset(fileURL: try assetManager.store(data: bytes,
-                    forRecordID: recordID.recordName, propertyName: key))
+                    forRecordID: recordID.recordName, propertyName: key, window: assetWindow))
             } else if let converted = value as? CKRecordValue {
                 record[key] = converted
             } else {

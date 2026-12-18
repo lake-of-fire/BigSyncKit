@@ -7,26 +7,33 @@ import RealmSwift
 /// tracking and CloudKit record IDs, but never creates tracking state.
 public enum BigSyncRecordIdentity {
     public static func recordName(for object: Object) -> String? {
-        guard let primaryKey = type(of: object).primaryKey()
-                ?? object.objectSchema.primaryKeyProperty?.name else {
+        guard !object.isInvalidated,
+              let name = rawRecordName(for: object, entityType: object.objectSchema.className) else {
             return nil
         }
-        let objectID = object[primaryKey]
-        let identifier: String
-        if let value = objectID as? String {
-            identifier = value
-        } else if let value = objectID as? CustomStringConvertible {
-            identifier = String(describing: value)
-        } else {
-            return nil
-        }
-        let recordName = object.objectSchema.className + "." + identifier
         do {
-            try RealmSwiftAdapter.validateCloudKitRecordName(recordName)
-            return recordName
+            try RealmSwiftAdapter.validateCloudKitRecordName(name)
+            return name
         } catch {
             return nil
         }
+    }
+
+    // Keep comparison byte-exact even for historical names that would fail
+    // current CloudKit upload validation.
+    static func rawRecordName(for object: Object, entityType: String) -> String? {
+        guard let key = type(of: object).primaryKey() ?? object.objectSchema.primaryKeyProperty?.name,
+              let value = object[key], !(value is NSNull) else { return nil }
+        let identifier: String
+        if let string = value as? String {
+            identifier = string
+        } else if let convertible = value as? CustomStringConvertible {
+            identifier = String(describing: convertible)
+        } else {
+            return nil
+        }
+        guard !identifier.isEmpty else { return nil }
+        return entityType + "." + identifier
     }
 }
 

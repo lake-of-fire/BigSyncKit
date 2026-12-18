@@ -136,8 +136,7 @@ enum BigSyncConflictReview {
             return (local, incoming)
         }
 
-        func incomingRecord(zone: CKRecordZone.ID, reviewedSnapshot: BigSyncRecordConflictSnapshot?,
-                            assetManager: PersistentAssetManager? = nil) throws -> CKRecord {
+        func incomingRecord(zone: CKRecordZone.ID, reviewedSnapshot: BigSyncRecordConflictSnapshot?) throws -> CKRecord {
             if let review = reviewedSnapshot {
                 // Preview validated both identities and their common zone.
                 // A digest of both unchanged archives plus the incoming zone
@@ -150,7 +149,7 @@ enum BigSyncConflictReview {
             } else {
                 _ = try checked(BigSyncRecordPayload.decode(localPayload), zone: zone)
             }
-            return try checked(BigSyncRecordPayload.decode(incomingPayload, assetManager: assetManager), zone: zone)
+            return try checked(BigSyncRecordPayload.decode(incomingPayload), zone: zone)
         }
 
         func matches(_ row: BigSyncRecordConflict) -> Bool {

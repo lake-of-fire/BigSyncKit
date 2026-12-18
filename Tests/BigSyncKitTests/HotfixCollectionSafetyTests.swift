@@ -87,10 +87,12 @@ private final class HotfixCollectionReviewUnsupported: Object,
     @Persisted var identifierSet: MutableSet<ObjectId>
     @Persisted var externalIdentifier = ObjectId.generate()
     @Persisted var unkeyedTarget: HotfixCollectionReviewUnkeyed?
+    @Persisted var unkeyedList: List<HotfixCollectionReviewUnkeyed>
+    @Persisted var unkeyedSet: MutableSet<HotfixCollectionReviewUnkeyed>
 
     static let candidateProperties: Set<String> = [
         "nullableStrings", "nullableIntegers", "objectIdentifiers",
-        "identifierSet", "externalIdentifier", "unkeyedTarget",
+        "identifierSet", "externalIdentifier", "unkeyedTarget", "unkeyedList", "unkeyedSet",
     ]
 
     func skipSyncingProperties() -> Set<String>? {
@@ -708,6 +710,8 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         object.objectIdentifiers.append(objectID)
         object.identifierSet.insert(objectID)
         object.unkeyedTarget = HotfixCollectionReviewUnkeyed()
+        object.unkeyedList.append(HotfixCollectionReviewUnkeyed())
+        object.unkeyedSet.insert(HotfixCollectionReviewUnkeyed())
         let authoredAt = Date(timeIntervalSinceReferenceDate: 30_000)
         try await fixture.target.asyncWrite {
             fixture.target.add(object)
@@ -771,6 +775,74 @@ final class HotfixCollectionSafetyTests: XCTestCase {
     func testUnsupportedScalarAndUnkeyedRelationshipCannotBeAcknowledged() async throws {
         try await assertUnsupportedUploadRetainsJournal("externalIdentifier")
         try await assertUnsupportedUploadRetainsJournal("unkeyedTarget")
+        try await assertUnsupportedUploadRetainsJournal("unkeyedList")
+        try await assertUnsupportedUploadRetainsJournal("unkeyedSet")
+    }
+
+    @BigSyncBackgroundActor
+    func testIdentityRejectsEmptyKeysAndInvalidatedObjects() async throws {
+        let fixture = try await fixture()
+        let row = HotfixCollectionReviewChild()
+        XCTAssertNil(BigSyncRecordIdentity.recordName(for: row))
+        row.id = "valid"
+        try fixture.target.write { fixture.target.add(row) }
+        XCTAssertEqual(BigSyncRecordIdentity.recordName(for: row), HotfixCollectionReviewChild.className() + ".valid")
+        try fixture.target.write { fixture.target.delete(row) }
+        XCTAssertNil(BigSyncRecordIdentity.recordName(for: row))
+    }
+
+    @BigSyncBackgroundActor
+    func testUnkeyedLinksCannotCompareEqualOrCrashAnAudit() async throws {
+        let fixture = try await fixture()
+        let parent = HotfixCollectionReviewUnsupported()
+        parent.id = "unkeyed"
+        let target = HotfixCollectionReviewUnkeyed()
+        parent.unkeyedList.append(target)
+        parent.unkeyedSet.insert(target)
+        let record = inboundRecord(type: HotfixCollectionReviewUnsupported.self, id: parent.id,
+                                   zone: fixture.adapter.recordZoneID)
+        for field in ["unkeyedList", "unkeyedSet"] {
+            parent.selectedProperty = field
+            record[field] = ["HotfixCollectionReviewUnkeyed.fake"] as CKRecordValue
+            XCTAssertTrue(fixture.adapter.serverDifferencePropertyNames(record: record, object: parent).contains(field))
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testLegacyReferencesRespectZoneOrderAndSetMembership() async throws {
+        let adapter = try await fixture().adapter
+        let parent = HotfixCollectionReviewSupported()
+        parent.id = "references"
+        let a = HotfixCollectionReviewChild()
+        a.id = "a"
+        let b = HotfixCollectionReviewChild()
+        b.id = "b"
+        parent.children.append(objectsIn: [a, b, a])
+        parent.relatedChildren.insert(a)
+        parent.relatedChildren.insert(b)
+        let record = inboundRecord(type: HotfixCollectionReviewSupported.self, id: parent.id,
+                                   zone: adapter.recordZoneID)
+        parent.createdAt = try XCTUnwrap(record["createdAt"] as? Date)
+        parent.modifiedAt = parent.createdAt
+        parent.explicitlyModifiedAt = parent.createdAt
+        func reference(_ child: HotfixCollectionReviewChild, zone: CKRecordZone.ID? = nil) -> CKRecord.Reference {
+            .init(recordID: .init(recordName: HotfixCollectionReviewChild.className() + "." + child.id,
+                                  zoneID: zone ?? adapter.recordZoneID), action: .none)
+        }
+        let first = reference(a)
+        let second = reference(b)
+        record["children"] = [first, second, first] as CKRecordValue
+        record["relatedChildren"] = [second, first, first] as CKRecordValue
+        XCTAssertEqual(adapter.serverDifferencePropertyNames(record: record, object: parent), [])
+        for changed in [[first, second], [first, first, second]] {
+            record["children"] = changed as CKRecordValue
+            XCTAssertEqual(adapter.serverDifferencePropertyNames(record: record, object: parent), ["children"])
+        }
+        let foreign = reference(a, zone: .init(zoneName: "foreign"))
+        record["children"] = [first, second, foreign] as CKRecordValue
+        record["relatedChildren"] = [second, foreign] as CKRecordValue
+        XCTAssertEqual(Set(adapter.serverDifferencePropertyNames(record: record, object: parent)),
+                       ["children", "relatedChildren"])
     }
 
     @BigSyncBackgroundActor
@@ -812,6 +884,8 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         XCTAssertEqual(uploadedParent["children"] as? [String], [childName, childName])
         XCTAssertEqual(uploadedParent["relatedChildren"] as? [String], [childName])
         XCTAssertNil(uploadedChild["parents"], "Derived backlinks must not block upload")
+        XCTAssertEqual(fixture.adapter.serverDifferencePropertyNames(record: uploadedParent, object: parent), [])
+        XCTAssertEqual(fixture.adapter.serverDifferencePropertyNames(record: uploadedChild, object: child), [])
         try await fixture.adapter.acknowledgeUploadedRecords(batch.records, from: batch)
         try await fixture.target.asyncWrite {
             parent.names.removeAll()
@@ -819,6 +893,9 @@ final class HotfixCollectionSafetyTests: XCTestCase {
             parent.urls.removeAll()
             parent.children.removeAll()
             parent.relatedChildren.removeAll()
+            parent.children.append(deletedChild)
+            parent.relatedChildren.insert(deletedChild)
+            parent.favoriteChild = deletedChild
             parent.refreshChangeMetadata(explicitlyModified: true)
         }
         try await fixture.adapter.didFinishImport()
@@ -826,6 +903,9 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         let clearedParent = try XCTUnwrap(cleared.records.first {
             $0.recordID.recordName == parentName
         })
+        XCTAssertEqual(clearedParent["favoriteChild"] as? String,
+                       HotfixCollectionReviewChild.className() + "." + deletedChild.id)
+        XCTAssertFalse(fixture.adapter.hasChanges(record: clearedParent, object: parent))
         for field in ["names", "scores", "urls", "children", "relatedChildren"] {
             XCTAssertNil(clearedParent[field])
         }

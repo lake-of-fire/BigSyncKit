@@ -424,6 +424,9 @@ extension CloudKitSynchronizer {
             }
             try checkSynchronizationAttempt(attemptID)
             guard !prepared.isEmpty else { return }
+            let assetOwner = adapter as? RealmSwiftAdapter
+            assetOwner?.beginUploadBatchUse()
+            defer { assetOwner?.endUploadBatchUse() }
             lastUploadPerformedMutations = true
             try validatePreparedMutationRecordIDs(
                 prepared.map { $0.record.recordID }, in: adapter.recordZoneID
