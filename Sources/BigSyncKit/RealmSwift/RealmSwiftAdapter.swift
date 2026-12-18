@@ -4353,13 +4353,10 @@ public final class RealmSwiftAdapter:
                 // spellings. The common assignment below checks cancellation.
                 recordValue = value
             case .bool:
-                let value = try requireArray(Bool.self, expected: "an array of booleans")
-                var set = Set<Bool>()
-                try value.forEach {
-                    try Task.checkCancellation()
-                    set.insert($0)
+                guard let booleans = BigSyncCloudKitBooleanCodec.decodeArray(value) else {
+                    throw malformed("an array of booleans")
                 }
-                recordValue = set
+                recordValue = booleans
             case .float:
                 let value = try requireArray(Float.self, expected: "an array of floats")
                 var set = Set<Float>()
@@ -4483,13 +4480,10 @@ public final class RealmSwiftAdapter:
                     recordValue = list
                 }
             case .bool:
-                let value = try requireArray(Bool.self, expected: "an array of booleans")
-                let list = List<Bool>()
-                for item in value {
-                    try Task.checkCancellation()
-                    list.append(item)
+                guard let booleans = BigSyncCloudKitBooleanCodec.decodeArray(value) else {
+                    throw malformed("an array of booleans")
                 }
-                recordValue = list
+                recordValue = booleans
             case .float:
                 let value = try requireArray(Float.self, expected: "an array of floats")
                 let list = List<Float>()
@@ -4608,7 +4602,11 @@ public final class RealmSwiftAdapter:
                 case .string:
                     valuesAreValid = result.values.allSatisfy { $0 is String }
                 case .bool:
-                    valuesAreValid = result.values.allSatisfy { $0 is Bool }
+                    guard let flags = BigSyncCloudKitBooleanCodec.decodeMap(result) else {
+                        throw malformed("a map of booleans")
+                    }
+                    result = flags
+                    valuesAreValid = true
                 case .float:
                     valuesAreValid = result.values.allSatisfy { $0 is Float }
                 case .double:
@@ -4733,7 +4731,12 @@ public final class RealmSwiftAdapter:
                 case .string:
                     isExpectedScalar = value is String
                 case .bool:
-                    isExpectedScalar = value is Bool
+                    guard let flag = BigSyncCloudKitBooleanCodec.decode(value) else {
+                        throw malformed("a boolean or integral zero or one")
+                    }
+                    try Task.checkCancellation()
+                    object.setValue(flag, forKey: key)
+                    return
                 case .float:
                     isExpectedScalar = value is Float
                 case .double:
