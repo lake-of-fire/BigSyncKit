@@ -61,9 +61,13 @@ private final class ResponseIdentityAdapter: NSObject, ModelAdapter, @unchecked 
         return .init(recordName: name, zoneID: zone)
     }
 
-    init(route: ResponseRoute, siblingFailure: Bool) {
+    init(route: ResponseRoute, siblingFailure: Bool, recoveryCount: Int? = nil) {
         self.route = route
-        pending = siblingFailure ? ["target", "success", "other"] : ["target", "success"]
+        if let recoveryCount {
+            pending = Set((0..<recoveryCount).map { "interrupted-\($0)" })
+        } else {
+            pending = siblingFailure ? ["target", "success", "other"] : ["target", "success"]
+        }
     }
     func cleanUp() async throws {}
     func resetSyncCaches() async throws {}
@@ -321,6 +325,7 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
     @BigSyncBackgroundActor
     private func run(_ route: ResponseRoute, _ alteration: ResponseAlteration, sibling: CKError? = nil,
                      expectedAccount: String = "identity-account",
+                     recoveryCount: Int? = nil,
                      acknowledgeFailure: Error? = nil, failsAccountAfterResult: Bool = false,
                      conflictRetryAfter: (any Sendable)? = nil,
                      repairUnderlyingError: Error? = nil,
@@ -333,7 +338,7 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
                      sizeLimit: ResponseSizeLimit? = nil,
                      respectsPreparationLimit: Bool = false,
                      inspectionProbe: ResponseErrorInspectionProbe? = nil) async throws -> (ResponseIdentityAdapter, ResponseIdentityTransport, ResponseAccountProbe, Error?) {
-        let adapter = ResponseIdentityAdapter(route: route, siblingFailure: sibling != nil)
+        let adapter = ResponseIdentityAdapter(route: route, siblingFailure: sibling != nil, recoveryCount: recoveryCount)
         adapter.acknowledgeFailure = acknowledgeFailure
         adapter.preparationAlteration = preparationAlteration
         adapter.requeueFailure = requeueFailure
@@ -356,6 +361,7 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
             accountIdentifierProvider: { try await account.identity() }, accountStatusProvider: { .available },
             changeFeed: transport, subscriptionStore: transport, zoneStore: transport, recordStore: transport,
             backupDetectionBaseURL: dir, logger: Logger(label: "ResponseIdentity"))
+        if recoveryCount != nil { sync.batchSize = 400 }
         sync.accountScopeAuthorityFence.clear() // Controlled fixture starts with validated authority.
         sync.activeRunContext = .init(attemptID: sync.synchronizationAttemptID,
             runID: sync.synchronizationRunID, accountIdentifier: expectedAccount,
@@ -510,6 +516,40 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
             XCTAssertTrue(adapter.uploaded.isEmpty && adapter.deleted.isEmpty)
             let probes = await account.callsAfterResult
             XCTAssertEqual(probes, 0)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testInterruptedBatchRecoversMoreThanOneThousandDistinctRecords() async throws {
+        let (adapter, transport, _, error) = try await run(.lookup, .none, recoveryCount: 1_001,
+                                                         respectsPreparationLimit: true)
+        XCTAssertNil(error)
+        XCTAssertTrue(adapter.pending.isEmpty)
+        XCTAssertEqual(Set(adapter.imported.map(\.recordID)).count, 1_001)
+        let lookups = await transport.lookupCount
+        let mutations = await transport.mutationCount
+        XCTAssertEqual(lookups, 3)
+        XCTAssertEqual(mutations, 0)
+    }
+
+    func testRepeatedAcceptanceLookupsRemainBoundedAcrossGenerations() throws {
+        let id = CKRecord.ID(recordName: "interrupted")
+        var budget = HandledMutationRetryBudget()
+        for generation in ["a", "b", "c"] {
+            try budget.register(.init(recordID: id, generation: generation),
+                                maximumPerGeneration: 2, maximumPerDrain: 2, acceptanceLookup: true)
+        }
+        XCTAssertThrowsError(try budget.register(.init(recordID: id, generation: "d"),
+            maximumPerGeneration: 2, maximumPerDrain: 2, acceptanceLookup: true)) {
+            XCTAssertEqual($0 as? BigSyncHandledMutationRetryError, .drainBudgetExceeded)
+        }
+
+        var same = HandledMutationRetryBudget()
+        let key = PreparedMutationRetryKey(recordID: id, generation: "a")
+        try same.register(key, maximumPerGeneration: 1, maximumPerDrain: 2, acceptanceLookup: true)
+        XCTAssertThrowsError(try same.register(key, maximumPerGeneration: 1, maximumPerDrain: 2,
+                                               acceptanceLookup: true)) {
+            XCTAssertEqual($0 as? BigSyncHandledMutationRetryError, .generationBudgetExceeded(key))
         }
     }
 

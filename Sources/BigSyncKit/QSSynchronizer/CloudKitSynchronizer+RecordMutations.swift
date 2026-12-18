@@ -209,13 +209,19 @@ func preservingSiblingMutationFailures(
 struct HandledMutationRetryBudget {
     private(set) var attemptsByKey = [PreparedMutationRetryKey: Int]()
     private(set) var totalAttempts = 0
+    private var observedRecordIDs = Set<CKRecord.ID>()
 
     mutating func register(
         _ key: PreparedMutationRetryKey,
         maximumPerGeneration: Int,
-        maximumPerDrain: Int
+        maximumPerDrain: Int,
+        acceptanceLookup: Bool = false
     ) throws {
-        guard totalAttempts < maximumPerDrain else {
+        // One first observation per record is normal recovery after a lost
+        // response. A repeat still consumes the drain budget even if the
+        // import replaced the generation. Always enforce the generation cap.
+        let firstObservation = acceptanceLookup && !observedRecordIDs.contains(key.recordID)
+        guard firstObservation || totalAttempts < maximumPerDrain else {
             throw BigSyncHandledMutationRetryError.drainBudgetExceeded
         }
         let attempts = attemptsByKey[key, default: 0]
@@ -224,7 +230,11 @@ struct HandledMutationRetryBudget {
                 .generationBudgetExceeded(key)
         }
         attemptsByKey[key] = attempts + 1
-        totalAttempts += 1
+        if firstObservation {
+            observedRecordIDs.insert(key.recordID)
+        } else {
+            totalAttempts += 1
+        }
     }
 
     mutating func retire(_ key: PreparedMutationRetryKey) {
@@ -499,7 +509,7 @@ extension CloudKitSynchronizer {
                             try retryBudget.register(.init(recordID: candidate.record.recordID,
                                 generation: candidate.generation),
                                 maximumPerGeneration: Self.maximumHandledRecordRetries,
-                                maximumPerDrain: Self.maximumHandledRetriesPerDrain)
+                                maximumPerDrain: Self.maximumHandledRetriesPerDrain, acceptanceLookup: true)
                         }
                         synchronizationDrainDidImportChanges = true
                         outcomes = try await adapter.saveChanges(in: observations, forceSave: true)
