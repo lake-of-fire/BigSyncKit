@@ -157,30 +157,39 @@ func requireResolvedUploadConflictOutcomes(
     _ results: [InboundLiveResult],
     preservingFailures otherFailures: [CKRecord.ID: NSError] = [:]
 ) throws {
-    let quarantined = results.filter {
-        if case .quarantined = $0.disposition { return true }
-        return false
-    }
-    guard !quarantined.isEmpty else { return }
-    let semanticError = BigSyncSemanticUploadConflictError(
-        recordNames: quarantined.map { $0.event.recordName }.sorted()
+    try requireNoUploadConflictQuarantines(
+        uploadConflictQuarantines(in: results), preservingFailures: otherFailures
     )
-    guard !otherFailures.isEmpty else { throw semanticError }
+}
 
-    // Account stops, retry-after deadlines and transport failures are independent
-    // constraints on this same batch. A semantic failure must not hide them from
-    // the synchronizer's lifecycle/retry classifier. Keep per-record evidence;
-    // never replace a successful sibling or turn quarantine into a size retry.
-    var failures = otherFailures
-    for result in quarantined {
+private func uploadConflictQuarantines(
+    in results: [InboundLiveResult]
+) -> [CKRecord.ID: NSError] {
+    results.reduce(into: [:]) { quarantines, result in
+        guard case .quarantined = result.disposition else { return }
         let event = result.event
         let recordID = CKRecord.ID(recordName: event.recordName, zoneID: .init(
             zoneName: event.zoneName, ownerName: event.zoneOwnerName
         ))
-        failures[recordID] = BigSyncSemanticUploadConflictError(
+        quarantines[recordID] = BigSyncSemanticUploadConflictError(
             recordNames: [event.recordName]
         ) as NSError
     }
+}
+
+private func requireNoUploadConflictQuarantines(
+    _ quarantines: [CKRecord.ID: NSError],
+    preservingFailures otherFailures: [CKRecord.ID: NSError]
+) throws {
+    guard !quarantines.isEmpty else { return }
+    guard !otherFailures.isEmpty else {
+        throw BigSyncSemanticUploadConflictError(recordNames: quarantines.keys.map(\.recordName).sorted())
+    }
+    // Account stops, retry-after deadlines and transport failures are independent
+    // constraints on this same batch. A semantic failure must not hide them from
+    // the synchronizer's lifecycle/retry classifier. Keep per-record evidence;
+    // never replace a successful sibling or turn quarantine into a size retry.
+    let failures = otherFailures.merging(quarantines) { _, quarantine in quarantine }
     throw CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: failures])
 }
 
@@ -539,7 +548,16 @@ extension CloudKitSynchronizer {
                         )
                     }
                     try requireResolvedUploadConflictOutcomes(outcomes, preservingFailures: lookupFailures)
-                    guard lookupFailures.isEmpty else { throw partialMutationError(lookupFailures) }
+                }
+                if !lookupFailures.isEmpty {
+                    let error = partialMutationError(lookupFailures)
+                    guard try retrySmallerMutationBatch(
+                        after: error, attemptedCount: uncertain.count,
+                        requestedBatchSize: requestedBatchSize,
+                        ceiling: &sizeLimitCeiling, for: attemptID
+                    ) else { throw error }
+                }
+                if !observations.isEmpty || !lookupFailures.isEmpty {
                     // Without this distinction two existing records can
                     // alternate lookups until the retry budget is exhausted.
                     // Carry no CKRecords or temporary asset URLs across import.
@@ -549,7 +567,6 @@ extension CloudKitSynchronizer {
                     })
                     continue
                 }
-                guard lookupFailures.isEmpty else { throw partialMutationError(lookupFailures) }
             }
 
             // A thrown request can have taken effect, including on a split
@@ -778,29 +795,35 @@ extension CloudKitSynchronizer {
                         otherFailures: unresolvedFailures
                     )
                 }
-                try requireResolvedUploadConflictOutcomes(
-                    results, preservingFailures: unresolvedFailures
-                )
-                try await revalidateMutationResultContext(
-                    for: attemptID, preserving: unresolvedFailures
-                )
-                do {
-                    let appliedRelationship = try await persistImportedChanges(for: adapter)
-                    try checkSynchronizationAttempt(attemptID)
-                    if appliedRelationship || InboundProcessingOutcomes(liveResults: results).appliedModelChanges {
-                        synchronizationDrainDidApplyModelChanges = true
+                let quarantines = uploadConflictQuarantines(in: results)
+                if quarantines.count < results.count {
+                    // A quarantined record stops retries, but its imported siblings
+                    // still need to persist deferred changes before the stop.
+                    let failuresBeforePersistence = unresolvedFailures.merging(quarantines) { first, _ in first }
+                    try await revalidateMutationResultContext(
+                        for: attemptID, preserving: failuresBeforePersistence
+                    )
+                    do {
+                        let appliedRelationship = try await persistImportedChanges(for: adapter)
+                        try checkSynchronizationAttempt(attemptID)
+                        if appliedRelationship || InboundProcessingOutcomes(liveResults: results).appliedModelChanges {
+                            synchronizationDrainDidApplyModelChanges = true
+                        }
+                    } catch {
+                        try Task.checkCancellation()
+                        try checkSynchronizationAttempt(attemptID)
+                        if let context = activeRunContext { try checkRunContext(context) }
+                        throw preservingSiblingMutationFailures(
+                            error, failedRecordIDs: conflictedRecords.map(\.recordID),
+                            otherFailures: failuresBeforePersistence
+                        )
                     }
-                } catch {
-                    try Task.checkCancellation()
-                    try checkSynchronizationAttempt(attemptID)
-                    if let context = activeRunContext { try checkRunContext(context) }
-                    throw preservingSiblingMutationFailures(
-                        error, failedRecordIDs: conflictedRecords.map(\.recordID),
-                        otherFailures: unresolvedFailures
+                    try await revalidateMutationResultContext(
+                        for: attemptID, preserving: failuresBeforePersistence
                     )
                 }
-                try await revalidateMutationResultContext(
-                    for: attemptID, preserving: unresolvedFailures
+                try requireNoUploadConflictQuarantines(
+                    quarantines, preservingFailures: unresolvedFailures
                 )
             }
 

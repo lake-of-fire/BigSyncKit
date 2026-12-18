@@ -38,6 +38,7 @@ private final class ResponseIdentityAdapter: NSObject, ModelAdapter, @unchecked 
     var cancelOnPendingStateRead = false
     var cancelAfterConflictImport = false
     var quarantineImportedRecords = false
+    var inboundRecordToApply: String?
     var hasChanges: Bool {
         if cancelOnPendingStateRead { withUnsafeCurrentTask { $0?.cancel() } }
         return !pending.isEmpty
@@ -78,11 +79,18 @@ private final class ResponseIdentityAdapter: NSObject, ModelAdapter, @unchecked 
             for record in records { pending.remove(record.recordID.recordName) }
         }
         if cancelAfterConflictImport { withUnsafeCurrentTask { $0?.cancel() } }
-        return records.enumerated().map {
-            .init(event: .init(ordinal: $0.offset, entityType: $0.element.recordType, recordID: $0.element.recordID),
-                  disposition: quarantineImportedRecords
-                    ? .quarantined(lineageID: "quarantine-" + $0.element.recordID.recordName)
-                    : .preservedPendingLocal(generation: "pending-" + $0.element.recordID.recordName))
+        return records.enumerated().map { ordinal, record in
+            let name = record.recordID.recordName
+            let disposition: InboundLiveDisposition
+            if name == inboundRecordToApply {
+                disposition = .applied
+            } else if quarantineImportedRecords {
+                disposition = .quarantined(lineageID: "quarantine-" + name)
+            } else {
+                disposition = .preservedPendingLocal(generation: "pending-" + name)
+            }
+            return .init(event: .init(ordinal: ordinal, entityType: record.recordType, recordID: record.recordID),
+                         disposition: disposition)
         }
     }
     func persistImportedChanges() async throws { persistCount += 1 }
@@ -190,17 +198,20 @@ private actor ResponseIdentityTransport: CloudKitRecordStore, CloudKitRecordFetc
     let conflictRetryAfter: (any Sendable)?
     let repairUnderlyingError: Error?
     let sizeLimit: ResponseSizeLimit?
+    let maximumLookupSize: Int?
     let account: ResponseAccountProbe
     private(set) var mutationCount = 0
     private(set) var attemptedMutationSizes = [Int]()
     private(set) var lookupCount = 0
+    private(set) var attemptedLookupSizes = [Int]()
     init(route: ResponseRoute, alteration: ResponseAlteration, siblingError: CKError?, account: ResponseAccountProbe,
          conflictRetryAfter: (any Sendable)?, repairUnderlyingError: Error? = nil,
-         sizeLimit: ResponseSizeLimit? = nil) {
+         sizeLimit: ResponseSizeLimit? = nil, maximumLookupSize: Int? = nil) {
         self.route = route; self.alteration = alteration; self.siblingError = siblingError; self.account = account
         self.conflictRetryAfter = conflictRetryAfter
         self.repairUnderlyingError = repairUnderlyingError
         self.sizeLimit = sizeLimit
+        self.maximumLookupSize = maximumLookupSize
     }
     private func conflict(_ id: CKRecord.ID) -> CKError {
         var info: [String: Any] = alteration == .missingConflictRecord ? [:] : [CKRecordChangedErrorServerRecordKey: returned(id)]
@@ -281,9 +292,22 @@ private actor ResponseIdentityTransport: CloudKitRecordStore, CloudKitRecordFetc
     }
     func fetchRecords(with recordIDs: [CKRecord.ID]) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
         lookupCount += 1
+        attemptedLookupSizes.append(recordIDs.count)
         guard lookupCount <= 3 else { throw UnexpectedRetry() }
         var results = [CKRecord.ID: Result<CKRecord, Error>]()
         for id in recordIDs {
+            if let maximumLookupSize {
+                if recordIDs.count <= maximumLookupSize {
+                    results[id] = .failure(CKError(.unknownItem))
+                } else if route == .lookup, id.recordName == "success" {
+                    results[id] = .success(returned(id))
+                } else {
+                    var info = [String: Any]()
+                    if let conflictRetryAfter { info[CKErrorRetryAfterKey] = conflictRetryAfter }
+                    results[id] = .failure(CKError(.limitExceeded, userInfo: info))
+                }
+                continue
+            }
             if route == .lookupMissing, lookupCount == 1 {
                 results[id] = .failure(missing())
                 continue
@@ -335,7 +359,9 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
                      cancelOnPendingStateRead: Bool = false,
                      cancelAfterConflictImport: Bool = false,
                      quarantineImportedRecords: Bool = false,
+                     inboundRecordToApply: String? = nil,
                      sizeLimit: ResponseSizeLimit? = nil,
+                     maximumLookupSize: Int? = nil,
                      respectsPreparationLimit: Bool = false,
                      inspectionProbe: ResponseErrorInspectionProbe? = nil) async throws -> (ResponseIdentityAdapter, ResponseIdentityTransport, ResponseAccountProbe, Error?) {
         let adapter = ResponseIdentityAdapter(route: route, siblingFailure: sibling != nil, recoveryCount: recoveryCount)
@@ -345,6 +371,7 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
         adapter.cancelOnPendingStateRead = cancelOnPendingStateRead
         adapter.cancelAfterConflictImport = cancelAfterConflictImport
         adapter.quarantineImportedRecords = quarantineImportedRecords
+        adapter.inboundRecordToApply = inboundRecordToApply
         adapter.respectsPreparationLimit = respectsPreparationLimit
         let account = ResponseAccountProbe(failsAfterResult: failsAccountAfterResult,
                                            failureAfterResultCall: failAccountAfterResultCall,
@@ -352,7 +379,7 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
         let transport = ResponseIdentityTransport(route: route, alteration: alteration, siblingError: sibling,
                                                    account: account, conflictRetryAfter: conflictRetryAfter,
                                                    repairUnderlyingError: repairUnderlyingError,
-                                                   sizeLimit: sizeLimit)
+                                                   sizeLimit: sizeLimit, maximumLookupSize: maximumLookupSize)
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("response-identity-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let sync = CloudKitSynchronizer(identifier: UUID().uuidString,
@@ -2094,12 +2121,75 @@ extension SyncMutationResponseIdentityTests {
         let requests = await transport.mutationCount
         XCTAssertEqual(requests, 1)
     }
+
+    @BigSyncBackgroundActor
+    func testMixedUploadConflictPersistsAppliedSiblingBeforeReportingQuarantine() async throws {
+        let siblingID = CKRecord.ID(recordName: "other", zoneID: .init(zoneName: "response-identity"))
+        let siblingConflict = CKError(.serverRecordChanged, userInfo: [
+            CKRecordChangedErrorServerRecordKey: CKRecord(recordType: "IdentityFixture", recordID: siblingID)
+        ])
+        let (adapter, transport, _, failure) = try await run(
+            .saveConflict, .none, sibling: siblingConflict,
+            quarantineImportedRecords: true, inboundRecordToApply: "other"
+        )
+
+        let semantic = try XCTUnwrap(failure as? BigSyncSemanticUploadConflictError)
+        XCTAssertEqual(semantic.recordNames, ["target"])
+        XCTAssertEqual(adapter.imported.map(\.recordID.recordName), ["other", "target"])
+        XCTAssertEqual(adapter.persistCount, 1)
+        XCTAssertEqual(adapter.uploaded.map(\.recordID.recordName), ["success"])
+        XCTAssertTrue(adapter.pending.contains("target"))
+        let requests = await transport.mutationCount
+        XCTAssertEqual(requests, 1)
+    }
 }
 
 
 // Shrinking retry must make progress even if an adapter ignores a requested
 // limit. The watchdog is only a failing-fixture escape, never the pass condition.
 extension SyncMutationResponseIdentityTests {
+    @BigSyncBackgroundActor
+    func testPerItemAcceptanceLookupSizeLimitSplitsWithinUploadDrain() async throws {
+        let (adapter, transport, _, failure) = try await run(
+            .lookupMissing, .none, maximumLookupSize: 1, respectsPreparationLimit: true
+        )
+
+        XCTAssertNil(failure)
+        XCTAssertTrue(adapter.pending.isEmpty)
+        XCTAssertEqual(adapter.uploaded.map(\.recordID.recordName), ["success", "target"])
+        let lookupSizes = await transport.attemptedLookupSizes
+        XCTAssertEqual(lookupSizes, [2, 1, 1])
+    }
+
+    @BigSyncBackgroundActor
+    func testPerItemAcceptanceLookupSizeLimitPreservesImportedSibling() async throws {
+        let (adapter, transport, _, failure) = try await run(
+            .lookup, .none, maximumLookupSize: 1, respectsPreparationLimit: true
+        )
+
+        XCTAssertNil(failure)
+        XCTAssertTrue(adapter.pending.isEmpty)
+        XCTAssertEqual(adapter.imported.map(\.recordID.recordName), ["success"])
+        XCTAssertEqual(adapter.persistCount, 1)
+        XCTAssertEqual(adapter.uploaded.map(\.recordID.recordName), ["target"])
+        let lookupSizes = await transport.attemptedLookupSizes
+        XCTAssertEqual(lookupSizes, [2, 1])
+    }
+
+    @BigSyncBackgroundActor
+    func testPerItemAcceptanceLookupSizeLimitHonorsServerDelay() async throws {
+        let (adapter, transport, _, failure) = try await run(
+            .lookupMissing, .none, conflictRetryAfter: 137, maximumLookupSize: 1, respectsPreparationLimit: true
+        )
+
+        let constraints = CloudKitRetryConstraints(try XCTUnwrap(failure))
+        XCTAssertEqual(constraints.serverMinimum, 137)
+        XCTAssertEqual(adapter.pending, ["success", "target"])
+        XCTAssertTrue(adapter.uploaded.isEmpty)
+        let lookupSizes = await transport.attemptedLookupSizes
+        XCTAssertEqual(lookupSizes, [2])
+    }
+
     @BigSyncBackgroundActor
     private func requireSizeRetryProgress(
         _ route: ResponseRoute, response: ResponseSizeLimit,
