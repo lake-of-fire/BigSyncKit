@@ -253,6 +253,24 @@ public enum BigSyncCloudKitBooleanCodec {
             return nil
         }
     }
+
+    // Foundation can bridge a floating-point NSNumber(1.0) to Bool.
+    // Check each member before any cast to a Swift Boolean collection.
+    static func decodeArray(_ raw: Any?) -> [Bool]? {
+        guard let numbers = raw as? [NSNumber] else { return nil }
+        var values = [Bool]()
+        values.reserveCapacity(numbers.count)
+        for number in numbers {
+            guard let value = decode(number) else { return nil }
+            values.append(value)
+        }
+        return values
+    }
+
+    static func decodeMap(_ raw: [String: Any]) -> [String: Bool]? {
+        let values = raw.compactMapValues { decode($0) }
+        return values.count == raw.count ? values : nil
+    }
 }
 
 /// Used for syncing with app servers, not just CloudKit.

@@ -152,7 +152,7 @@ extension RealmSwiftAdapter {
                         guard let newValue = newValue as? [String], let existingValue = existingValue as? RealmSwift.MutableSet<String> else { return true }
                         return !BigSyncStringIdentity.unorderedValuesEqual(newValue, existingValue)
                     case .bool:
-                        guard let newValue = newValue as? [Bool], let existingValue = existingValue as? RealmSwift.MutableSet<Bool> else { return true }
+                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeArray(newValue), let existingValue = existingValue as? RealmSwift.MutableSet<Bool> else { return true }
                         return Set(newValue) != Set(existingValue)
                     case .float:
                         guard let newValue = newValue as? [Float], let existingValue = existingValue as? RealmSwift.MutableSet<Float> else { return true }
@@ -212,7 +212,7 @@ extension RealmSwiftAdapter {
                         }
                         return true
                     case .bool:
-                        guard let newValue = newValue as? [Bool], let existingValue = existingValue as? RealmSwift.List<Bool> else { return true }
+                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeArray(newValue), let existingValue = existingValue as? RealmSwift.List<Bool> else { return true }
                         return newValue != Array(existingValue)
                     case .float:
                         guard let newValue = newValue as? [Float], let existingValue = existingValue as? RealmSwift.List<Float> else { return true }
@@ -252,7 +252,7 @@ extension RealmSwiftAdapter {
                             newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
                         )
                     case .bool:
-                        guard let newValue = result as? [String: Bool], let existingValue = existingValue as? RealmSwift.Map<String, Bool> else { return true }
+                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeMap(result), let existingValue = existingValue as? RealmSwift.Map<String, Bool> else { return true }
                         return !BigSyncStringIdentity.mappedScalarValuesEqual(
                             newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
                         )
@@ -315,7 +315,7 @@ extension RealmSwiftAdapter {
                         guard let newValue = newValue as? String, let existingValue = existingValue as? String else { return true }
                         return !BigSyncStringIdentity.equal(newValue, existingValue)
                     case .bool:
-                        guard let newValue = newValue as? Bool, let existingValue = existingValue as? Bool else { return true }
+                        guard let newValue = BigSyncCloudKitBooleanCodec.decode(newValue), let existingValue = existingValue as? Bool else { return true }
                         return newValue != existingValue
                     case .float:
                         guard let newValue = newValue as? Float, let existingValue = existingValue as? Float else { return true }

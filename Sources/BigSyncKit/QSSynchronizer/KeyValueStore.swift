@@ -234,6 +234,18 @@ extension KeyValueStore {
         return object(forKey: key)
     }
 
+    /// Only for a cursor that can replay its old page or a retry deadline
+    /// retained in memory. The caller still receives every write error.
+    internal func bigSyncSetReplayableState(_ value: Any?, forKey key: String) throws {
+        if let fileStore = self as? FileKeyValueStore {
+            try fileStore.setDurably(value: value, forKey: key, replayable: true)
+        } else if let value {
+            try bigSyncSetDurably(value: value, forKey: key)
+        } else {
+            try bigSyncRemoveDurably(forKey: key)
+        }
+    }
+
     internal func bigSyncSetDurably(value: Any?, forKey key: String) throws {
         if let durableStore = self as? any DurableKeyValueStore {
             try durableStore.setDurably(value: value, forKey: key)
@@ -565,6 +577,10 @@ extension KeyValueStore {
     }
 
     public func setDurably(value: Any?, forKey defaultName: String) throws {
+        try setDurably(value: value, forKey: defaultName, replayable: false)
+    }
+
+    fileprivate func setDurably(value: Any?, forKey defaultName: String, replayable: Bool) throws {
         try lock.withLock {
             do {
                 try withFileLockThrowing(mode: LOCK_EX) {
@@ -574,7 +590,7 @@ extension KeyValueStore {
                     } else {
                         storage.removeValue(forKey: defaultName)
                     }
-                    try persistThrowing(storage, mutatedKey: defaultName)
+                    try persistThrowing(storage, mutatedKey: defaultName, replayable: replayable)
                 }
             } catch is CancellationError {
                 // Denied admission is retryable. persistThrowing records any
@@ -777,7 +793,9 @@ extension KeyValueStore {
         }
     }
 
-    private func persistThrowing(_ updatedStorage: [String: Any], mutatedKey: String? = nil) throws {
+    private func persistThrowing(
+        _ updatedStorage: [String: Any], mutatedKey: String? = nil, replayable: Bool = false
+    ) throws {
         try currentExecution?.checkpoint()
         guard PropertyListSerialization.propertyList(updatedStorage, isValidFor: .binary) else {
             if let mutatedKey {
@@ -868,7 +886,10 @@ extension KeyValueStore {
                 cachedStorage = persisted
             }
         } catch {
-            if publicationStarted || !(error is CancellationError) {
+            // A failed temporary write or rename leaves the previous file intact.
+            // A replayable operation can retry from it. Once publication starts,
+            // even a replayable write has ambiguous durability and must block.
+            if publicationStarted || (!replayable && !(error is CancellationError)) {
                 if let mutatedKey {
                     uncommittedFailedKeys.insert(mutatedKey)
                 } else {

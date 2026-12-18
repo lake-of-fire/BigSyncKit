@@ -21,6 +21,8 @@ private final class UnicodeStringTransportRow: Object, ChangeMetadataRecordable,
     @Persisted var translations: Map<String, String>
     @Persisted var counts: Map<String, Int>
     @Persisted var flags: Map<String, Bool>
+    @Persisted var flagList: List<Bool>
+    @Persisted var flagSet: MutableSet<Bool>
     @Persisted var floatWeights: Map<String, Float>
     @Persisted var doubleWeights: Map<String, Double>
     @Persisted var dates: Map<String, Date>
@@ -893,6 +895,57 @@ final class UnicodeStringTransportTests: XCTestCase {
             XCTAssertEqual(Self.bytes(row.tags), Self.bytes(["original"]))
             XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
                 forPrimaryKey: record.recordID.recordName)?.generation, generation)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testBooleanTransportRejectsFloatingPointAliasesBeforeRealmAssignment() async throws {
+        try await withFixture { adapter, _ in
+            let row = UnicodeStringTransportRow()
+            row.flagList.append(objectsIn: [true, false])
+            row.flagSet.insert(objectsIn: [true, false])
+            row.flags["entry"] = true
+            let record = try Self.record(row, adapter)
+            let fields: Set<String> = ["enabled", "isDeleted", "flagList", "flagSet", "flags"]
+            let properties = row.objectSchema.properties.filter { fields.contains($0.name) }
+            XCTAssertEqual(properties.count, fields.count)
+            let zero = NSNumber(value: 0.0)
+            let one = NSNumber(value: 1.0)
+            record["enabled"] = one
+            record["isDeleted"] = zero
+            record["flagList"] = [one, zero] as CKRecordValue
+            record["flagSet"] = [one, zero] as CKRecordValue
+            record["flags"] = try Self.encodedScalarMap(["entry": one])
+            XCTAssertEqual(Set(adapter.serverDifferencePropertyNames(record: record, object: row)), fields)
+            let before = try BigSyncRecordFingerprint.fields(of: row)
+            for property in properties {
+                XCTAssertThrowsError(try adapter.applyChange(
+                    property: property, record: record, object: row,
+                    syncedEntityIdentifier: record.recordID.recordName
+                )) { error in
+                    XCTAssertTrue(error is RealmSwiftRemoteRecordDecodingError)
+                }
+            }
+            XCTAssertEqual(try BigSyncRecordFingerprint.fields(of: row), before)
+
+            // CloudKit can return integral NSNumbers instead of CFBooleans.
+            let off = NSNumber(value: Int64(0))
+            let on = NSNumber(value: Int64(1))
+            record["enabled"] = off
+            record["isDeleted"] = on
+            record["flagList"] = [off, on, off] as CKRecordValue
+            record["flagSet"] = [off, off] as CKRecordValue
+            record["flags"] = try Self.encodedScalarMap(["entry": off])
+            for property in properties {
+                try adapter.applyChange(property: property, record: record, object: row,
+                                        syncedEntityIdentifier: record.recordID.recordName)
+            }
+            XCTAssertFalse(row.enabled)
+            XCTAssertTrue(row.isDeleted)
+            XCTAssertEqual(Array(row.flagList), [false, true, false])
+            XCTAssertEqual(Array(row.flagSet), [false])
+            XCTAssertEqual(row.flags["entry"], false)
+            XCTAssertTrue(adapter.serverDifferencePropertyNames(record: record, object: row).isEmpty)
         }
     }
 
