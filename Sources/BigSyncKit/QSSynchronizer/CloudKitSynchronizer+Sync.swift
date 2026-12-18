@@ -356,6 +356,16 @@ extension CloudKitSynchronizer {
                 }
             }
             try checkRunContext(terminalContext)
+            // Realm already consolidates page order and sorts one batch.
+            let identities: [CommittedInboundIdentity]
+            if inboundIdentityDeliveries.count == 1,
+               let only = inboundIdentityDeliveries.first, only.adapter is RealmSwiftAdapter {
+                identities = only.batch.identities
+            } else {
+                identities = Array(Set(inboundIdentityDeliveries.flatMap { $0.batch.identities })).sorted {
+                    ($0.entityType, $0.recordName) < ($1.entityType, $1.recordName)
+                }
+            }
             publicationBlockers.append(contentsOf:
                 try await domainPrepublicationHandler(
                 PrepublicationBoundaryContext(
@@ -364,14 +374,7 @@ extension CloudKitSynchronizer {
                         consumedServerBoundaryIdentifier,
                     didImportChanges:
                         synchronizationDrainDidImportChanges,
-                    committedInboundIdentities: Array(Set(
-                        inboundIdentityDeliveries.flatMap {
-                            $0.batch.identities
-                        }
-                    )).sorted {
-                        ($0.entityType, $0.recordName)
-                            < ($1.entityType, $1.recordName)
-                    }
+                    committedInboundIdentities: identities
                 )
             ))
             reportProgress("terminal-tail-domain-handler-completed")
@@ -493,6 +496,7 @@ extension CloudKitSynchronizer {
         try keyValueStore.bigSyncValidateDurability()
         return SynchronizationResult(
             didImportChanges: synchronizationDrainDidImportChanges,
+            didApplyModelChanges: synchronizationDrainDidApplyModelChanges,
             publicationState: publication.blockers.isEmpty
                 ? .complete : .blocked(publication.blockers),
             terminalBoundary: .init(
@@ -519,6 +523,7 @@ extension CloudKitSynchronizer {
         activeReceiptAuthorizationID = nil
         return SynchronizationResult(
             didImportChanges: synchronizationDrainDidImportChanges,
+            didApplyModelChanges: synchronizationDrainDidApplyModelChanges,
             publicationState: .blocked(publication.blockers),
             terminalBoundary: .init(
                 accountScopeIdentifier: terminalContext.accountScopeIdentifier,
@@ -547,6 +552,7 @@ extension CloudKitSynchronizer {
         )
         let result = SynchronizationResult(
             didImportChanges: synchronizationDrainDidImportChanges,
+            didApplyModelChanges: synchronizationDrainDidApplyModelChanges,
             receipt: receipt
         )
         consecutiveTransientCloudKitFailures = 0
@@ -1765,6 +1771,7 @@ extension CloudKitSynchronizer {
                             recordID: record.recordID
                         ),
                         disposition: result.disposition,
+                        didApplyModelChange: result.didApplyModelChange,
                         identityQuarantineEvidence: result.identityQuarantineEvidence
                     )
                 }
@@ -1779,6 +1786,7 @@ extension CloudKitSynchronizer {
                             recordID: pair.0
                         ),
                         disposition: pair.1.disposition,
+                        didApplyModelChange: pair.1.didApplyModelChange,
                         identityQuarantineEvidence: pair.1.identityQuarantineEvidence
                     )
                 }
@@ -1813,13 +1821,14 @@ extension CloudKitSynchronizer {
                 ))
                 try await revalidateActiveRunContext(for: attemptID)
                 try validateFetchOwner()
+                if pageOutcomes.appliedModelChanges { synchronizationDrainDidApplyModelChanges = true }
                 if let realmAdapter {
                     // The cursor commit proves the deferred intents are durable.
                     // Applying them earlier could erase that proof.
                     let didApplyRelationship = try await realmAdapter.persistImportedChangesReportingMutation()
                     try await revalidateActiveRunContext(for: attemptID)
                     try validateFetchOwner()
-                    if didApplyRelationship { synchronizationDrainDidImportChanges = true }
+                    if didApplyRelationship { recordAppliedRelationship() }
                 }
                 activeZoneTokens[zoneID] = page.cursor
                 pageCursor = page.cursor
@@ -2216,7 +2225,7 @@ extension CloudKitSynchronizer {
         }
 #endif
         let changeRequestProcessor = changeRequestProcessor
-        try await changeRequestProcessor.finishProcessing(
+        let outcomes = try await changeRequestProcessor.finishProcessing(
             for: adapter,
             restrictedToEntityType: restrictedEntityType
         )
@@ -2224,6 +2233,14 @@ extension CloudKitSynchronizer {
         if let firstError = changeRequestProcessor.getErrors().first {
             changeRequestProcessor.clearErrors()
             throw firstError
+        }
+        if outcomes.appliedModelChanges { synchronizationDrainDidApplyModelChanges = true }
+        // Realm applies deferred work after every page and again during
+        // the unrestricted phase. An empty priority phase adds no targets.
+        if let restrictedEntityType, restrictedEntityType != adapter.priorityEntityTypeNames.first,
+           adapter is RealmSwiftAdapter,
+           outcomes.liveResults.isEmpty, outcomes.deletionResults.isEmpty {
+            return
         }
         let didApplyRelationship: Bool
         do {
@@ -2236,12 +2253,18 @@ extension CloudKitSynchronizer {
             throw error
         }
         try checkSynchronizationAttempt(attemptID)
-        if didApplyRelationship { synchronizationDrainDidImportChanges = true }
+        if didApplyRelationship { recordAppliedRelationship() }
         changeRequestProcessor.clearErrors()
     }
 
     @BigSyncBackgroundActor
-    private func persistImportedChanges(for adapter: ModelAdapter) async throws -> Bool {
+    func recordAppliedRelationship() {
+        synchronizationDrainDidImportChanges = true
+        synchronizationDrainDidApplyModelChanges = true
+    }
+
+    @BigSyncBackgroundActor
+    func persistImportedChanges(for adapter: ModelAdapter) async throws -> Bool {
         if let realmAdapter = adapter as? RealmSwiftAdapter {
             return try await realmAdapter.persistImportedChangesReportingMutation()
         }

@@ -240,12 +240,15 @@ extension BigSyncRecordPayload {
         }
         let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
         // Preflight before altering a supplied template or staging assets.
-        // The existing Swift dictionary wire boundary cannot retain keys that
-        // differ only by canonical Unicode spelling.
+        // Collection transport has no representation for nil elements, and
+        // the map wire format cannot retain canonically equivalent keys.
         let properties = schema.properties
         let primaryKey = schema.primaryKeyProperty?.name
-        for property in properties where property.isMap && !skipped.contains(property.name) {
-            guard BigSyncStringIdentity.realmMapKeysAreUnambiguous(object[property.name]) else {
+        for property in properties
+            where (property.isMap || (property.isOptional && (property.isArray || property.isSet)))
+                && !skipped.contains(property.name) {
+            guard !property.isOptional,
+                  !property.isMap || BigSyncStringIdentity.realmMapKeysAreUnambiguous(object[property.name]) else {
                 throw BigSyncRecordRebaseError.unsupportedField(property.name)
             }
         }
@@ -735,9 +738,10 @@ struct BigSyncRecordEvidenceStore {
         return false
     }
 
+    @discardableResult
     func preserveNoteCopy(
         losingObject: Object, record: CKRecord, fieldNames: Set<String>
-    ) throws {
+    ) throws -> Bool {
         let type = type(of: losingObject)
         guard let key = losingObject.objectSchema.primaryKeyProperty, key.type == .UUID,
               type.className() == record.recordType else {
@@ -747,11 +751,11 @@ struct BigSyncRecordEvidenceStore {
         let hash = notePreservationHash(recordName: record.recordID.recordName, zone: record.recordID.zoneID,
                                         fields: fields, fieldNames: fieldNames)
         try context.validate(in: realm)
-        guard try claimNoteReceipt(hash: hash, record: record, reason: "note-copy-preserved") else { return }
+        guard try claimNoteReceipt(hash: hash, record: record, reason: "note-copy-preserved") else { return false }
         let uuid = Self.copyUUID(hash)
         if realm.object(ofType: type, forPrimaryKey: uuid) != nil {
             // Preserve the user's edits or deletion of an existing recovery copy.
-            return
+            return false
         }
         var values = [String: Any]()
         for property in losingObject.objectSchema.properties where property.type != .linkingObjects {
@@ -761,6 +765,7 @@ struct BigSyncRecordEvidenceStore {
         values["isDeleted"] = false
         let copy = realm.create(type, value: values)
         try (copy as? ChangeMetadataRecordable)?.journalCurrentValuePreservingChangeMetadata(at: Date())
+        return true
     }
 
     private static func copyUUID(_ hash: String) -> UUID {

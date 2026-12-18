@@ -488,6 +488,11 @@ internal struct InboundProcessingOutcomes: Sendable {
     var liveResults = [InboundLiveResult]()
     var deletionResults = [InboundDeletionResult]()
 
+    var appliedModelChanges: Bool {
+        liveResults.contains(where: \.didApplyModelChange)
+            || deletionResults.contains(where: \.didApplyModelChange)
+    }
+
     mutating func append(_ other: Self) {
         liveResults.append(contentsOf: other.liveResults)
         deletionResults.append(contentsOf: other.deletionResults)
@@ -1127,6 +1132,9 @@ public class CloudKitSynchronizer: NSObject {
             case blocked([DomainBlocker])
         }
 
+        /// True for inbound model writes. Event consumption and recovery
+        /// replay are tracked separately by didImportChanges.
+        public let didApplyModelChanges: Bool
         public let didImportChanges: Bool
         public let receipt: SynchronizationReceipt?
         public let publicationState: PublicationState
@@ -1135,6 +1143,7 @@ public class CloudKitSynchronizer: NSObject {
 
         public init(
             didImportChanges: Bool,
+            didApplyModelChanges: Bool? = nil,
             receipt: SynchronizationReceipt? = nil,
             publicationState: PublicationState = .complete,
             terminalBoundary: TerminalSynchronizationBoundary? = nil,
@@ -1155,6 +1164,7 @@ public class CloudKitSynchronizer: NSObject {
                 "A terminal boundary must match its success receipt"
             )
             self.didImportChanges = didImportChanges
+            self.didApplyModelChanges = didApplyModelChanges ?? didImportChanges
             self.receipt = receipt
             self.publicationState = publicationState
             self.completionScope = completionScope
@@ -1464,6 +1474,7 @@ public class CloudKitSynchronizer: NSObject {
     internal var synchronizationTask: Task<Void, Never>?
     internal var synchronizationRequestedWhileRunning = false
     internal var synchronizationDrainIsActive = false
+    internal var synchronizationDrainDidApplyModelChanges = false
     internal var synchronizationDrainDidImportChanges = false
     private var portActivationRequiresWorkerRestart = false
     private var synchronizationWaiters = [
@@ -2239,6 +2250,7 @@ public class CloudKitSynchronizer: NSObject {
             synchronizationDrainIsActive = true
             consecutiveTokenRecoveryRetries = 0
             synchronizationDrainDidImportChanges = false
+            synchronizationDrainDidApplyModelChanges = false
             synchronizationDrainMode = syncMode
         }
         cancelSync = false
@@ -2396,8 +2408,8 @@ public class CloudKitSynchronizer: NSObject {
                 // Subscription identifiers are account-scoped sync metadata.
                 // Account validation clears them after an iCloud account
                 // change, so ensure the current account has a subscription as
-                // part of every attempt. The stored-ID fast path performs no
-                // CloudKit request during ordinary synchronization.
+                // part of every attempt. Revalidate the server subscription
+                // even when its deterministic ID is cached locally.
                 try await subscribeForChangesInDatabase()
                 reportProgress("subscription-completed")
                 try await revalidateRunContext(context)

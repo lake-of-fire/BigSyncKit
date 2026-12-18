@@ -34,6 +34,7 @@ private final class HotfixCollectionReviewSupported: Object,
     @Persisted var urls: List<URL>
     @Persisted var children: List<HotfixCollectionReviewChild>
     @Persisted var relatedChildren: MutableSet<HotfixCollectionReviewChild>
+    @Persisted var favoriteChild: HotfixCollectionReviewChild?
 }
 
 @objc(HotfixCollectionReviewObjectMap)
@@ -61,6 +62,7 @@ private final class HotfixCollectionReviewAssets: Object,
     @Persisted var number = 0
     @Persisted var payload = Data()
     @Persisted var optionalPayload: Data?
+    @Persisted var integerValues: Map<String, Int>
 }
 
 @objc(HotfixCollectionReviewUnkeyed)
@@ -184,11 +186,13 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         )
     }
 
-    private func mapRecord(id: String, zone: CKRecordZone.ID) -> CKRecord {
+    private func inboundRecord(
+        type: Object.Type, id: String, zone: CKRecordZone.ID
+    ) -> CKRecord {
         let record = CKRecord(
-            recordType: HotfixCollectionReviewObjectMap.className(),
+            recordType: type.className(),
             recordID: CKRecord.ID(
-                recordName: HotfixCollectionReviewObjectMap.className() + "." + id,
+                recordName: type.className() + "." + id,
                 zoneID: zone
             )
         )
@@ -414,7 +418,7 @@ final class HotfixCollectionSafetyTests: XCTestCase {
             isNewlyCreatedReceiver: false, acceptsServerSnapshot: true
         )
         XCTAssertTrue(parent.names.isEmpty)
-        XCTAssertEqual(Set(requests.map(\.name)), ["children", "relatedChildren"])
+        XCTAssertEqual(Set(requests.map(\.name)), ["children", "relatedChildren", "favoriteChild"])
         XCTAssertTrue(requests.allSatisfy {
             $0.targetIdentifiers.isEmpty && $0.syncedEntityID == parentRecord.recordID.recordName
         })
@@ -426,7 +430,10 @@ final class HotfixCollectionSafetyTests: XCTestCase {
     func testAbsentObjectMapRejectsNewReceiverWithoutDeferredToOneIntent()
         async throws {
         let fixture = try await fixture()
-        let record = mapRecord(id: "new-map", zone: fixture.adapter.recordZoneID)
+        let record = inboundRecord(
+            type: HotfixCollectionReviewObjectMap.self, id: "new-map",
+            zone: fixture.adapter.recordZoneID
+        )
         do {
             _ = try await fixture.adapter.saveChanges(in: [record], forceSave: true)
             XCTFail("An absent object map must not be admitted as a to-one clear")
@@ -460,7 +467,10 @@ final class HotfixCollectionSafetyTests: XCTestCase {
             fixture.target.add(parent)
             parent.children["first"] = child
         }
-        let record = mapRecord(id: parent.id, zone: fixture.adapter.recordZoneID)
+        let record = inboundRecord(
+            type: HotfixCollectionReviewObjectMap.self, id: parent.id,
+            zone: fixture.adapter.recordZoneID
+        )
         do {
             _ = try await fixture.adapter.saveChanges(in: [record], forceSave: true)
             XCTFail("Unsupported map update must roll back")
@@ -483,7 +493,10 @@ final class HotfixCollectionSafetyTests: XCTestCase {
     func testPresentObjectMapStillRejectsRatherThanInventingWireFormat()
         async throws {
         let fixture = try await fixture()
-        let record = mapRecord(id: "present-map", zone: fixture.adapter.recordZoneID)
+        let record = inboundRecord(
+            type: HotfixCollectionReviewObjectMap.self, id: "present-map",
+            zone: fixture.adapter.recordZoneID
+        )
         record["children"] = try PropertyListSerialization.data(
             fromPropertyList: [String: String](), format: .binary, options: 0
         ) as CKRecordValue
@@ -497,6 +510,188 @@ final class HotfixCollectionSafetyTests: XCTestCase {
             ofType: HotfixCollectionReviewObjectMap.self,
             forPrimaryKey: "present-map"
         ))
+    }
+
+    @BigSyncBackgroundActor
+    func testInvalidScalarMapKeysRollBackInboundRecord() async throws {
+        let fixture = try await fixture()
+        func encodedMap(_ values: [String: Int]) throws -> Data {
+            try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
+        }
+
+        let original = assetRecord(id: "map-key", zone: fixture.adapter.recordZoneID)
+        original["integerValues"] = try encodedMap(["retained": 4]) as CKRecordValue
+        _ = try await fixture.adapter.saveChanges(in: [original], forceSave: true)
+        try await fixture.adapter.persistImportedChanges()
+        fixture.target.refresh()
+        fixture.tracking.refresh()
+        let object = try XCTUnwrap(fixture.target.object(
+            ofType: HotfixCollectionReviewAssets.self, forPrimaryKey: "map-key"
+        ))
+        let acceptedRecord = try XCTUnwrap(fixture.tracking.object(
+            ofType: SyncedEntity.self, forPrimaryKey: original.recordID.recordName
+        )?.encodedRecord)
+
+        for key in ["invalid.key", "$invalid", "invalid.\u{0301}key"] {
+            let update = assetRecord(id: "map-key", zone: fixture.adapter.recordZoneID, time: 30_000)
+            update["integerValues"] = try encodedMap(["valid": 8, key: 9]) as CKRecordValue
+            update["text"] = "uncommitted-text" as CKRecordValue
+            do {
+                _ = try await fixture.adapter.saveChanges(in: [update], forceSave: true)
+                XCTFail("Invalid Realm map key must reject the inbound record")
+            } catch let error as RealmSwiftRemoteRecordDecodingError {
+                guard case .malformedField(_, let property, _) = error else {
+                    return XCTFail("Unexpected decoding error: \(error)")
+                }
+                XCTAssertEqual(property, "integerValues")
+            }
+            fixture.target.refresh()
+            fixture.tracking.refresh()
+            XCTAssertEqual(object.integerValues.count, 1)
+            XCTAssertEqual(object.integerValues["retained"], 4)
+            XCTAssertEqual(object.text, "retained-text")
+            XCTAssertEqual(object.modifiedAt, Date(timeIntervalSinceReferenceDate: 20_000))
+            XCTAssertTrue(fixture.target.objects(BigSyncPendingMutation.self).isEmpty)
+            XCTAssertEqual(fixture.tracking.object(
+                ofType: SyncedEntity.self, forPrimaryKey: original.recordID.recordName
+            )?.encodedRecord, acceptedRecord)
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testAbsentUnsupportedCollectionsRejectWithoutClearingLocalValues() async throws {
+        let fixture = try await fixture()
+        let originalDate = Date(timeIntervalSinceReferenceDate: 10_000)
+        let identifier = ObjectId.generate()
+        for field in ["nullableStrings", "nullableIntegers", "objectIdentifiers", "identifierSet"] {
+            let object = HotfixCollectionReviewUnsupported()
+            object.id = field
+            object.selectedProperty = field
+            object.createdAt = originalDate
+            object.modifiedAt = originalDate
+            object.nullableStrings.append(objectsIn: ["retained", nil])
+            object.nullableIntegers.insert(nil)
+            object.objectIdentifiers.append(identifier)
+            object.identifierSet.insert(identifier)
+            try await fixture.target.asyncWrite { fixture.target.add(object) }
+
+            let record = inboundRecord(
+                type: HotfixCollectionReviewUnsupported.self, id: object.id,
+                zone: fixture.adapter.recordZoneID
+            )
+            do {
+                _ = try await fixture.adapter.saveChanges(in: [record], forceSave: true)
+                XCTFail("An absent unsupported collection must reject the inbound record")
+            } catch let error as RealmSwiftRemoteRecordDecodingError {
+                guard case .malformedField(_, let property, _) = error else {
+                    return XCTFail("Unexpected decoding error: \(error)")
+                }
+                XCTAssertEqual(property, field)
+            }
+            fixture.target.refresh()
+            fixture.tracking.refresh()
+            XCTAssertEqual(Array(object.nullableStrings), ["retained", nil])
+            XCTAssertTrue(object.nullableIntegers.contains(nil))
+            XCTAssertEqual(Array(object.objectIdentifiers), [identifier])
+            XCTAssertTrue(object.identifierSet.contains(identifier))
+            XCTAssertEqual(object.modifiedAt, originalDate)
+            XCTAssertTrue(fixture.target.objects(BigSyncPendingMutation.self).isEmpty)
+            XCTAssertNil(fixture.tracking.object(
+                ofType: SyncedEntity.self, forPrimaryKey: record.recordID.recordName
+            ))
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testNullableCollectionCannotEnterContractPayload() throws {
+        let object = HotfixCollectionReviewUnsupported()
+        object.id = "nullable-contract"
+        object.selectedProperty = "nullableStrings"
+        let zone = CKRecordZone.ID(
+            zoneName: "hotfix-collection-review", ownerName: CKCurrentUserDefaultName
+        )
+        let template = inboundRecord(
+            type: HotfixCollectionReviewUnsupported.self, id: object.id, zone: zone
+        )
+        let originalDate = template["createdAt"] as? Date
+
+        XCTAssertThrowsError(try BigSyncRecordPayload.record(
+            from: object, recordID: template.recordID, template: template
+        )) { error in
+            guard let failure = error as? BigSyncRecordRebaseError,
+                  case .unsupportedField("nullableStrings") = failure else {
+                return XCTFail("Unexpected payload error: \(error)")
+            }
+        }
+        XCTAssertEqual(template["createdAt"] as? Date, originalDate)
+    }
+
+    @BigSyncBackgroundActor
+    func testAbsentSupportedCollectionsClearManagedValues() async throws {
+        let fixture = try await fixture()
+        let object = HotfixCollectionReviewSupported()
+        object.id = "supported-clear"
+        object.names.append("stale")
+        object.scores.insert(5)
+        object.urls.append(try XCTUnwrap(URL(string: "https://example.invalid/stale")))
+        try await fixture.target.asyncWrite { fixture.target.add(object) }
+
+        let record = inboundRecord(
+            type: HotfixCollectionReviewSupported.self, id: object.id,
+            zone: fixture.adapter.recordZoneID
+        )
+        _ = try await fixture.adapter.saveChanges(in: [record], forceSave: true)
+        fixture.target.refresh()
+        XCTAssertTrue(object.names.isEmpty)
+        XCTAssertTrue(object.scores.isEmpty)
+        XCTAssertTrue(object.urls.isEmpty)
+    }
+
+    @BigSyncBackgroundActor
+    func testEmptyRelationshipIdentifierCannotBeUploaded() async throws {
+        for field in ["favoriteChild", "children", "relatedChildren"] {
+            let fixture = try await fixture()
+            let child = HotfixCollectionReviewChild()
+            let parent = HotfixCollectionReviewSupported()
+            parent.id = "empty-target"
+            switch field {
+            case "favoriteChild":
+                parent.favoriteChild = child
+            case "children":
+                parent.children.append(child)
+            default:
+                parent.relatedChildren.insert(child)
+            }
+            try await fixture.target.asyncWrite {
+                fixture.target.add(parent)
+                parent.refreshChangeMetadata(explicitlyModified: true)
+            }
+            let name = parent.objectSchema.className + "." + parent.id
+            let generation = try XCTUnwrap(fixture.target.object(
+                ofType: BigSyncPendingMutation.self, forPrimaryKey: name
+            )?.generation)
+            try await fixture.adapter.didFinishImport()
+
+            do {
+                _ = try await fixture.adapter.preparedRecordsToUpload(
+                    limit: 10, restrictedToEntityType: HotfixCollectionReviewSupported.className()
+                )
+                XCTFail("An empty target identifier must reject upload preparation")
+            } catch let error as RealmSwiftAdapterError {
+                guard case .unsupportedUploadProperty(_, let property) = error else {
+                    return XCTFail("Unexpected upload error: \(error)")
+                }
+                XCTAssertEqual(property, field)
+            }
+            fixture.target.refresh()
+            fixture.tracking.refresh()
+            XCTAssertEqual(fixture.target.object(
+                ofType: BigSyncPendingMutation.self, forPrimaryKey: name
+            )?.generation, generation)
+            XCTAssertEqual(fixture.tracking.object(
+                ofType: SyncedEntity.self, forPrimaryKey: name
+            )?.pendingGeneration, generation)
+        }
     }
 
     @BigSyncBackgroundActor

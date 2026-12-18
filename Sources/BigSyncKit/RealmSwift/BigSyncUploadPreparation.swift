@@ -110,7 +110,7 @@ private struct DeferredSubmission {
 }
 
 extension RealmSwiftAdapter {
-    /// Group adjacent uploads for the same target. Non-contract rows pass
+    /// Group contract uploads for the same target. Non-contract rows pass
     /// through without opening a write or carrying Realm values into a task.
     @BigSyncBackgroundActor
     func stageUploadWindow(
@@ -118,13 +118,15 @@ extension RealmSwiftAdapter {
         existingSlotsOnly: Bool,
         validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void
     ) async throws -> [PreparedRecordUpload] {
-        var output = [PreparedRecordUpload]()
+        // Plain rows do not touch evidence and need not split a writer.
+        // Preserve both contract admission order and outgoing record order.
+        var slots = Array<PreparedRecordUpload?>(repeating: nil, count: window.count)
         var start = 0
         while start < window.count {
             try validateOwner()
             let item = window[start]
             guard let proof = item.comparisonBase, !proof.schemaSignature.isEmpty else {
-                if !existingSlotsOnly { output.append(item) }
+                if !existingSlotsOnly { slots[start] = item }
                 start += 1
                 continue
             }
@@ -132,24 +134,38 @@ extension RealmSwiftAdapter {
                   let realm = targets[item.record.recordType] else {
                 throw BigSyncRecordRebaseError.inconsistentReceipt(item.record.recordID.recordName)
             }
-            var end = start + 1
-            while end < window.count,
-                  let next = window[end].comparisonBase, !next.schemaSignature.isEmpty,
-                  next.context == proof.context, targets[window[end].record.recordType] == realm {
-                end += 1
+            var group = [PreparedRecordUpload]()
+            var indices = [CKRecord.ID: Int]()
+            while start < window.count {
+                let candidate = window[start]
+                if let next = candidate.comparisonBase, !next.schemaSignature.isEmpty {
+                    guard next.context == proof.context, targets[candidate.record.recordType] == realm else { break }
+                    guard indices.updateValue(start, forKey: candidate.record.recordID) == nil else {
+                        throw BigSyncRecordRebaseError.inconsistentReceipt(candidate.record.recordID.recordName)
+                    }
+                    group.append(candidate)
+                } else if !existingSlotsOnly {
+                    slots[start] = candidate
+                }
+                start += 1
             }
             do {
-                let staged = try await stageContractGroup(window[start..<end], context: proof.context,
+                let staged = try await stageContractGroup(group[...], context: proof.context,
                                                           in: realm, rejections: rejections,
                                                           existingSlotsOnly: existingSlotsOnly, validateOwner: validateOwner)
-                output.append(contentsOf: staged)
+                for upload in staged {
+                    guard let index = indices[upload.record.recordID] else {
+                        throw BigSyncRecordRebaseError.inconsistentReceipt(upload.record.recordID.recordName)
+                    }
+                    slots[index] = upload
+                }
             } catch BigSyncRecordContractError.evidenceCapacityExceeded {
                 // Other target groups and any replayable submissions can
                 // still drain. An empty result must never imply success.
             }
             try validateOwner()
-            start = end
         }
+        let output = slots.compactMap { $0 }
         if !window.isEmpty && output.isEmpty { throw BigSyncRecordContractError.evidenceCapacityExceeded }
         return output
     }

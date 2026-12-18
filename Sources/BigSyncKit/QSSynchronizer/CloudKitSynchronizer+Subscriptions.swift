@@ -292,13 +292,13 @@ public extension CloudKitSynchronizer {
             identifier: expectedSubscriptionID, accountFence: accountFence
         )
         if let existing {
-            guard existing is CKDatabaseSubscription else {
+            guard let existing = existing as? CKDatabaseSubscription else {
                 // A deterministic ID resolving to an incompatible server type
                 // is not safe to overwrite or adopt as our registration.
                 try persistDatabaseSubscriptionID(nil)
                 throw CocoaError(.coderValueNotFound)
             }
-            if existing.notificationInfo?.shouldSendContentAvailable == true {
+            if existing.recordType == nil, existing.notificationInfo?.shouldSendContentAvailable == true {
                 try persistDatabaseSubscriptionID(existing.subscriptionID)
                 return
             }
@@ -313,7 +313,7 @@ public extension CloudKitSynchronizer {
         let saved = try await subscriptionStore.save(subscription: subscription)
         try await revalidateSubscriptionAccountFence(accountFence)
         guard saved.subscriptionID == expectedSubscriptionID,
-              saved is CKDatabaseSubscription,
+              let saved = saved as? CKDatabaseSubscription, saved.recordType == nil,
               saved.notificationInfo?.shouldSendContentAvailable == true else {
             throw CocoaError(.coderValueNotFound)
         }
@@ -377,7 +377,7 @@ public extension CloudKitSynchronizer {
                 try persistSubscriptionID(nil, for: zoneID)
                 throw CocoaError(.coderValueNotFound)
             }
-            if zoneSubscription.notificationInfo?.shouldSendContentAvailable == true {
+            if zoneSubscription.recordType == nil, zoneSubscription.notificationInfo?.shouldSendContentAvailable == true {
                 try persistSubscriptionID(zoneSubscription.subscriptionID, for: zoneID)
                 return
             }
@@ -394,7 +394,7 @@ public extension CloudKitSynchronizer {
         try await revalidateSubscriptionAccountFence(accountFence)
         guard let saved = saved as? CKRecordZoneSubscription,
               saved.subscriptionID == expectedSubscriptionID,
-              saved.zoneID == zoneID,
+              saved.zoneID == zoneID, saved.recordType == nil,
               saved.notificationInfo?.shouldSendContentAvailable == true else {
             throw CocoaError(.coderValueNotFound)
         }

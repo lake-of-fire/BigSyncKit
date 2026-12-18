@@ -894,6 +894,14 @@ CloudKitInitialSyncEligibilityModel, BigSyncStringEncodedIntegerModel {
     }
 }
 
+@objc(BigSyncTypedLinkFixture)
+private final class BigSyncTypedLinkFixture: Object {
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+    @Persisted(primaryKey: true) var id = "parent"
+    @Persisted var child: BigSyncIntegerKeyedObject?
+    @Persisted var children: List<BigSyncIntegerKeyedObject>
+}
+
 @objc(BigSyncIntegerKeyedObject)
 private final class BigSyncIntegerKeyedObject: Object,
     ChangeMetadataRecordable {
@@ -4907,6 +4915,139 @@ final class BigSyncKitTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testFinalOrdinaryUploadValidationRechecksUnforwardedGenerationAndTarget() async throws {
+        let fixture = try await makeRealmAdapterFixture()
+        let row = BigSyncTrackedObject(id: "final-cut", createdAt: Date(), modifiedAt: Date(), explicitlyModifiedAt: nil)
+        try fixture.targetRealm.write {
+            fixture.targetRealm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await fixture.adapter.didFinishImport()
+        let prepared = try await fixture.adapter.preparedRecordsToUpload(limit: 1, restrictedToEntityType: nil)
+        XCTAssertEqual(prepared.count, 1)
+        XCTAssertNoThrow(try fixture.adapter.validateCurrentUploadTargets(prepared))
+        fixture.targetRealm.beginWrite()
+        row.isDeleted = true
+        row.refreshChangeMetadata(explicitlyModified: true)
+        XCTAssertNoThrow(try fixture.adapter.validateCurrentUploadTargets(prepared))
+        fixture.targetRealm.cancelWrite()
+        try fixture.targetRealm.write {
+            row.tags.append("newer")
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        XCTAssertThrowsError(try fixture.adapter.validateCurrentUploadTargets(prepared))
+        try await fixture.adapter.didFinishImport()
+        let current = try await fixture.adapter.preparedRecordsToUpload(limit: 1, restrictedToEntityType: nil)
+        XCTAssertEqual(current.count, 1)
+        XCTAssertNoThrow(try fixture.adapter.validateCurrentUploadTargets(current))
+        try fixture.targetRealm.write {
+            row.isDeleted = true
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        XCTAssertThrowsError(try fixture.adapter.validateCurrentUploadTargets(current))
+        try await fixture.adapter.didFinishImport()
+        let deletions = try await fixture.adapter.preparedRecordDeletions(limit: 1, restrictedToEntityType: nil)
+        XCTAssertEqual(deletions.first?.recordID, current.first?.record.recordID)
+    }
+
+    @BigSyncBackgroundActor
+    func testSameBindingForeignPriorityCannotStarveEligibleWork() async throws {
+        let type = BigSyncTrackedObject.className()
+        let f = try await makeRealmAdapterFixture(
+            accountScopePropertyByClassName: [type: "cloudKitAccountScopeIdentifier"],
+            priorityEntityTypeNames: [type])
+        try await f.adapter.activateAccountScope("account-a")
+        let current = BigSyncIntegerKeyedObject()
+        current.id = 42
+        let stale = BigSyncTrackedObject(id: "foreign", createdAt: Date(), modifiedAt: Date(), explicitlyModifiedAt: nil)
+        stale.cloudKitAccountScopeIdentifier = "account-b"
+        try f.targetRealm.write {
+            f.targetRealm.add(stale)
+            f.targetRealm.add(current)
+            current.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await f.adapter.didFinishImport()
+        let row = SyncedEntity(entityType: type, identifier: type + ".foreign", state: SyncedEntityState.changed.rawValue)
+        row.setPendingMutation(generation: "foreign", replicaBindingGenerationIdentifier: nil)
+        try f.persistenceRealm.write { f.persistenceRealm.add(row) }
+        let records = try await f.adapter.preparedRecordsToUpload(limit: 1, restrictedToEntityType: nil)
+        XCTAssertEqual(records.map(\.record.recordType), [BigSyncIntegerKeyedObject.className()])
+    }
+
+    @BigSyncBackgroundActor
+    func testCleanupPagesDoNotSkipRowsAndRetainUnrelatedIntent() async throws {
+        let f = try await makeRealmAdapterFixture()
+        let type = BigSyncTrackedObject.className()
+        try f.persistenceRealm.write {
+            for index in 0...520 {
+                let row = SyncedEntity(entityType: type, identifier: type + ".\(index)",
+                    state: (index == 520 ? SyncedEntityState.synced : .deletedRemotely).rawValue)
+                f.persistenceRealm.add(row)
+                let relationship = PendingRelationship()
+                relationship.forSyncedEntity = row
+                relationship.relationshipName = "link"
+                f.persistenceRealm.add(relationship)
+            }
+        }
+        try await f.adapter.cleanUp()
+        XCTAssertEqual(f.persistenceRealm.objects(SyncedEntity.self).count, 1)
+        let pending = f.persistenceRealm.objects(PendingRelationship.self)
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertEqual(pending.first?.forSyncedEntity?.identifier, type + ".520")
+    }
+
+    @BigSyncBackgroundActor
+    func testAbsentAndRepeatedDeletionsDoNotReportNewData() async throws {
+        let f = try await makeRealmAdapterFixture()
+        let type = BigSyncTrackedObject.className()
+        let absent = makeRecord(type: type, id: "absent", zoneID: f.adapter.recordZoneID)
+        let missing = try await f.adapter.deleteRecords(with: [absent.recordID])
+        XCTAssertFalse(InboundProcessingOutcomes(deletionResults: missing).appliedModelChanges)
+        let row = BigSyncTrackedObject(id: "present", createdAt: Date(), modifiedAt: Date(), explicitlyModifiedAt: nil)
+        try f.targetRealm.write { f.targetRealm.add(row) }
+        let id = makeRecord(type: type, id: row.id, zoneID: f.adapter.recordZoneID).recordID
+        let first = try await f.adapter.deleteRecords(with: [id])
+        XCTAssertTrue(InboundProcessingOutcomes(deletionResults: first).appliedModelChanges)
+        let replay = try await f.adapter.deleteRecords(with: [id])
+        XCTAssertFalse(InboundProcessingOutcomes(deletionResults: replay).appliedModelChanges)
+        f.targetRealm.refresh()
+        XCTAssertTrue(row.isDeleted)
+    }
+
+    func testPushResultDistinguishesServerEventsFromModelApplication() {
+        let id = CKRecord.ID(recordName: "Test.row")
+        let event = InboundEventIdentity(ordinal: 0, entityType: "Test", recordID: id)
+        var outcomes = InboundProcessingOutcomes()
+        for disposition in [InboundLiveDisposition.unchanged, .preservedImmutable, .ignoredExplicitAuthority,
+                            .preservedPendingLocal(generation: "g"), .validatedAuthoritativeOwnUpload,
+                            .quarantined(lineageID: "q")] {
+            outcomes.liveResults.append(.init(event: event, disposition: disposition))
+        }
+        outcomes.deletionResults.append(.init(event: event, disposition: .alreadyDeleted))
+        XCTAssertFalse(outcomes.appliedModelChanges)
+        outcomes.liveResults.append(.init(event: event, disposition: .applied))
+        XCTAssertTrue(outcomes.appliedModelChanges)
+        outcomes.liveResults = []
+        outcomes.deletionResults.append(.init(event: event, disposition: .appliedTombstone))
+        XCTAssertTrue(outcomes.appliedModelChanges)
+    }
+
+    @BigSyncBackgroundActor
+    func testAssetDirectoryCreationCanRecoverOnSameManager() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let owner = RealmAdapterFixtureOwner(testCase: self)
+        owner.ownDirectory(root)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let collision = root.appendingPathComponent("assets")
+        try Data([0]).write(to: collision)
+        let manager = PersistentAssetManager(identifier: "assets", rootDirectoryURL: root)
+        XCTAssertThrowsError(try manager.store(data: Data([1]), forRecordID: "row", propertyName: "data"))
+        try FileManager.default.moveItem(at: collision, to: root.appendingPathComponent("previous"))
+        let url = try manager.store(data: Data([1]), forRecordID: "row", propertyName: "data")
+        XCTAssertEqual(try Data(contentsOf: url), Data([1]))
+    }
+
+    @BigSyncBackgroundActor
     func testStalePriorityBindingDoesNotStarveCurrentUnprioritizedWork()
     async throws {
         let priorityType = BigSyncTrackedObject.className()
@@ -5814,6 +5955,30 @@ final class BigSyncKitTests: XCTestCase {
         )
 
         XCTAssertFalse(adapter.hasChanges(record: record, object: parent))
+    }
+
+    func testRelationshipComparisonPreservesByteDistinctUnicodeKeys() {
+        let adapter = makeRelationshipComparisonAdapter()
+        let child = BigSyncRelationshipChild()
+        child.id = "\u{00e9}"
+        let parent = BigSyncRelationshipParent()
+        parent.id = "unicode"
+        parent.children.append(child)
+        parent.relatedChildren.insert(child)
+        parent.favoriteChild = child
+        let prefix = BigSyncRelationshipChild.className() + "."
+        let replacement = prefix + "e\u{0301}"
+        for property in ["children", "relatedChildren", "favoriteChild"] {
+            let record = makeRelationshipParentRecord(parent: parent, zoneID: adapter.recordZoneID,
+                childRecordNames: [prefix + child.id])
+            XCTAssertFalse(adapter.hasChanges(record: record, object: parent))
+            if property == "favoriteChild" {
+                record[property] = replacement as CKRecordValue
+            } else {
+                record[property] = [replacement] as CKRecordValue
+            }
+            XCTAssertTrue(adapter.hasChanges(record: record, object: parent), property)
+        }
     }
 
     func testServerComparisonAcceptsRecordNameRelationships() {
@@ -11082,6 +11247,32 @@ final class BigSyncKitTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testTypedRelationshipAliasesAreRejectedBeforeDeferral() async throws {
+        let f = try await makeRealmAdapterFixture()
+        let row = BigSyncTypedLinkFixture()
+        let record = CKRecord(recordType: BigSyncTypedLinkFixture.className())
+        let child = BigSyncIntegerKeyedObject.className()
+        for key in ["child", "children"] {
+            let property = try XCTUnwrap(row.objectSchema.properties.first { $0.name == key })
+            for suffix in ["001", "1"] {
+                let value = child + "." + suffix
+                if key == "child" { record[key] = value as CKRecordValue }
+                else { record[key] = [value] as CKRecordValue }
+                var pending = [PendingRelationshipRequest]()
+                if suffix == "001" {
+                    XCTAssertThrowsError(try f.adapter.applyChange(property: property, record: record, object: row,
+                        syncedEntityIdentifier: "parent", pendingRelationships: &pending))
+                    XCTAssertTrue(pending.isEmpty)
+                } else {
+                    try f.adapter.applyChange(property: property, record: record, object: row,
+                        syncedEntityIdentifier: "parent", pendingRelationships: &pending)
+                    XCTAssertEqual(pending.count, 1)
+                }
+            }
+        }
+    }
+
+    @BigSyncBackgroundActor
     func testRelationshipListRejectsWrongEntityType() async throws {
         try await assertMalformedRelationshipDoesNotApply(
             field: "children",
@@ -12671,6 +12862,119 @@ final class BigSyncKitTests: XCTestCase {
             fixture.persistenceRealm.objects(PendingRelationship.self).isEmpty
         )
     }
+
+    @BigSyncBackgroundActor
+    func testDeferredLinksKeepUnicodeParentIdentitiesSeparate() async throws {
+        let f = try await makeRealmAdapterFixture()
+        let parents = [BigSyncRelationshipParent(), BigSyncRelationshipParent()]
+        let children = [BigSyncRelationshipChild(), BigSyncRelationshipChild()]
+        parents[0].id = "\u{00e9}"
+        parents[1].id = "e\u{0301}"
+        children[0].id = "first"
+        children[1].id = "second"
+        try f.targetRealm.write {
+            f.targetRealm.add(parents)
+            f.targetRealm.add(children)
+        }
+        let type = BigSyncRelationshipParent.className()
+        try f.persistenceRealm.write {
+            for (parent, child) in zip(parents, children) {
+                let entity = SyncedEntity(entityType: type, identifier: type + "." + parent.id,
+                                          state: SyncedEntityState.synced.rawValue)
+                f.persistenceRealm.add(entity)
+                let intent = PendingRelationship()
+                intent.forSyncedEntity = entity
+                intent.relationshipName = "favoriteChild"
+                intent.targetIdentifier = child.id
+                f.persistenceRealm.add(intent)
+            }
+        }
+        try await f.adapter.persistImportedChanges()
+        f.targetRealm.refresh()
+        XCTAssertEqual(parents.compactMap { $0.favoriteChild?.id }, ["first", "second"])
+        XCTAssertTrue(f.persistenceRealm.objects(PendingRelationship.self).isEmpty)
+    }
+
+    @BigSyncBackgroundActor
+    func testReplayedLinksRetireWithoutReportingAnotherModelChange() async throws {
+        let f = try await makeRealmAdapterFixture()
+        let parent = BigSyncRelationshipParent()
+        parent.id = "replayed"
+        let first = BigSyncRelationshipChild(), second = BigSyncRelationshipChild()
+        first.id = "first"
+        second.id = "second"
+        parent.favoriteChild = first
+        parent.children.append(objectsIn: [first, second, first])
+        parent.relatedChildren.insert(first)
+        parent.relatedChildren.insert(second)
+        try f.targetRealm.write { f.targetRealm.add(parent) }
+        let type = BigSyncRelationshipParent.className()
+        let name = type + "." + parent.id
+        try f.persistenceRealm.write {
+            f.persistenceRealm.add(SyncedEntity(entityType: type, identifier: name,
+                state: SyncedEntityState.synced.rawValue))
+        }
+        func request(_ field: String, _ ids: [String]) -> PendingRelationshipRequest {
+            .init(name: field, syncedEntityID: name, targetIdentifiers: ids,
+                  sourceRecordChangeTag: nil, expectedModifiedAt: parent.modifiedAt, expectedExplicitlyModifiedAt: nil)
+        }
+        try await f.adapter.persistPendingRelationships([
+            request("children", [first.id, second.id, first.id]),
+            request("relatedChildren", [second.id, first.id, second.id]),
+            request("favoriteChild", [first.id])
+        ])
+        let replay = try await f.adapter.persistImportedChangesReportingMutation()
+        XCTAssertFalse(replay)
+        XCTAssertTrue(f.persistenceRealm.objects(PendingRelationship.self).isEmpty)
+        try await f.adapter.persistPendingRelationships([
+            request("children", [first.id, first.id, second.id]),
+            request("relatedChildren", [second.id, second.id]),
+            request("favoriteChild", [])
+        ])
+        let changed = try await f.adapter.persistImportedChangesReportingMutation()
+        XCTAssertTrue(changed)
+        f.targetRealm.refresh()
+        XCTAssertEqual(Array(parent.children.map(\.id)), ["first", "first", "second"])
+        XCTAssertEqual(Array(parent.relatedChildren.map(\.id)), ["second"])
+        XCTAssertNil(parent.favoriteChild)
+        XCTAssertTrue(f.persistenceRealm.objects(PendingRelationship.self).isEmpty)
+    }
+
+#if DEBUG
+    @BigSyncBackgroundActor
+    func testReplacementWithCanonicallyEquivalentTargetSurvivesTrackingCleanup() async throws {
+        let f = try await makeRealmAdapterFixture()
+        let parent = BigSyncRelationshipParent()
+        parent.id = "replacement"
+        let first = BigSyncRelationshipChild(), second = BigSyncRelationshipChild()
+        first.id = "\u{00e9}"
+        second.id = "e\u{0301}"
+        try f.targetRealm.write { f.targetRealm.add([first, second, parent]) }
+        let type = BigSyncRelationshipParent.className()
+        let name = type + "." + parent.id
+        try f.persistenceRealm.write {
+            f.persistenceRealm.add(SyncedEntity(entityType: type, identifier: name,
+                state: SyncedEntityState.synced.rawValue))
+        }
+        let requests = [first.id, second.id].map { id in
+            PendingRelationshipRequest(name: "favoriteChild", syncedEntityID: name,
+                targetIdentifiers: [id], sourceRecordChangeTag: nil,
+                expectedModifiedAt: parent.modifiedAt, expectedExplicitlyModifiedAt: nil)
+        }
+        try await f.adapter.persistPendingRelationships([requests[0]])
+        f.adapter._testAfterPendingRelationshipTargetWrite = {
+            try await f.adapter.persistPendingRelationships([requests[1]])
+        }
+        defer { f.adapter._testAfterPendingRelationshipTargetWrite = nil }
+        try await f.adapter.persistImportedChanges()
+        f.adapter._testAfterPendingRelationshipTargetWrite = nil
+        XCTAssertEqual(f.persistenceRealm.objects(PendingRelationship.self).count, 1)
+        try await f.adapter.persistImportedChanges()
+        f.targetRealm.refresh()
+        XCTAssertTrue(try XCTUnwrap(parent.favoriteChild).isSameObject(as: second))
+        XCTAssertTrue(f.persistenceRealm.objects(PendingRelationship.self).isEmpty)
+    }
+#endif
 
     private enum DeferredRelationshipProvisionalTrackingChange: Sendable {
         case deletedLocally

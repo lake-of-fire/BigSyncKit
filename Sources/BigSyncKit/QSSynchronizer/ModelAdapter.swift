@@ -204,6 +204,8 @@ struct InboundIdentityQuarantineEvidence: Sendable, Equatable {
 public struct InboundLiveResult: Sendable, Equatable {
     public let event: InboundEventIdentity
     public let disposition: InboundLiveDisposition
+    // A receipt can advance server evidence without changing the target.
+    let didApplyModelChange: Bool
     let identityQuarantineEvidence: InboundIdentityQuarantineEvidence?
 
     public init(
@@ -216,10 +218,17 @@ public struct InboundLiveResult: Sendable, Equatable {
     init(
         event: InboundEventIdentity,
         disposition: InboundLiveDisposition,
+        didApplyModelChange: Bool? = nil,
         identityQuarantineEvidence: InboundIdentityQuarantineEvidence?
     ) {
         self.event = event
         self.disposition = disposition
+        self.didApplyModelChange = didApplyModelChange ?? {
+            switch disposition {
+            case .applied, .deferred: return true
+            default: return false
+            }
+        }()
         self.identityQuarantineEvidence = identityQuarantineEvidence
     }
 }
@@ -227,6 +236,8 @@ public struct InboundLiveResult: Sendable, Equatable {
 public struct InboundDeletionResult: Sendable, Equatable {
     public let event: InboundEventIdentity
     public let disposition: InboundDeletionDisposition
+    // A receipt can advance server evidence without changing the target.
+    let didApplyModelChange: Bool
     let identityQuarantineEvidence: InboundIdentityQuarantineEvidence?
 
     public init(
@@ -239,10 +250,12 @@ public struct InboundDeletionResult: Sendable, Equatable {
     init(
         event: InboundEventIdentity,
         disposition: InboundDeletionDisposition,
+        didApplyModelChange: Bool? = nil,
         identityQuarantineEvidence: InboundIdentityQuarantineEvidence?
     ) {
         self.event = event
         self.disposition = disposition
+        self.didApplyModelChange = didApplyModelChange ?? (disposition == .appliedTombstone)
         self.identityQuarantineEvidence = identityQuarantineEvidence
     }
 }

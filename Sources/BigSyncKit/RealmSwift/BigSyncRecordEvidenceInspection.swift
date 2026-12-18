@@ -151,7 +151,7 @@ extension RealmSwiftAdapter {
     ) throws -> BigSyncRecordEvidenceInspection {
         var result = BigSyncRecordEvidenceInspection()
         guard BigSyncRecordBaseline.isEnabled(in: realm) else { return result }
-        let schemaNames = Set(realm.schema.objectSchema.map(\.className))
+        let schemaNames = BigSyncRealmConfiguration.facts(for: realm).schemaNames
         let registeredContracts = modelTypes.filter {
             !excludedClassNames.contains($0.key)
                 && schemaNames.contains($0.key)
@@ -162,6 +162,15 @@ extension RealmSwiftAdapter {
               schemaNames.contains(BigSyncRecordConflict.className()) else {
             if !registeredContracts.isEmpty { result.issues.append("comparison-evidence-schema-missing") }
             return result
+        }
+        // Compile the default contract once per type for this immutable
+        // inspection. Keep dynamic field exclusions tied to each live value.
+        var contracts = [String: BigSyncCompiledRecordContract]()
+        func compiledContract(_ type: Object.Type, entityType: String) throws -> BigSyncCompiledRecordContract? {
+            if let contract = contracts[entityType] { return contract }
+            let contract = try BigSyncCompiledRecordContract.compile(type)
+            contracts[entityType] = contract
+            return contract
         }
         func ownedType(for name: String) -> (String, Object.Type)? {
             guard let separator = name.firstIndex(of: ".") else { return nil }
@@ -206,7 +215,7 @@ extension RealmSwiftAdapter {
             }
             result.acceptedBaselineCount += 1
             do {
-                guard let compiled = try BigSyncCompiledRecordContract.compile(type),
+                guard let compiled = try compiledContract(type, entityType: entityType),
                       !baseline.schemaSignature.isEmpty,
                       !baseline.revision.isEmpty,
                       let systemFields = baseline.acceptedSystemFields else {
@@ -237,7 +246,8 @@ extension RealmSwiftAdapter {
                     }
                     continue
                 }
-                let expectedKeys = Set(BigSyncRecordFingerprint.properties(of: object).map(\.name))
+                let properties = BigSyncRecordFingerprint.properties(of: object)
+                let expectedKeys = Set(properties.map(\.name))
                 let digests = try baseline.checkedFieldDigests()
                 guard Set(digests.keys) == expectedKeys,
                       digests.values.allSatisfy({ $0.count == 32 }) else {
@@ -246,7 +256,7 @@ extension RealmSwiftAdapter {
                 }
                 let mutation = realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)
                 if mutation.map({ eligible($0, entityType: entityType) }) != true,
-                   try BigSyncRecordFingerprint.fields(of: object) != digests {
+                   try BigSyncRecordFingerprint.fields(of: object, properties: properties) != digests {
                     result.issues.append("accepted-comparison-unexplained-local-value:\(name)")
                 }
             } catch {
@@ -265,7 +275,7 @@ extension RealmSwiftAdapter {
                 result.issues.append("orphaned-active-submission:\(name)")
             }
             do {
-                guard let compiled = try BigSyncCompiledRecordContract.compile(type) else {
+                guard let compiled = try compiledContract(type, entityType: entityType) else {
                     result.issues.append("active-submission-representation-inconsistent:\(name)")
                     continue
                 }
