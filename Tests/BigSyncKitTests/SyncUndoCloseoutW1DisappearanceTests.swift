@@ -219,7 +219,7 @@ extension SyncUndoCloseoutW1Tests {
         _ = try await deliver([tagged(newer, "accepted-B")], to: adapter)
         let current = try await adapter.preparedRecordsToUpload(limit: 50, restrictedToEntityType: nil)
         let base = try XCTUnwrap(realm.objects(BigSyncRecordBaseline.self).first)
-        let revision = base.revision, fields = base.fieldDigests, system = base.acceptedSystemFields
+        let revision = base.revision, fields = try base.checkedFieldDigests(), system = base.acceptedSystemFields
         let identity = realm.objects(BigSyncRecordSubmission.self).first?.candidateIdentity
         let generation = realm.objects(BigSyncPendingMutation.self).first?.generation
         let tracked = try XCTUnwrap(adapter.realmProvider?.persistenceRealm?.objects(SyncedEntity.self).first)
@@ -227,7 +227,7 @@ extension SyncUndoCloseoutW1Tests {
         try await adapter.requeueMissingServerRecords([incoming.recordID], matchingPreparedUploads: old)
         try await adapter.didUpload(savedRecords: old.map(\.record), matchingPreparedUploads: old)
         XCTAssertEqual(base.revision, revision)
-        XCTAssertEqual(base.fieldDigests, fields)
+        XCTAssertEqual(try base.checkedFieldDigests(), fields)
         XCTAssertEqual(base.acceptedSystemFields, system)
         XCTAssertEqual(base.serverChangeTag, "accepted-B")
         XCTAssertFalse(base.isComparisonInvalidated)

@@ -69,7 +69,10 @@ struct BigSyncCompiledRecordContract {
     }
     static func compile(_ object: Object) throws -> Self? { try DisappearanceCallbacks.compile?(); return object is HarnessLegacyNote ? nil : Self() }
 }
-enum BigSyncRecordFingerprint { static func fields(of object: Object) throws -> [String: Data] { [:] } }
+enum BigSyncRecordFingerprint {
+    static let trueDigest = Data([1])
+    static func fields(of object: Object) throws -> [String: Data] { [:] }
+}
 enum BigSyncRecordLifecycle { static func isPhysicalDeletion(_ object: Object) -> Bool { DisappearanceCallbacks.lifecycle?(); return (object as? SoftDeletable)?.isDeleted == true } }
 final class BigSyncRecordBaseline: Object {
     var recordName = ""
@@ -81,6 +84,7 @@ final class BigSyncRecordBaseline: Object {
     var fields = [String: Data]()
     var serverChangeTag: String? = "accepted-tag"
     var acceptedSystemFields: Data? = Data([1])
+    func checkedFieldDigests() throws -> [String: Data] { fields }
     override func copyRow() -> Object {
         let r = BigSyncRecordBaseline(); r.recordName = recordName; r.namespace = namespace
         r.schemaSignature = schemaSignature; r.revision = revision; r.isComparisonInvalidated = isComparisonInvalidated

@@ -248,7 +248,7 @@ final class IncomingRepresentationSemanticRecordTests: XCTestCase {
         XCTAssertNil(object.optionalText)
         XCTAssertFalse(object.isDeleted)
         XCTAssertEqual(
-            baseline.fieldDigests,
+            try baseline.checkedFieldDigests(),
             try BigSyncRecordFingerprint.fields(of: object)
         )
         let decoded = try fixture.adapter.decodedComparisonObject(
@@ -256,7 +256,7 @@ final class IncomingRepresentationSemanticRecordTests: XCTestCase {
             type: IncomingRepresentationSemanticRecord.self
         )
         XCTAssertEqual(
-            baseline.fieldDigests,
+            try baseline.checkedFieldDigests(),
             try BigSyncRecordFingerprint.fields(of: decoded)
         )
         XCTAssertTrue(fixture.realm.objects(BigSyncPendingMutation.self).isEmpty)
@@ -305,12 +305,12 @@ final class IncomingRepresentationSemanticRecordTests: XCTestCase {
         XCTAssertEqual(object.count, 0)
         XCTAssertFalse(object.enabled)
         XCTAssertNotEqual(baseline.revision, originalRevision)
-        XCTAssertEqual(baseline.fieldDigests, try BigSyncRecordFingerprint.fields(of: object))
+        XCTAssertEqual(try baseline.checkedFieldDigests(), try BigSyncRecordFingerprint.fields(of: object))
         let decoded = try fixture.adapter.decodedComparisonObject(
             incoming,
             type: IncomingRepresentationSemanticRecord.self
         )
-        XCTAssertEqual(baseline.fieldDigests, try BigSyncRecordFingerprint.fields(of: decoded))
+        XCTAssertEqual(try baseline.checkedFieldDigests(), try BigSyncRecordFingerprint.fields(of: decoded))
         XCTAssertNotEqual(
             fixture.realm.object(
                 ofType: BigSyncPendingMutation.self,
@@ -343,7 +343,7 @@ final class IncomingRepresentationSemanticRecordTests: XCTestCase {
             )
         )
         let revision = baseline.revision
-        let fields = baseline.fieldDigests
+        let fields = try baseline.checkedFieldDigests()
 
         let malformed = record(fixture, time: 20)
         malformed["optionalText"] = 42 as CKRecordValue
@@ -358,7 +358,7 @@ final class IncomingRepresentationSemanticRecordTests: XCTestCase {
         XCTAssertEqual(object.count, 37)
         XCTAssertTrue(object.enabled)
         XCTAssertEqual(baseline.revision, revision)
-        XCTAssertEqual(baseline.fieldDigests, fields)
+        XCTAssertEqual(try baseline.checkedFieldDigests(), fields)
         XCTAssertTrue(fixture.realm.objects(BigSyncPendingMutation.self).isEmpty)
         XCTAssertTrue(fixture.realm.objects(BigSyncRecordSubmission.self).isEmpty)
     }

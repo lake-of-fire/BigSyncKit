@@ -195,7 +195,7 @@ final class RecordFingerprintMapShapeTests: XCTestCase {
         )
         XCTAssertTrue(incoming.contains("optionalInts"))
         let accepted = try XCTUnwrap(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: "record"))
-        XCTAssertEqual(accepted.fieldDigests, base)
+        XCTAssertEqual(try accepted.checkedFieldDigests(), base)
         XCTAssertEqual(accepted.revision, "accepted")
     }
 }

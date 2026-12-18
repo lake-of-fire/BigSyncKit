@@ -71,7 +71,7 @@ final class BigSyncLifetimeIDTests: XCTestCase {
                 fields: fields, serverChangeTag: "version-2", in: realm))
         }
         XCTAssertNotEqual(baseline.revision, revision)
-        XCTAssertEqual(baseline.fieldDigests, fields)
+        XCTAssertEqual(try baseline.checkedFieldDigests(), fields)
     }
 
     func testAutomaticSchemaDiscoveryDoesNotEnableRebasing() {

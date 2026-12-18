@@ -85,7 +85,7 @@ final class SyncRecordReceiptTests: XCTestCase {
         let name = sent.recordID.recordName
         let generation = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name)?.generation)
         let base = try XCTUnwrap(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: name))
-        let namespace = base.namespace, fields = base.fieldDigests
+        let namespace = base.namespace, fields = try base.checkedFieldDigests()
         // Advance only accepted comparison evidence, as can happen before the
         // later tracking transaction completes. Never mutate SDK system fields.
         try realm.write {

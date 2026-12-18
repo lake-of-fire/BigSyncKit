@@ -1,7 +1,72 @@
 import CloudKit
+import CoreFoundation
 import CryptoKit
 import Foundation
 import RealmSwift
+
+/// Keep small exports in memory. Large payloads are file-backed while the
+/// binary plist writer builds its object table. Unlink each private file
+/// immediately after mapping it, including on cancellation and write errors.
+struct ConflictExportBuffer {
+    static let memoryLimit = 4 * 1024 * 1024
+    private(set) var residentBytes = 0
+    private(set) var usesMapping = false
+
+    mutating func preserve(_ bytes: Data) throws -> Data {
+        try Task.checkCancellation()
+        if bytes.count <= Self.memoryLimit - residentBytes {
+            residentBytes += bytes.count
+            return bytes
+        }
+        usesMapping = true
+        return try Self.mapped { url in
+            try bytes.write(to: url, options: .withoutOverwriting)
+            return bytes.count
+        }
+    }
+
+    private static func mapped(write: (URL) throws -> Int) throws -> Data {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.resolvingSymlinksInPath()
+        let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false,
+                                    attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("archive")
+        let count = try write(url)
+        try Task.checkCancellation()
+        let result = try Data(contentsOf: url, options: .alwaysMapped)
+        guard result.count == count else { throw CocoaError(.fileWriteUnknown) }
+        return result
+    }
+
+    static func encode(_ propertyList: [String: Any], mapped: Bool) throws -> Data {
+        try Task.checkCancellation()
+        if !mapped {
+            return try PropertyListSerialization.data(fromPropertyList: propertyList, format: .binary, options: 0)
+        }
+        return try Self.mapped { url in
+            guard let stream = CFWriteStreamCreateWithFile(nil, url as CFURL),
+                  CFWriteStreamOpen(stream) else { throw CocoaError(.fileWriteUnknown) }
+            defer { CFWriteStreamClose(stream) }
+            var error: Unmanaged<CFError>?
+            let count = CFPropertyListWrite(propertyList as NSDictionary, stream, .binaryFormat_v1_0, 0, &error)
+            if let error { throw error.takeRetainedValue() as Error }
+            guard count > 0 else { throw CocoaError(.fileWriteUnknown) }
+            return count
+        }
+    }
+}
+
+public enum BigSyncConflictArchive {
+    /// Preserve the caller's versioned envelope without allocating a second
+    /// archive-sized heap buffer around already encoded adapter snapshots.
+    public static func encode(archives: [Data], format: String) throws -> Data {
+        let total = archives.reduce(0) { $0 + $1.count }
+        return try ConflictExportBuffer.encode(["format": format, "archives": archives],
+            mapped: total > ConflictExportBuffer.memoryLimit)
+    }
+}
 
 extension BigSyncRecordRebaseContext {
     func ownsArchive(namespace candidate: String) -> Bool {
@@ -270,6 +335,7 @@ extension RealmSwiftAdapter {
         }
         var snapshots = [[String: Any]]()
         var identities = Set<String>()
+        var buffer = ConflictExportBuffer()
         for realm in targets {
             guard BigSyncRealmConfiguration.facts(for: realm).hasConflicts else { continue }
             let snapshot = committedRealmReadSnapshot(in: realm)
@@ -278,17 +344,21 @@ extension RealmSwiftAdapter {
             for row in snapshot.objects(BigSyncRecordConflict.self).where({ !$0.isPreservationReceipt })
                 where context.ownsArchive(namespace: row.namespace) {
                 guard identities.insert(row.id).inserted else { continue }
-                snapshots.append(["id": row.id, "recordName": row.recordName,
+                try Task.checkCancellation()
+                try autoreleasepool {
+                    snapshots.append(["id": row.id, "recordName": row.recordName,
                     "entityType": row.entityType, "generation": row.generation,
                     "historicalBinding": row.namespace != context.namespace,
                     "schemaSignature": row.schemaSignature, "reason": row.reason,
                     "createdAt": row.createdAt, "resolved": row.isResolved,
-                    "localPayload": row.localPayload, "incomingPayload": row.incomingPayload])
+                        "localPayload": try buffer.preserve(row.localPayload),
+                        "incomingPayload": try buffer.preserve(row.incomingPayload)])
+                }
             }
         }
         try Task.checkCancellation()
         guard realmProvider === provider, recordRebaseContext == context else { throw CancellationError() }
-        return try PropertyListSerialization.data(fromPropertyList:
-            ["format": "BigSyncPreservedConflicts-v1", "records": snapshots], format: .binary, options: 0)
+        return try ConflictExportBuffer.encode(
+            ["format": "BigSyncPreservedConflicts-v1", "records": snapshots], mapped: buffer.usesMapping)
     }
 }

@@ -141,7 +141,7 @@ final class SyncRecordReceiptValidationTests: XCTestCase {
         let validName = valid.record.recordID.recordName
         let before = generations(in: realm)
         let base = try XCTUnwrap(realm.object(ofType: BigSyncRecordBaseline.self, forPrimaryKey: staleName))
-        let fields = base.fieldDigests, namespace = base.namespace
+        let fields = try base.checkedFieldDigests(), namespace = base.namespace
         try realm.write {
             BigSyncRecordBaseline.install(recordName: staleName, namespace: namespace,
                 fields: fields, serverChangeTag: "later-accepted-version", in: realm)

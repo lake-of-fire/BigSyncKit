@@ -12,11 +12,17 @@ enum CloudKitAccountAvailability: Equatable, Sendable {
         let constraints = CloudKitRetryConstraints(error)
         return .cloudKitFailure(
             retryAfter: constraints.serverMinimum,
-            allowsRetry: constraints.isErrorGraphComplete
-                && !constraints.blocksAccountOperations
-                && !constraints.requestsTokenRecovery
-                && (!constraints.hasRetryDirective || constraints.requiresDeferredRetry)
+            allowsRetry: constraints.allowsAccountAvailabilityRetry
         )
+    }
+}
+
+extension CloudKitRetryConstraints {
+    var allowsAccountAvailabilityRetry: Bool {
+        isErrorGraphComplete
+            && !blocksAccountOperations
+            && !requestsTokenRecovery
+            && (!hasRetryDirective || requiresDeferredRetry)
     }
 }
 

@@ -128,7 +128,11 @@ enum BigSyncRecordLifecycle {
     static func noteContextToClear(_ object: Object) -> Set<String> {
         guard (object as? SoftDeletable)?.isDeleted == true,
               usesVersionedNoteDeletion(type(of: object)) else { return [] }
-        return Set(BigSyncRecordFingerprint.properties(of: object).compactMap { property in
+        return noteContextToClear(properties: BigSyncRecordFingerprint.properties(of: object))
+    }
+
+    static func noteContextToClear(properties: [Property]) -> Set<String> {
+        Set(properties.compactMap { property in
             guard property.isOptional, !property.isArray, !property.isMap, !property.isSet,
                   property.name != "isDeleted", property.name != "text" else { return nil }
             return property.name
@@ -139,12 +143,18 @@ enum BigSyncRecordLifecycle {
     static func scrubDeletedNote(_ object: Object) -> Bool {
         guard (object as? SoftDeletable)?.isDeleted == true,
               usesVersionedNoteDeletion(type(of: object)) else { return false }
+        return scrubDeletedNote(object, clearing: noteContextToClear(object))
+    }
+
+    /// The caller has already resolved the model's versioned-note policy.
+    @discardableResult
+    static func scrubDeletedNote(_ object: Object, clearing context: @autoclosure () -> Set<String>) -> Bool {
         var changed = false
         if (object["text"] as? String)?.isEmpty == false {
             object.setValue("", forKey: "text")
             changed = true
         }
-        for field in noteContextToClear(object) {
+        for field in context() {
             if let value = object[field], !(value is NSNull) {
                 object.setValue(nil, forKey: field)
                 changed = true
