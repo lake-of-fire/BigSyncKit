@@ -10,6 +10,12 @@ private actor PriorityReplayStore: CloudKitRecordStore, CloudKitRecordFetching {
     private(set) var lookups = [CKRecord.ID]()
     private(set) var saves = [String]()
     private(set) var deletes = [CKRecord.ID]()
+    private let beforeAssetRead: (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
+    private(set) var uploadedBytes: Data?
+
+    init(beforeAssetRead: (@BigSyncBackgroundActor @Sendable () async throws -> Void)? = nil) {
+        self.beforeAssetRead = beforeAssetRead
+    }
 
     func fetchRecords(with recordIDs: [CKRecord.ID]) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
         lookups += recordIDs
@@ -19,6 +25,10 @@ private actor PriorityReplayStore: CloudKitRecordStore, CloudKitRecordFetching {
     func modifyRecords(saving records: [CKRecord], deleting recordIDs: [CKRecord.ID],
         savePolicy: CKModifyRecordsOperation.RecordSavePolicy, atomically: Bool)
         async throws -> CloudKitRecordMutationResults {
+        if let beforeAssetRead, let asset = records.first?["bytes"] as? CKAsset {
+            try await beforeAssetRead()
+            uploadedBytes = try Data(contentsOf: XCTUnwrap(asset.fileURL))
+        }
         saves += records.map(\.recordType)
         deletes += recordIDs
         return .init(saveResults: Dictionary(uniqueKeysWithValues: records.map { ($0.recordID, .success($0)) }),
@@ -537,6 +547,30 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testTerminalAssetCleanupIsolatesLiveOwnersAndReclaimsAbandonedSlots() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        realmFixtureOwner.ownDirectory(root)
+        var first: PersistentAssetManager? = PersistentAssetManager(identifier: "shared", rootDirectoryURL: root)
+        var second: PersistentAssetManager? = PersistentAssetManager(identifier: "shared", rootDirectoryURL: root)
+        let firstBytes = Data([1, 2, 3])
+        let firstURL = try XCTUnwrap(first).store(data: firstBytes, forRecordID: "row", propertyName: "bytes")
+        let secondURL = try XCTUnwrap(second).store(data: Data([4]), forRecordID: "row", propertyName: "bytes")
+        XCTAssertNotEqual(firstURL.deletingLastPathComponent(), secondURL.deletingLastPathComponent())
+
+        try XCTUnwrap(second).clearAssetFiles()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secondURL.path))
+        XCTAssertEqual(try Data(contentsOf: firstURL), firstBytes)
+
+        let abandonedURL = try XCTUnwrap(second).store(data: Data([5]), forRecordID: "row", propertyName: "bytes")
+        first = nil
+        second = nil
+        let restarted = PersistentAssetManager(identifier: "shared", rootDirectoryURL: root)
+        restarted.clearAssetFiles()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abandonedURL.path))
+    }
+
+    @BigSyncBackgroundActor
     func testUnbasedConflictPreservesBothValuesAndHasAResolutionPath() async throws {
         let (adapter, realm) = try await fixture()
         let object = RetainedContractRow()
@@ -596,6 +630,40 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
 #if DEBUG
+    @BigSyncBackgroundActor
+    func testTerminalImportCleanupDuringConflictDecisionPreservesIncomingAsset() async throws {
+        let (adapter, realm) = try await fixture()
+        let object = RetainedContractRow()
+        try realm.write {
+            realm.add(object)
+            object.title = "mine"
+            object.bytes = Data([1])
+            object.refreshChangeMetadata(explicitlyModified: true)
+        }
+        let incomingBytes = Data([2, 3, 4])
+        let remote = record(adapter, title: "theirs")
+        let sourceURL = try adapter.persistentAssetManager.store(data: incomingBytes,
+            forRecordID: remote.recordID.recordName, propertyName: "bytes")
+        remote["bytes"] = CKAsset(fileURL: sourceURL)
+        defer {
+            adapter._testBeforeRecordConflictDecisionWrite = nil
+            adapter.persistentAssetManager.clearAssetFiles()
+        }
+        _ = try await deliver([remote], to: adapter)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sourceURL.path))
+        let review = try XCTUnwrap(try adapter.unresolvedRecordConflicts().first)
+        adapter._testBeforeRecordConflictDecisionWrite = {
+            try await adapter.didFinishImport()
+        }
+
+        try await adapter.resolveRecordConflict(id: review.id, expectedGeneration: review.generation,
+            choice: .useIncoming, reviewedSnapshot: review)
+
+        XCTAssertEqual(object.title, "theirs")
+        XCTAssertEqual(object.bytes, incomingBytes)
+        XCTAssertFalse(adapter.hasCurrentRecordConflict(id: review.id))
+    }
+
     @BigSyncBackgroundActor
     func testDecisionUsesCommittedPayloadDuringAnotherOwnersProvisionalEdit() async throws {
         let (adapter, realm, object, old) = try await unbasedRecoveryFixture()
@@ -1483,6 +1551,145 @@ final class SyncRetainedRecordContractTests: XCTestCase {
         XCTAssertEqual(batch.records.map { $0.recordID.recordName }, [RetainedContractRow.className() + ".b"])
         XCTAssertTrue(realm.objects(BigSyncRecordConflict.self).isEmpty)
         XCTAssertEqual(realm.objects(BigSyncRecordSubmission.self).count, 1)
+    }
+
+    @BigSyncBackgroundActor
+    func testReplayedAssetRetainsOnlySubmittedBytesDuringLaterEdits() async throws {
+        let (adapter, realm) = try await fixture()
+        let row = RetainedContractRow()
+        try realm.write {
+            row.bytes = Data([1])
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        _ = try await adapter.prepareUploadBatch(limit: 1)
+        try realm.write {
+            row.bytes = Data([2])
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let replay = try await adapter.prepareUploadBatch(limit: 1)
+        let url = try XCTUnwrap((replay.records.first?["bytes"] as? CKAsset)?.fileURL)
+        XCTAssertEqual(try Data(contentsOf: url), Data([1]))
+        let files = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+        XCTAssertEqual(files.filter { $0.hasPrefix("record-") }, [url.lastPathComponent])
+        XCTAssertEqual(row.bytes, Data([2]))
+    }
+
+    @BigSyncBackgroundActor
+    func testOverlappingImportCannotRetireFilesBeingReadByTransport() async throws {
+        let (adapter, realm) = try await fixture()
+        let row = RetainedContractRow()
+        try realm.write {
+            row.bytes = Data([7, 8])
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let store = PriorityReplayStore { try await adapter.didFinishImport() }
+        let sync = replaySynchronizer(adapter, store: store)
+        try await sync.uploadRecordsUsingAsyncStore(adapter: adapter, restrictedToEntityType: nil,
+            attemptID: sync.synchronizationAttemptID) { error in
+                if let error { throw error }
+            }
+        let uploaded = await store.uploadedBytes
+        XCTAssertEqual(uploaded, row.bytes)
+        try await requireQuiet(adapter)
+    }
+
+    @BigSyncBackgroundActor
+    func testTerminalCleanupDuringSelectionRejectsStalePathsAndAllowsReplay() async throws {
+        let (adapter, realm) = try await fixture()
+        let row = RetainedContractRow()
+        try realm.write {
+            row.bytes = Data([3, 4])
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        adapter._testAfterUploadRecordSelection = {
+            adapter._testAfterUploadRecordSelection = nil
+            try await adapter.didFinishImport()
+        }
+        defer { adapter._testAfterUploadRecordSelection = nil }
+        do {
+            _ = try await adapter.prepareUploadBatch(limit: 1)
+            XCTFail("The selected attachment was retired during preparation")
+        } catch is CancellationError {}
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, 1)
+        let retry = try await adapter.prepareUploadBatch(limit: 1)
+        let url = try XCTUnwrap((retry.records.first?["bytes"] as? CKAsset)?.fileURL)
+        XCTAssertEqual(try Data(contentsOf: url), row.bytes)
+    }
+
+    @BigSyncBackgroundActor
+    func testRejectionPreservesAssetsReusedByAnotherPreparation() async throws {
+        let (adapter, _) = try await fixture()
+        let manager = adapter.persistentAssetManager
+        defer { manager.clearAssetFiles() }
+        let window = PersistentAssetManager.PreparationWindow()
+        let bytes = Data([1, 2, 3])
+        let url = try manager.store(data: bytes, forRecordID: "row", propertyName: "bytes", window: window)
+        let replay = try manager.store(data: bytes, forRecordID: "row", propertyName: "bytes")
+        XCTAssertEqual(url, replay)
+        manager.finish(window, keeping: [])
+        XCTAssertEqual(try Data(contentsOf: replay), bytes)
+
+        let first = PersistentAssetManager.PreparationWindow()
+        let second = PersistentAssetManager.PreparationWindow()
+        let shared = try manager.store(data: bytes, forRecordID: "other", propertyName: "bytes", window: first)
+        XCTAssertEqual(try manager.store(data: bytes, forRecordID: "other", propertyName: "bytes", window: second), shared)
+        manager.finish(first, keeping: [])
+        XCTAssertEqual(try Data(contentsOf: shared), bytes)
+        manager.finish(second, keeping: [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shared.path))
+    }
+
+    @BigSyncBackgroundActor
+    func testRejectedWindowsReleaseOnlyTheirOwnStagedAssets() async throws {
+        let (adapter, realm) = try await fixture()
+        let count = 1 + 2 * BigSyncUploadWindow.size
+        try realm.write {
+            for index in 0..<count {
+                let row = RetainedContractRow()
+                row.id = "asset-\(index)"
+                row.bytes = Data(repeating: UInt8(truncatingIfNeeded: index), count: 1024)
+                realm.add(row)
+                row.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        let manager = adapter.persistentAssetManager
+        let prior = try manager.store(data: Data(repeating: 0, count: 1024),
+            forRecordID: RetainedContractRow.className() + ".asset-0", propertyName: "bytes")
+        let directory = prior.deletingLastPathComponent()
+        func stagedFiles() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix("record-") }
+        }
+        adapter._testEvidenceByteLimit = 256
+        defer {
+            adapter._testEvidenceByteLimit = nil
+            manager.clearAssetFiles()
+        }
+        do {
+            _ = try await adapter.prepareUploadBatch(limit: BigSyncUploadWindow.size)
+            XCTFail("The archive cannot admit even one attachment")
+        } catch BigSyncRecordContractError.evidenceCapacityExceeded {}
+        XCTAssertEqual(try stagedFiles(), [prior.lastPathComponent])
+        XCTAssertEqual(try Data(contentsOf: prior), Data(repeating: 0, count: 1024))
+        XCTAssertTrue(realm.objects(BigSyncRecordSubmission.self).isEmpty)
+        XCTAssertEqual(realm.objects(BigSyncPendingMutation.self).count, count)
+
+        adapter._testEvidenceByteLimit = nil
+        let retry = try await adapter.prepareUploadBatch(limit: 2)
+        XCTAssertEqual(retry.records.count, 2)
+        for record in retry.records {
+            let url = try XCTUnwrap((record["bytes"] as? CKAsset)?.fileURL)
+            let suffix = try XCTUnwrap(record.recordID.recordName.split(separator: "-").last)
+            let index = try XCTUnwrap(UInt8(suffix))
+            XCTAssertEqual(try Data(contentsOf: url), Data(repeating: index, count: 1024))
+        }
     }
 
     @BigSyncBackgroundActor

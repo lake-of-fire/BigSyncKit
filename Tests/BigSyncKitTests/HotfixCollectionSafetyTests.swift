@@ -7,6 +7,15 @@ import RealmSwiftGaps
 import XCTest
 @testable import BigSyncKit
 
+@objc(HotfixLegacyUnpositionedLink)
+private final class HotfixLegacyUnpositionedLink: Object {
+    override class func shouldIncludeInDefaultSchema() -> Bool { false }
+    override class func _realmObjectName() -> String { PendingRelationship.className() }
+    @objc dynamic var relationshipName: String!
+    @objc dynamic var targetIdentifier: String!
+    @objc dynamic var forSyncedEntity: SyncedEntity!
+}
+
 @objc(HotfixCollectionReviewChild)
 private final class HotfixCollectionReviewChild: Object,
     ChangeMetadataRecordable, SoftDeletable {
@@ -87,10 +96,12 @@ private final class HotfixCollectionReviewUnsupported: Object,
     @Persisted var identifierSet: MutableSet<ObjectId>
     @Persisted var externalIdentifier = ObjectId.generate()
     @Persisted var unkeyedTarget: HotfixCollectionReviewUnkeyed?
+    @Persisted var unkeyedList: List<HotfixCollectionReviewUnkeyed>
+    @Persisted var unkeyedSet: MutableSet<HotfixCollectionReviewUnkeyed>
 
     static let candidateProperties: Set<String> = [
         "nullableStrings", "nullableIntegers", "objectIdentifiers",
-        "identifierSet", "externalIdentifier", "unkeyedTarget",
+        "identifierSet", "externalIdentifier", "unkeyedTarget", "unkeyedList", "unkeyedSet",
     ]
 
     func skipSyncingProperties() -> Set<String>? {
@@ -426,6 +437,205 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         XCTAssertEqual(parent.relatedChildren.count, 1)
     }
 
+#if DEBUG
+    @BigSyncBackgroundActor
+    func testSetupRechecksLinkOwnershipAfterWaitingForTrackingWriter() async throws {
+        let nonce = UUID().uuidString
+        var tracking = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        tracking.inMemoryIdentifier = "ownership-" + nonce
+        let realm = try await Realm(configuration: tracking, actor: BigSyncBackgroundActor.shared)
+        let target = Realm.Configuration(inMemoryIdentifier: "ownership-target-" + nonce, objectTypes: [
+            HotfixCollectionReviewSupported.self, HotfixCollectionReviewChild.self, BigSyncPendingMutation.self
+        ])
+        let type = HotfixCollectionReviewSupported.className()
+        let name = type + ".repaired"
+        try realm.write {
+            realm.add(SyncedEntity(entityType: "RetiredType", identifier: name,
+                                   state: SyncedEntityState.synced.rawValue))
+        }
+        let adapter = RealmSwiftAdapter(persistenceRealmConfiguration: tracking,
+            targetRealmConfigurations: [target], excludedClassNames: [],
+            recordZoneID: .init(zoneName: "ownership-" + nonce),
+            logger: Logger(label: "HotfixCollectionSafetyTests"), startSetupTask: false)
+        realmFixtureOwner.own(adapter)
+        adapter._testBeforeTrackingOwnershipWrite = { tracking in
+            try tracking.write {
+                let repaired = try XCTUnwrap(tracking.object(ofType: SyncedEntity.self, forPrimaryKey: name))
+                repaired.entityType = type
+                let stale = SyncedEntity(entityType: "Removed", identifier: "Removed.late",
+                                         state: SyncedEntityState.synced.rawValue)
+                tracking.add(stale)
+                for parent in [repaired, stale] {
+                    let link = PendingRelationship()
+                    link.forSyncedEntity = parent
+                    link.relationshipName = "children"
+                    link.targetIdentifier = "child"
+                    tracking.add(link)
+                }
+            }
+        }
+        defer { adapter._testBeforeTrackingOwnershipWrite = nil }
+        try await adapter.unsetCancellation()
+        realm.refresh()
+        XCTAssertEqual(Array(realm.objects(SyncedEntity.self).map(\.identifier)), [name])
+        let links = realm.objects(PendingRelationship.self)
+        XCTAssertEqual(links.count, 1)
+        XCTAssertEqual(links.first?.forSyncedEntity?.identifier, name)
+    }
+#endif
+
+    @BigSyncBackgroundActor
+    func testUnpositionedLinksSurviveTrackingSchemaEightReopen() async throws {
+        let nonce = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(nonce, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        realmFixtureOwner.ownDirectory(root)
+        let url = root.appendingPathComponent("tracking.realm")
+        let type = HotfixCollectionReviewSupported.className()
+        try autoreleasepool {
+            let legacy = try Realm(configuration: Realm.Configuration(fileURL: url, schemaVersion: 8,
+                objectTypes: [SyncedEntity.self, HotfixLegacyUnpositionedLink.self]))
+            try legacy.write {
+                let owner = SyncedEntity(entityType: type, identifier: type + ".parent",
+                                         state: SyncedEntityState.synced.rawValue)
+                legacy.add(owner)
+                for field in ["children", "relatedChildren"] {
+                    for id in ["second", "first"] {
+                        let link = HotfixLegacyUnpositionedLink()
+                        link.forSyncedEntity = owner
+                        link.relationshipName = field
+                        link.targetIdentifier = id
+                        legacy.add(link)
+                    }
+                }
+            }
+        }
+
+        var persistence = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        persistence.fileURL = url
+        let config = Realm.Configuration(inMemoryIdentifier: "legacy-links-" + nonce, objectTypes: [
+            HotfixCollectionReviewSupported.self, HotfixCollectionReviewChild.self, BigSyncPendingMutation.self
+        ])
+        let adapter = RealmSwiftAdapter(persistenceRealmConfiguration: persistence,
+            targetRealmConfigurations: [config], excludedClassNames: [],
+            recordZoneID: .init(zoneName: nonce), logger: Logger(label: "HotfixCollectionSafetyTests"),
+            startSetupTask: false, assetDirectoryURL: root.appendingPathComponent("assets"))
+        realmFixtureOwner.own(adapter)
+        try await adapter.unsetCancellation()
+        let target = try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first)
+        let tracking = try XCTUnwrap(adapter.realmProvider?.persistenceRealm)
+        let migrated = tracking.objects(PendingRelationship.self)
+        XCTAssertEqual(migrated.count, 4)
+        XCTAssertTrue(migrated.allSatisfy { $0.position == 0 })
+        let parent = HotfixCollectionReviewSupported()
+        parent.id = "parent"
+        try target.write {
+            target.add(parent)
+            for id in ["first", "second"] {
+                let child = HotfixCollectionReviewChild()
+                child.id = id
+                target.add(child)
+            }
+        }
+        try await adapter.persistImportedChanges()
+        XCTAssertEqual(Array(parent.children.map(\.id)), ["second", "first"])
+        XCTAssertEqual(Set(parent.relatedChildren.map(\.id)), ["first", "second"])
+        XCTAssertTrue(migrated.isEmpty)
+    }
+
+    @BigSyncBackgroundActor
+    func testReplayRetainsLegacyMapAndBacklinkIntentsWithoutAssigningThem() async throws {
+        let f = try await fixture()
+        let child = HotfixCollectionReviewChild()
+        child.id = "stored-child"
+        let parent = HotfixCollectionReviewSupported()
+        parent.id = "parent"
+        parent.children.append(child)
+        let map = HotfixCollectionReviewObjectMap()
+        map.id = "map"
+        try f.target.write {
+            f.target.add(parent)
+            f.target.add(map)
+            map.children["keep"] = child
+        }
+        var requests = [PendingRelationshipRequest]()
+        try f.tracking.write {
+            for (type, id, field, ids) in [
+                (HotfixCollectionReviewObjectMap.className(), map.id, "children", [child.id]),
+                (HotfixCollectionReviewChild.className(), child.id, "parents", [parent.id])
+            ] {
+                let name = type + "." + id
+                f.tracking.add(SyncedEntity(entityType: type, identifier: name,
+                                           state: SyncedEntityState.synced.rawValue))
+                requests.append(.init(name: field, syncedEntityID: name, targetIdentifiers: ids,
+                    sourceRecordChangeTag: nil, expectedModifiedAt: nil, expectedExplicitlyModifiedAt: nil))
+            }
+        }
+        try await f.adapter.persistPendingRelationships(requests)
+        let changed = try await f.adapter.persistImportedChangesReportingMutation()
+        XCTAssertFalse(changed)
+        XCTAssertEqual(map.children["keep"]??.id, child.id)
+        XCTAssertEqual(child.parents.first?.id, parent.id)
+        XCTAssertEqual(f.tracking.objects(PendingRelationship.self).count, 2)
+    }
+
+    @BigSyncBackgroundActor
+    func testReplayRejectsPartialAndAmbiguousGroupsUntilReplaced() async throws {
+        let f = try await fixture()
+        let parent = HotfixCollectionReviewSupported()
+        parent.id = "recover"
+        let first = HotfixCollectionReviewChild(), second = HotfixCollectionReviewChild()
+        first.id = "one"
+        second.id = "two"
+        parent.children.append(first)
+        parent.relatedChildren.insert(first)
+        parent.favoriteChild = first
+        try f.target.write {
+            f.target.add(parent)
+            f.target.add(second)
+        }
+        let type = HotfixCollectionReviewSupported.className()
+        let name = type + "." + parent.id
+        try f.tracking.write {
+            f.tracking.add(SyncedEntity(entityType: type, identifier: name, state: SyncedEntityState.synced.rawValue))
+        }
+        func request(_ field: String, _ targets: [String]) -> PendingRelationshipRequest {
+            .init(name: field, syncedEntityID: name, targetIdentifiers: targets,
+                  sourceRecordChangeTag: nil, expectedModifiedAt: nil, expectedExplicitlyModifiedAt: nil)
+        }
+        let fields = ["children", "relatedChildren", "favoriteChild"]
+        try await f.adapter.persistPendingRelationships(fields.map { request($0, [second.id, first.id]) })
+        try f.tracking.write {
+            let rows = f.tracking.objects(PendingRelationship.self)
+            try XCTUnwrap(rows.filter("relationshipName == 'children' AND position == 1").first).position = 2
+            try XCTUnwrap(rows.filter("relationshipName == 'relatedChildren' AND position == 1").first).targetIdentifier = nil
+        }
+        let applied = try await f.adapter.persistImportedChangesReportingMutation()
+        XCTAssertFalse(applied)
+        XCTAssertEqual(Array(parent.children.map(\.id)), [first.id])
+        XCTAssertEqual(parent.relatedChildren.count, 1)
+        XCTAssertTrue(parent.relatedChildren.contains(first))
+        XCTAssertEqual(parent.favoriteChild?.id, first.id)
+        XCTAssertEqual(f.tracking.objects(PendingRelationship.self).count, 6)
+        // A stale first tag must not discard a different generation behind it.
+        try await f.adapter.persistPendingRelationships([request("children", [second.id, first.id])])
+        try f.tracking.write {
+            let rows = f.tracking.objects(PendingRelationship.self)
+            try XCTUnwrap(rows.filter("relationshipName == 'children' AND position == 0").first)
+                .sourceRecordChangeTag = "superseded"
+        }
+        try await f.adapter.persistImportedChanges()
+        XCTAssertEqual(f.tracking.objects(PendingRelationship.self).count, 6)
+        XCTAssertEqual(Array(parent.children.map(\.id)), [first.id])
+        try await f.adapter.persistPendingRelationships(fields.map { request($0, [second.id]) })
+        let repaired = try await f.adapter.persistImportedChangesReportingMutation()
+        XCTAssertTrue(repaired)
+        XCTAssertEqual(Array(parent.children.map(\.id)), [second.id])
+        XCTAssertTrue(parent.relatedChildren.contains(second))
+        XCTAssertEqual(parent.favoriteChild?.id, second.id)
+        XCTAssertTrue(f.tracking.objects(PendingRelationship.self).isEmpty)
+    }
+
     @BigSyncBackgroundActor
     func testAbsentObjectMapRejectsNewReceiverWithoutDeferredToOneIntent()
         async throws {
@@ -708,6 +918,8 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         object.objectIdentifiers.append(objectID)
         object.identifierSet.insert(objectID)
         object.unkeyedTarget = HotfixCollectionReviewUnkeyed()
+        object.unkeyedList.append(HotfixCollectionReviewUnkeyed())
+        object.unkeyedSet.insert(HotfixCollectionReviewUnkeyed())
         let authoredAt = Date(timeIntervalSinceReferenceDate: 30_000)
         try await fixture.target.asyncWrite {
             fixture.target.add(object)
@@ -771,6 +983,100 @@ final class HotfixCollectionSafetyTests: XCTestCase {
     func testUnsupportedScalarAndUnkeyedRelationshipCannotBeAcknowledged() async throws {
         try await assertUnsupportedUploadRetainsJournal("externalIdentifier")
         try await assertUnsupportedUploadRetainsJournal("unkeyedTarget")
+        try await assertUnsupportedUploadRetainsJournal("unkeyedList")
+        try await assertUnsupportedUploadRetainsJournal("unkeyedSet")
+    }
+
+    @BigSyncBackgroundActor
+    func testIdentityRejectsEmptyKeysAndInvalidatedObjects() async throws {
+        let fixture = try await fixture()
+        let row = HotfixCollectionReviewChild()
+        XCTAssertNil(BigSyncRecordIdentity.recordName(for: row))
+        row.id = "valid"
+        try fixture.target.write { fixture.target.add(row) }
+        XCTAssertEqual(BigSyncRecordIdentity.recordName(for: row), HotfixCollectionReviewChild.className() + ".valid")
+        try fixture.target.write { fixture.target.delete(row) }
+        XCTAssertNil(BigSyncRecordIdentity.recordName(for: row))
+    }
+
+    @BigSyncBackgroundActor
+    func testUnkeyedLinksCannotCompareEqualOrCrashAnAudit() async throws {
+        let fixture = try await fixture()
+        let parent = HotfixCollectionReviewUnsupported()
+        parent.id = "unkeyed"
+        let target = HotfixCollectionReviewUnkeyed()
+        parent.unkeyedList.append(target)
+        parent.unkeyedSet.insert(target)
+        let record = inboundRecord(type: HotfixCollectionReviewUnsupported.self, id: parent.id,
+                                   zone: fixture.adapter.recordZoneID)
+        for field in ["unkeyedList", "unkeyedSet"] {
+            parent.selectedProperty = field
+            record[field] = ["HotfixCollectionReviewUnkeyed.fake"] as CKRecordValue
+            XCTAssertTrue(fixture.adapter.serverDifferencePropertyNames(record: record, object: parent).contains(field))
+        }
+    }
+
+    @BigSyncBackgroundActor
+    func testRelationshipDecoderPreservesOpaqueSuffixAndRejectsAnInvalidTailAtomically() async throws {
+        let f = try await fixture()
+        let row = HotfixCollectionReviewSupported()
+        let type = HotfixCollectionReviewChild.className()
+        let record = inboundRecord(type: HotfixCollectionReviewSupported.self, id: "opaque",
+                                   zone: f.adapter.recordZoneID)
+        let ids = ["a.b", "\u{0301}leading", "a.b"]
+        let names = ids.map { type + "." + $0 }
+        for key in ["children", "relatedChildren"] {
+            let field = try XCTUnwrap(row.objectSchema.properties.first { $0.name == key })
+            var pending = [PendingRelationshipRequest]()
+            record[key] = names as CKRecordValue
+            try f.adapter.applyChange(property: field, record: record, object: row,
+                syncedEntityIdentifier: record.recordID.recordName, pendingRelationships: &pending)
+            XCTAssertEqual(try XCTUnwrap(pending.first).targetIdentifiers.map { Data($0.utf8) },
+                           ids.map { Data($0.utf8) })
+            record[key] = (names + [type + "."]) as CKRecordValue
+            XCTAssertThrowsError(try f.adapter.applyChange(property: field, record: record, object: row,
+                syncedEntityIdentifier: record.recordID.recordName, pendingRelationships: &pending))
+            XCTAssertEqual(pending.count, 1)
+        }
+        XCTAssertNil(f.adapter.getObjectIdentifier(stringObjectId: "", entityType: type))
+        XCTAssertNil(objectIdentifier(fromCloudKitRecordName: "e\u{0301}.key", expectedEntityType: "\u{00E9}"))
+    }
+
+    @BigSyncBackgroundActor
+    func testLegacyReferencesRespectZoneOrderAndSetMembership() async throws {
+        let adapter = try await fixture().adapter
+        let parent = HotfixCollectionReviewSupported()
+        parent.id = "references"
+        let a = HotfixCollectionReviewChild()
+        a.id = "a"
+        let b = HotfixCollectionReviewChild()
+        b.id = "b"
+        parent.children.append(objectsIn: [a, b, a])
+        parent.relatedChildren.insert(a)
+        parent.relatedChildren.insert(b)
+        let record = inboundRecord(type: HotfixCollectionReviewSupported.self, id: parent.id,
+                                   zone: adapter.recordZoneID)
+        parent.createdAt = try XCTUnwrap(record["createdAt"] as? Date)
+        parent.modifiedAt = parent.createdAt
+        parent.explicitlyModifiedAt = parent.createdAt
+        func reference(_ child: HotfixCollectionReviewChild, zone: CKRecordZone.ID? = nil) -> CKRecord.Reference {
+            .init(recordID: .init(recordName: HotfixCollectionReviewChild.className() + "." + child.id,
+                                  zoneID: zone ?? adapter.recordZoneID), action: .none)
+        }
+        let first = reference(a)
+        let second = reference(b)
+        record["children"] = [first, second, first] as CKRecordValue
+        record["relatedChildren"] = [second, first, first] as CKRecordValue
+        XCTAssertEqual(adapter.serverDifferencePropertyNames(record: record, object: parent), [])
+        for changed in [[first, second], [first, first, second]] {
+            record["children"] = changed as CKRecordValue
+            XCTAssertEqual(adapter.serverDifferencePropertyNames(record: record, object: parent), ["children"])
+        }
+        let foreign = reference(a, zone: .init(zoneName: "foreign"))
+        record["children"] = [first, second, foreign] as CKRecordValue
+        record["relatedChildren"] = [second, foreign] as CKRecordValue
+        XCTAssertEqual(Set(adapter.serverDifferencePropertyNames(record: record, object: parent)),
+                       ["children", "relatedChildren"])
     }
 
     @BigSyncBackgroundActor
@@ -812,6 +1118,8 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         XCTAssertEqual(uploadedParent["children"] as? [String], [childName, childName])
         XCTAssertEqual(uploadedParent["relatedChildren"] as? [String], [childName])
         XCTAssertNil(uploadedChild["parents"], "Derived backlinks must not block upload")
+        XCTAssertEqual(fixture.adapter.serverDifferencePropertyNames(record: uploadedParent, object: parent), [])
+        XCTAssertEqual(fixture.adapter.serverDifferencePropertyNames(record: uploadedChild, object: child), [])
         try await fixture.adapter.acknowledgeUploadedRecords(batch.records, from: batch)
         try await fixture.target.asyncWrite {
             parent.names.removeAll()
@@ -819,6 +1127,9 @@ final class HotfixCollectionSafetyTests: XCTestCase {
             parent.urls.removeAll()
             parent.children.removeAll()
             parent.relatedChildren.removeAll()
+            parent.children.append(deletedChild)
+            parent.relatedChildren.insert(deletedChild)
+            parent.favoriteChild = deletedChild
             parent.refreshChangeMetadata(explicitlyModified: true)
         }
         try await fixture.adapter.didFinishImport()
@@ -826,6 +1137,9 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         let clearedParent = try XCTUnwrap(cleared.records.first {
             $0.recordID.recordName == parentName
         })
+        XCTAssertEqual(clearedParent["favoriteChild"] as? String,
+                       HotfixCollectionReviewChild.className() + "." + deletedChild.id)
+        XCTAssertFalse(fixture.adapter.hasChanges(record: clearedParent, object: parent))
         for field in ["names", "scores", "urls", "children", "relatedChildren"] {
             XCTAssertNil(clearedParent[field])
         }

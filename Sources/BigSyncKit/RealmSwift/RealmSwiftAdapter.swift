@@ -232,15 +232,6 @@ public protocol RealmSwiftAdapterRecordProcessing: AnyObject {
     func shouldProcessPropertyInDownload(propertyName: String, object: Object, record: CKRecord) -> Bool
 }
 
-struct PendingRelationshipRequest: Sendable {
-    let name: String
-    let syncedEntityID: String
-    let targetIdentifiers: [String]
-    let sourceRecordChangeTag: String?
-    let expectedModifiedAt: Date?
-    let expectedExplicitlyModifiedAt: Date?
-}
-
 actor RealmProvider {
     let persistenceConfiguration: Realm.Configuration
     let targetConfigurations: [Realm.Configuration]
@@ -469,11 +460,10 @@ func objectIdentifier(
     expectedEntityType: String
 ) -> String? {
     let prefix = expectedEntityType + "."
-    guard recordName.hasPrefix(prefix) else { return nil }
-    let separator = recordName.index(before: prefix.endIndex)
-    let identifierStart = recordName.index(after: separator)
-    guard identifierStart < recordName.endIndex else { return nil }
-    return String(recordName[identifierStart...])
+    guard recordName.utf8.starts(with: prefix.utf8) else { return nil }
+    let suffix = recordName.utf8.dropFirst(prefix.utf8.count)
+    guard !suffix.isEmpty else { return nil }
+    return String(decoding: suffix, as: UTF8.self)
 }
 
 func objectIdentifier(
@@ -552,6 +542,18 @@ public final class RealmSwiftAdapter:
         )
     }()
     private let assetDirectoryURL: URL?
+    @BigSyncBackgroundActor
+    private var assetCleanupGeneration: UInt64 = 0
+    @BigSyncBackgroundActor
+    private var activeUploadBatches = 0
+
+    // A lookup, account check or modify operation may suspend with live
+    // CKAsset URLs. A nested import is not terminal for those consumers.
+    @BigSyncBackgroundActor
+    func beginUploadBatchUse() { activeUploadBatches += 1 }
+
+    @BigSyncBackgroundActor
+    func endUploadBatchUse() { activeUploadBatches -= 1 }
 
     var realmProvider: RealmProvider?
 
@@ -621,6 +623,8 @@ public final class RealmSwiftAdapter:
         (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
     var _testAfterPendingMutationTrackingWrite:
         (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
+    var _testBeforeTrackingOwnershipWrite:
+        (@BigSyncBackgroundActor @Sendable (Realm) throws -> Void)?
     var _testBeforePendingRelationshipTargetWrite:
         (@BigSyncBackgroundActor @Sendable () async throws -> Void)?
     var _testBeforePendingRelationshipTrackingWrite:
@@ -949,6 +953,7 @@ public final class RealmSwiftAdapter:
             observedJournalRecordNames.removeAll(keepingCapacity: false)
             hasChanges = false
             hasChangesCount = 0
+            assetCleanupGeneration &+= 1
             persistentAssetManager.clearAssetFiles()
         }
 
@@ -2393,49 +2398,37 @@ public final class RealmSwiftAdapter:
     private func reconcilePersistedTrackingOwnership(
         in persistenceRealm: Realm
     ) async throws {
-        let ownedEntityTypes = ownedEntityTypeNames
-        let staleEntityIdentifiers: [String] = Array(
-            persistenceRealm.objects(SyncedEntity.self)
-        )
-            .compactMap { entity in
-                ownedEntityTypes.contains(entity.entityType)
-                    ? nil
-                    : entity.identifier
-            }
-        guard !staleEntityIdentifiers.isEmpty else { return }
-
-        let staleIdentifierSet = Set(staleEntityIdentifiers)
-        try await persistenceRealm.asyncWritePreservingOwnership {
-            try Task.checkCancellation()
-            guard !cancelSync else { throw CancellationError() }
-
-            // PendingRelationship has no primary key, so resolve the current
-            // relationship set inside the same transaction that removes its
-            // retired origin tracking rows.
-            let staleRelationships = Array(
-                persistenceRealm.objects(PendingRelationship.self)
-            ).filter { relationship in
-                guard let ownerIdentifier = relationship.forSyncedEntity?
-                    .identifier else {
-                    return true
-                }
-                return staleIdentifierSet.contains(ownerIdentifier)
-            }
-            persistenceRealm.delete(staleRelationships)
-
-            for identifier in staleEntityIdentifiers {
-                guard let entity = persistenceRealm.object(
-                    ofType: SyncedEntity.self,
-                    forPrimaryKey: identifier
-                ), !ownedEntityTypes.contains(entity.entityType) else {
-                    continue
-                }
-                persistenceRealm.delete(entity)
-            }
+        let validateOwner = operationOwnerValidator()
+        let owned = Array(ownedEntityTypeNames)
+        func unownedEntities(in realm: Realm) -> Results<SyncedEntity> {
+            let entities = realm.objects(SyncedEntity.self)
+            return owned.isEmpty ? entities : entities.filter("NOT (entityType IN %@)", owned)
         }
-        logger.info(
-            "QSCloudKitSynchronizer >> Retired \(staleEntityIdentifiers.count) tracking records for unowned model types"
-        )
+
+        // Probe with a native query. A large, fully owned tracking table should
+        // not materialize a Swift object per row or acquire the write lock.
+        let needsCleanup = unownedEntities(in: committedRealmReadSnapshot(in: persistenceRealm)).first != nil
+        try validateOwner()
+        guard needsCleanup else { return }
+#if DEBUG
+        try _testBeforeTrackingOwnershipWrite?(persistenceRealm)
+#endif
+        let retiredCount = try await persistenceRealm.asyncWritePreservingOwnership {
+            try validateOwner()
+            // Re-evaluate ownership after writer admission. Realm nullifies the
+            // deleted objects' links, so a replacement with the same identifier
+            // keeps its own deferred relationships.
+            let retired = unownedEntities(in: persistenceRealm)
+            let count = retired.count
+            persistenceRealm.delete(retired)
+            try validateOwner()
+            persistenceRealm.delete(persistenceRealm.objects(PendingRelationship.self)
+                .filter("forSyncedEntity == nil"))
+            try validateOwner()
+            return count
+        }
+        try validateOwner()
+        logger.info("QSCloudKitSynchronizer >> Retired \(retiredCount) tracking records for unowned model types")
     }
 
     @BigSyncBackgroundActor
@@ -3822,14 +3815,10 @@ public final class RealmSwiftAdapter:
     }
 
     func getObjectIdentifier(recordName: String, entityType: String) -> Any? {
-        let prefix = entityType + "."
-        guard recordName.hasPrefix(prefix) else { return nil }
-        let objectIdentifier = String(recordName.dropFirst(prefix.count))
-        guard !objectIdentifier.isEmpty else { return nil }
-        return getObjectIdentifier(
-            stringObjectId: objectIdentifier,
-            entityType: entityType
-        )
+        guard let identifier = objectIdentifier(
+            fromCloudKitRecordName: recordName, expectedEntityType: entityType
+        ) else { return nil }
+        return getObjectIdentifier(stringObjectId: identifier, entityType: entityType)
     }
 
     func getObjectIdentifier(stringObjectId: String, entityType: String) -> Any? {
@@ -3838,6 +3827,11 @@ public final class RealmSwiftAdapter:
             return nil
         }
 
+        return Self.primaryKeyValue(stringObjectId, type: keyType)
+    }
+
+    static func primaryKeyValue(_ stringObjectId: String, type keyType: PropertyType) -> Any? {
+        guard !stringObjectId.isEmpty else { return nil }
         // Tracking, journals and comparison evidence use the stored record name
         // as their identity. A typed key must retain the exact spelling emitted
         // by getTargetObjectStringIdentifier; accepting an alias would resolve
@@ -4254,7 +4248,7 @@ public final class RealmSwiftAdapter:
     ) throws {
         let zoneID = adapter?.zoneID ?? record.recordID.zoneID
         let key = property.name
-        if key == object.objectSchema.primaryKeyProperty!.name {
+        if key == object.objectSchema.primaryKeyProperty?.name || property.type == .linkingObjects {
             return
         }
 
@@ -4271,17 +4265,13 @@ public final class RealmSwiftAdapter:
                 expected: expected
             )
         }
-        // A syntactically valid link may still be impossible to resolve
-        // (for example an integer key spelled "001"). Refuse it before
-        // committing the parent, its deferred intent or the page cursor.
-        func validateTargets(_ identifiers: [String], type: String) throws {
-            guard let adapter else { return }
-            for identifier in identifiers {
-                try Task.checkCancellation()
-                guard adapter.getObjectIdentifier(stringObjectId: identifier, entityType: type) != nil else {
-                    throw malformed("a canonical relationship primary key")
-                }
-            }
+        if property.type == .object {
+            let request = try PendingRelationshipRequest.decode(
+                property: property, value: value, record: record, zoneID: zoneID,
+                syncedEntityID: syncedEntityIdentifier, adapter: adapter
+            )
+            pendingRelationships.append(request)
+            return
         }
         func requireArray<Element>(
             _ type: Element.Type,
@@ -4292,36 +4282,14 @@ public final class RealmSwiftAdapter:
             }
             return result
         }
-        // Object maps have no wire format or keyed deferred-relationship
-        // representation. Reject them even when the field is absent: an empty
-        // list/set intent would later take the to-one assignment path for a map.
-        if property.isMap && property.type == .object {
-            throw malformed("a supported scalar Realm map")
-        }
         let isCollection = property.isSet || property.isArray || property.isMap
-        if isCollection, property.type != .object, property.isOptional {
+        if isCollection, property.isOptional {
             throw malformed("a Realm collection with nonoptional elements")
         }
         if isCollection, value == nil {
             // Full zone-change fetches use desiredKeys == nil, so an absent
             // collection field is the CloudKit representation of an empty
             // collection. Realm collections cannot be assigned nil.
-            if property.type == .object {
-                guard property.objectClassName != nil else {
-                    throw malformed("a Realm relationship type")
-                }
-                // Replace any older deferred relationship with an explicit
-                // empty intent. Clearing only the target object would leave a
-                // prior missing-target request able to replay later.
-                appendPendingRelationship(
-                    name: property.name,
-                    syncedEntityID: syncedEntityIdentifier,
-                    targetIdentifiers: [],
-                    record: record,
-                    to: &pendingRelationships
-                )
-                return
-            }
             switch property.type {
             case .int, .string, .bool, .float, .double, .data, .date, .UUID:
                 if property.isMap {
@@ -4404,44 +4372,6 @@ public final class RealmSwiftAdapter:
                     set.insert(uuid)
                 }
                 object.setValue(set, forKey: key)
-                return
-            case .object:
-                // Save relationship to be applied after all records have been downloaded and persisted
-                // to ensure target of the relationship has already been created
-                guard let expectedEntityType = property.objectClassName else {
-                    throw malformed("a Realm relationship type")
-                }
-                var targetIdentifiers = [String]()
-                if let value = value as? [String] {
-                    for recordName in value {
-                        try Task.checkCancellation()
-                        guard let objectIdentifier = objectIdentifier(
-                            fromCloudKitRecordName: recordName,
-                            expectedEntityType: expectedEntityType
-                        ) else { throw malformed("an array of CloudKit record names") }
-                        targetIdentifiers.append(objectIdentifier)
-                    }
-                } else if let value = value as? [CKRecord.Reference] {
-                    for reference in value {
-                        try Task.checkCancellation()
-                        guard let objectIdentifier = objectIdentifier(
-                            from: reference,
-                            expectedEntityType: expectedEntityType,
-                            expectedZoneID: zoneID
-                        ) else { throw malformed("an array of CloudKit references") }
-                        targetIdentifiers.append(objectIdentifier)
-                    }
-                } else {
-                    throw malformed("an array of CloudKit references or record names")
-                }
-                try validateTargets(targetIdentifiers, type: expectedEntityType)
-                appendPendingRelationship(
-                    name: property.name,
-                    syncedEntityID: syncedEntityIdentifier,
-                    targetIdentifiers: targetIdentifiers,
-                    record: record,
-                    to: &pendingRelationships
-                )
                 return
             default:
                 throw malformed("a supported Realm set element type")
@@ -4535,44 +4465,6 @@ public final class RealmSwiftAdapter:
                     list.append(item)
                 }
                 recordValue = list
-            case .object:
-                // Save relationship to be applied after all records have been downloaded and persisted
-                // to ensure target of the relationship has already been created
-                guard let expectedEntityType = property.objectClassName else {
-                    throw malformed("a Realm relationship type")
-                }
-                var targetIdentifiers = [String]()
-                if let value = value as? [String] {
-                    for recordName in value {
-                        try Task.checkCancellation()
-                        guard let objectIdentifier = objectIdentifier(
-                            fromCloudKitRecordName: recordName,
-                            expectedEntityType: expectedEntityType
-                        ) else { throw malformed("an array of CloudKit record names") }
-                        targetIdentifiers.append(objectIdentifier)
-                    }
-                } else if let value = value as? [CKRecord.Reference] {
-                    for reference in value {
-                        try Task.checkCancellation()
-                        guard let objectIdentifier = objectIdentifier(
-                            from: reference,
-                            expectedEntityType: expectedEntityType,
-                            expectedZoneID: zoneID
-                        ) else { throw malformed("an array of CloudKit references") }
-                        targetIdentifiers.append(objectIdentifier)
-                    }
-                } else {
-                    throw malformed("an array of CloudKit references or record names")
-                }
-                try validateTargets(targetIdentifiers, type: expectedEntityType)
-                appendPendingRelationship(
-                    name: property.name,
-                    syncedEntityID: syncedEntityIdentifier,
-                    targetIdentifiers: targetIdentifiers,
-                    record: record,
-                    to: &pendingRelationships
-                )
-                return
             default:
                 throw malformed("a supported Realm list element type")
             }
@@ -4625,51 +4517,6 @@ public final class RealmSwiftAdapter:
             }
             try Task.checkCancellation()
             object.setValue(result, forKey: property.name)
-        } else if let reference = value as? CKRecord.Reference {
-            // Save relationship to be applied after all records have been downloaded and persisted
-            // to ensure target of the relationship has already been created
-            guard let expectedEntityType = property.objectClassName else {
-                throw malformed("a Realm relationship type")
-            }
-            guard let objectIdentifier = objectIdentifier(
-                from: reference,
-                expectedEntityType: expectedEntityType,
-                expectedZoneID: zoneID
-            ) else { throw malformed("a CloudKit reference") }
-            try validateTargets([objectIdentifier], type: expectedEntityType)
-            appendPendingRelationship(
-                name: key,
-                syncedEntityID: syncedEntityIdentifier,
-                targetIdentifiers: [objectIdentifier],
-                record: record,
-                to: &pendingRelationships
-            )
-        } else if property.type == .object {
-            // Save relationship to be applied after all records have been downloaded and persisted
-            // to ensure target of the relationship has already been created
-            guard let expectedEntityType = property.objectClassName else {
-                throw malformed("a Realm relationship type")
-            }
-            let targetIdentifiers: [String]
-            if let recordName = value as? String,
-               let objectIdentifier = objectIdentifier(
-                    fromCloudKitRecordName: recordName,
-                    expectedEntityType: expectedEntityType
-               ) {
-                targetIdentifiers = [objectIdentifier]
-            } else if value == nil, property.isOptional {
-                targetIdentifiers = []
-            } else {
-                throw malformed("a CloudKit reference or record name")
-            }
-            try validateTargets(targetIdentifiers, type: expectedEntityType)
-            appendPendingRelationship(
-                name: key,
-                syncedEntityID: syncedEntityIdentifier,
-                targetIdentifiers: targetIdentifiers,
-                record: record,
-                to: &pendingRelationships
-            )
         } else if property.type == .UUID {
             if let uuidString = value as? String,
                let uuid = UUID(uuidString: uuidString) {
@@ -4758,99 +4605,52 @@ public final class RealmSwiftAdapter:
         }
     }
 
-    private static func appendPendingRelationship(
-        name: String,
-        syncedEntityID: String,
-        targetIdentifiers: [String],
-        record: CKRecord,
-        to pendingRelationships: inout [PendingRelationshipRequest]
-    ) {
-        pendingRelationships.append(
-            PendingRelationshipRequest(
-                name: name,
-                syncedEntityID: syncedEntityID,
-                targetIdentifiers: targetIdentifiers,
-                sourceRecordChangeTag: record.recordChangeTag,
-                expectedModifiedAt: record["modifiedAt"] as? Date,
-                expectedExplicitlyModifiedAt:
-                    record["explicitlyModifiedAt"] as? Date
-            )
-        )
-    }
-
     @BigSyncBackgroundActor
     func persistPendingRelationships(
         _ requests: [PendingRelationshipRequest]
     ) async throws {
+        guard !requests.isEmpty else { return }
+        let validateOwner = preparationOwnerValidator()
+        try validateOwner()
+        guard let persistenceRealm = realmProvider?.persistenceRealm else {
+            throw RealmSwiftAdapterError.setupUnavailable
+        }
         for chunk in requests.chunks(ofCount: 5000) {
-            try Task.checkCancellation()
-            guard !cancelSync else { throw CancellationError() }
-
-            guard let persistenceRealm = realmProvider?.persistenceRealm else { break }
-
-            do {
-                //                await persistenceRealm.asyncRefresh()
-                try await persistenceRealm.asyncWritePreservingOwnership {
-                    try persistPendingRelationships(
-                        Array(chunk),
-                        in: persistenceRealm
-                    )
-                }
-            } catch {
-                logger.error("Error during persistPendingRelationships: \(error)")
-                throw error
+            try validateOwner()
+            try await persistenceRealm.asyncWritePreservingOwnership {
+                try validateOwner()
+                try persistPendingRelationships(chunk, in: persistenceRealm)
+                try validateOwner()
             }
+            try validateOwner()
         }
     }
 
     @BigSyncBackgroundActor
     private func persistPendingRelationships(
-        _ requests: [PendingRelationshipRequest],
+        _ requests: some Sequence<PendingRelationshipRequest>,
         in persistenceRealm: Realm
     ) throws {
         for request in requests {
             try Task.checkCancellation()
             guard !cancelSync else { throw CancellationError() }
-            let existingRelationships = persistenceRealm.objects(
-                PendingRelationship.self
-            ).filter(
-                "relationshipName == %@ AND forSyncedEntity.identifier == %@",
-                request.name,
-                request.syncedEntityID
-            )
-            persistenceRealm.delete(existingRelationships)
-
-            guard let syncedEntity = persistenceRealm.object(
-                ofType: SyncedEntity.self,
-                forPrimaryKey: request.syncedEntityID
+            guard let parent = persistenceRealm.object(
+                ofType: SyncedEntity.self, forPrimaryKey: request.syncedEntityID
             ) else { continue }
-            for (position, targetIdentifier) in
-                request.targetIdentifiers.enumerated() {
-                let pendingRelationship = PendingRelationship()
-                pendingRelationship.relationshipName = request.name
-                pendingRelationship.forSyncedEntity = syncedEntity
-                pendingRelationship.targetIdentifier = targetIdentifier
-                pendingRelationship.position = position
-                pendingRelationship.sourceRecordChangeTag =
-                    request.sourceRecordChangeTag
-                pendingRelationship.expectedModifiedAt =
-                    request.expectedModifiedAt
-                pendingRelationship.expectedExplicitlyModifiedAt =
-                    request.expectedExplicitlyModifiedAt
-                persistenceRealm.add(pendingRelationship)
-            }
-            if request.targetIdentifiers.isEmpty {
-                let pendingRelationship = PendingRelationship()
-                pendingRelationship.relationshipName = request.name
-                pendingRelationship.forSyncedEntity = syncedEntity
-                pendingRelationship.targetIdentifier = nil
-                pendingRelationship.sourceRecordChangeTag =
-                    request.sourceRecordChangeTag
-                pendingRelationship.expectedModifiedAt =
-                    request.expectedModifiedAt
-                pendingRelationship.expectedExplicitlyModifiedAt =
-                    request.expectedExplicitlyModifiedAt
-                persistenceRealm.add(pendingRelationship)
+            persistenceRealm.delete(PendingRelationship.rows(for: request.name, on: parent, in: persistenceRealm))
+
+            // A single nil target represents the explicit clear of a field.
+            let targets = request.targetIdentifiers
+            for position in 0..<max(1, targets.count) {
+                let row = PendingRelationship()
+                row.relationshipName = request.name
+                row.forSyncedEntity = parent
+                row.targetIdentifier = targets.isEmpty ? nil : targets[position]
+                row.position = position
+                row.sourceRecordChangeTag = request.sourceRecordChangeTag
+                row.expectedModifiedAt = request.expectedModifiedAt
+                row.expectedExplicitlyModifiedAt = request.expectedExplicitlyModifiedAt
+                persistenceRealm.add(row)
             }
         }
     }
@@ -4886,14 +4686,23 @@ public final class RealmSwiftAdapter:
             let expectedModifiedAt: Date?
             let expectedExplicitlyModifiedAt: Date?
 
-            static func == (lhs: Self, rhs: Self) -> Bool {
-                func matches(_ a: String?, _ b: String?) -> Bool {
-                    switch (a, b) {
-                    case let (.some(a), .some(b)): return BigSyncStringIdentity.equal(a, b)
-                    case (.none, .none): return true
-                    default: return false
-                    }
+            init(_ row: PendingRelationship) {
+                position = row.position
+                targetIdentifier = row.targetIdentifier
+                sourceRecordChangeTag = row.sourceRecordChangeTag
+                expectedModifiedAt = row.expectedModifiedAt
+                expectedExplicitlyModifiedAt = row.expectedExplicitlyModifiedAt
+            }
+
+            static func matches(_ a: String?, _ b: String?) -> Bool {
+                switch (a, b) {
+                case let (.some(a), .some(b)): return BigSyncStringIdentity.equal(a, b)
+                case (.none, .none): return true
+                default: return false
                 }
+            }
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
                 return lhs.position == rhs.position
                     && matches(lhs.targetIdentifier, rhs.targetIdentifier)
                     && matches(lhs.sourceRecordChangeTag, rhs.sourceRecordChangeTag)
@@ -4905,10 +4714,28 @@ public final class RealmSwiftAdapter:
         struct RelationshipGroup: Sendable {
             let key: RelationshipGroupKey
             let entityType: String
-            let elements: [RelationshipElement]
+            var elements = [RelationshipElement]()
 
-            var targetIdentifiers: [String] {
-                elements.compactMap(\.targetIdentifier)
+            // Never infer a partial list, an arbitrary to-one target or a
+            // clear from incompatible rows left by an earlier schema.
+            func supports(_ property: Property) -> Bool {
+                guard property.type == .object, !property.isMap,
+                      let first = elements.first, first.position == 0 else { return false }
+                let many = property.isArray || property.isSet
+                if first.targetIdentifier == nil {
+                    return elements.count == 1 && (many || property.isOptional)
+                }
+                guard many || elements.count == 1 else { return false }
+                // Tracking schema 8 had neither positions nor version metadata.
+                // Stable sorting keeps the old table order for those migrated rows.
+                let legacy = first.sourceRecordChangeTag == nil && first.expectedModifiedAt == nil
+                    && first.expectedExplicitlyModifiedAt == nil && elements.allSatisfy { $0.position == 0 }
+                return elements.enumerated().allSatisfy { index, element in
+                    (legacy || element.position == index) && element.targetIdentifier?.isEmpty == false
+                        && RelationshipElement.matches(element.sourceRecordChangeTag, first.sourceRecordChangeTag)
+                        && element.expectedModifiedAt == first.expectedModifiedAt
+                        && element.expectedExplicitlyModifiedAt == first.expectedExplicitlyModifiedAt
+                }
             }
 
             var expectedModifiedAt: Date? {
@@ -4928,70 +4755,34 @@ public final class RealmSwiftAdapter:
             for group: RelationshipGroup,
             in trackingRealm: Realm
         ) -> [PendingRelationship]? {
-            let current = Array(
-                trackingRealm.objects(PendingRelationship.self).filter(
-                    "relationshipName == %@ AND forSyncedEntity.identifier == %@",
-                    group.key.relationshipName,
-                    group.key.syncedEntityID
-                )
-            ).sorted { lhs, rhs in
-                lhs.position < rhs.position
-            }
-            let currentElements = current.map {
-                RelationshipElement(
-                    position: $0.position,
-                    targetIdentifier: $0.targetIdentifier,
-                    sourceRecordChangeTag: $0.sourceRecordChangeTag,
-                    expectedModifiedAt: $0.expectedModifiedAt,
-                    expectedExplicitlyModifiedAt:
-                        $0.expectedExplicitlyModifiedAt
-                )
-            }
-            return currentElements == group.elements ? current : nil
+            guard let parent = trackingRealm.object(ofType: SyncedEntity.self,
+                                                    forPrimaryKey: group.key.syncedEntityID),
+                  parent.entityType == group.entityType else { return nil }
+            let current = PendingRelationship.rows(for: group.key.relationshipName, on: parent, in: trackingRealm)
+                .sorted { $0.position < $1.position }
+            return current.elementsEqual(group.elements, by: { RelationshipElement($0) == $1 }) ? current : nil
         }
 
         // Only committed deferred intents may reach a target transaction.
         // A different owner can leave the shared tracking handle in a write
         // while this actor resumes; its provisional rows are not import work.
         // Keep this snapshot lexical so no frozen Realm survives a suspension.
-        let groups: [RelationshipGroup] = {
+        let groups: [RelationshipGroupKey: RelationshipGroup] = try {
             let snapshot = committedRealmReadSnapshot(in: persistenceRealm)
-            let groupedRelationships = Dictionary(
-                grouping: Array(snapshot.objects(PendingRelationship.self))
-            ) { relationship in
-                RelationshipGroupKey(
-                    syncedEntityID: relationship.forSyncedEntity?.identifier ?? "",
-                    relationshipName: relationship.relationshipName ?? ""
-                )
+            var groups = [RelationshipGroupKey: RelationshipGroup]()
+            for row in snapshot.objects(PendingRelationship.self) {
+                try Task.checkCancellation()
+                guard let parent = row.forSyncedEntity, !parent.identifier.isEmpty,
+                      let name = row.relationshipName, !name.isEmpty else { continue }
+                let key = RelationshipGroupKey(syncedEntityID: parent.identifier, relationshipName: name)
+                groups[key, default: RelationshipGroup(key: key, entityType: parent.entityType)]
+                    .elements.append(RelationshipElement(row))
             }
-            return groupedRelationships.compactMap {
-                key, relationships -> RelationshipGroup? in
-                guard !key.syncedEntityID.isEmpty,
-                      !key.relationshipName.isEmpty,
-                      let entityType = relationships.first?.forSyncedEntity?
-                        .entityType else {
-                    return nil
-                }
-                return RelationshipGroup(
-                    key: key,
-                    entityType: entityType,
-                    elements: relationships.map {
-                        RelationshipElement(
-                            position: $0.position,
-                            targetIdentifier: $0.targetIdentifier,
-                            sourceRecordChangeTag: $0.sourceRecordChangeTag,
-                            expectedModifiedAt: $0.expectedModifiedAt,
-                            expectedExplicitlyModifiedAt:
-                                $0.expectedExplicitlyModifiedAt
-                        )
-                    }.sorted { lhs, rhs in
-                        lhs.position < rhs.position
-                    }
-                )
+            for key in groups.keys where (groups[key]?.elements.count ?? 0) > 1 {
+                groups[key]?.elements.sort { $0.position < $1.position }
             }
+            return groups
         }()
-
-        try validatePreparationOwner()
 
         func datesMatch(_ lhs: Date?, _ rhs: Date?) -> Bool {
             switch (lhs, rhs) {
@@ -5008,7 +4799,7 @@ public final class RealmSwiftAdapter:
 
         try validatePreparationOwner()
         var didApplyRelationship = false
-        for group in groups {
+        for group in groups.values {
             try Task.checkCancellation()
             try validatePreparationOwner()
             guard let originObjectClass = self.realmObjectClass(
@@ -5038,7 +4829,7 @@ public final class RealmSwiftAdapter:
                 case stale
                 case superseded
                 case missingObject
-                case unsupportedCollectionBridge
+                case unsupportedRelationship
             }
             var applicationOutcome = RelationshipApplicationOutcome.applied
 #if DEBUG
@@ -5081,6 +4872,13 @@ public final class RealmSwiftAdapter:
                     applicationOutcome = .missingObject
                     return
                 }
+                // A mixed-version group has no authoritative first tag. Retain
+                // the entire field until a coherent download replaces it.
+                guard group.supports(property),
+                      let keyType = targetObjectClass.sharedSchema()?.primaryKeyProperty?.type else {
+                    applicationOutcome = .unsupportedRelationship
+                    return
+                }
                 let hasPendingMutation = BigSyncRealmConfiguration.facts(for: targetRealm).hasJournal
                     && targetRealm.object(
                         ofType: BigSyncPendingMutation.self,
@@ -5093,11 +4891,9 @@ public final class RealmSwiftAdapter:
                     originObject["explicitlyModifiedAt"] as? Date,
                     group.expectedExplicitlyModifiedAt
                 )
-                let currentRecordChangeTag = getRecord(for: syncedEntity)?
-                    .recordChangeTag
                 let remoteVersionChanged = group.expectedRecordChangeTag != nil
-                    && currentRecordChangeTag
-                        != group.expectedRecordChangeTag
+                    && !RelationshipElement.matches(getRecord(for: syncedEntity)?.recordChangeTag,
+                                                    group.expectedRecordChangeTag)
                 guard !hasPendingMutation,
                       syncedEntity.pendingGeneration == nil,
                       !remoteVersionChanged,
@@ -5106,15 +4902,15 @@ public final class RealmSwiftAdapter:
                     applicationOutcome = .stale
                     return
                 }
-                let targetIdentifiers = group.targetIdentifiers
                 var targetObjects = [Object]()
-                targetObjects.reserveCapacity(targetIdentifiers.count)
-                for targetIdentifier in targetIdentifiers {
+                targetObjects.reserveCapacity(group.elements.count)
+                var setMembers = Set<Data>()
+                for element in group.elements {
                     try Task.checkCancellation()
-                    guard let parsedIdentifier = getObjectIdentifier(
-                        stringObjectId: targetIdentifier,
-                        entityType: className
-                    ), let targetObject = targetRealm.object(
+                    guard let targetIdentifier = element.targetIdentifier else { continue }
+                    if property.isSet, !setMembers.insert(Data(targetIdentifier.utf8)).inserted { continue }
+                    guard let parsedIdentifier = Self.primaryKeyValue(targetIdentifier, type: keyType),
+                          let targetObject = targetRealm.object(
                         ofType: targetObjectClass,
                         forPrimaryKey: parsedIdentifier
                     ) else {
@@ -5130,7 +4926,7 @@ public final class RealmSwiftAdapter:
                         as? RLMSwiftCollectionBase,
                           let array = collection._rlmCollection
                         as? RLMArray<AnyObject> else {
-                        applicationOutcome = .unsupportedCollectionBridge
+                        applicationOutcome = .unsupportedRelationship
                         return
                     }
                     // Tracking cleanup may have been interrupted after the
@@ -5154,11 +4950,10 @@ public final class RealmSwiftAdapter:
                         as? RLMSwiftCollectionBase,
                           let set = collection._rlmCollection
                         as? RLMSet<AnyObject> else {
-                        applicationOutcome = .unsupportedCollectionBridge
+                        applicationOutcome = .unsupportedRelationship
                         return
                     }
-                    if set.count <= targetObjects.count,
-                       set.count == Set(targetIdentifiers.map { Data($0.utf8) }).count,
+                    if set.count == targetObjects.count,
                        targetObjects.allSatisfy({ set.contains($0) }) {
                         applicationOutcome = .unchanged
                         return
@@ -5189,9 +4984,9 @@ public final class RealmSwiftAdapter:
             try await _testAfterPendingRelationshipTargetWrite?()
 #endif
             try validatePreparationOwner()
-            if case .unsupportedCollectionBridge = applicationOutcome {
+            if case .unsupportedRelationship = applicationOutcome {
                 logger.error(
-                    "QSCloudKitSynchronizer >> Retaining deferred relationship \(group.key.relationshipName) for \(group.key.syncedEntityID) because its Realm collection bridge was unavailable"
+                    "QSCloudKitSynchronizer >> Retaining deferred relationship \(group.key.relationshipName) for \(group.key.syncedEntityID) because its saved targets or Realm property are incompatible"
                 )
                 continue
             }
@@ -6453,7 +6248,14 @@ public final class RealmSwiftAdapter:
         } else {
             results = allResults.where { $0.state == state.rawValue }
         }
-        let validateOwner = preparationOwnerValidator()
+        let validatePreparation = preparationOwnerValidator()
+        let assetGeneration = assetCleanupGeneration
+        // The staging writer invokes this again after acquiring Realm's lock,
+        // before the evidence encoder can read retired asset paths.
+        let validateOwner: @BigSyncBackgroundActor @Sendable () throws -> Void = {
+            try validatePreparation()
+            guard self.assetCleanupGeneration == assetGeneration else { throw CancellationError() }
+        }
         var resultArray = [PreparedRecordUpload]()
         let rejections = BigSyncEvidenceBudget.SubmissionRejections()
 #if DEBUG
@@ -6464,12 +6266,12 @@ public final class RealmSwiftAdapter:
         var rejected = false
         let count = results.count
 
-        func flush() async throws {
+        func flush(_ assetWindow: PersistentAssetManager.PreparationWindow) async throws {
             guard !window.isEmpty else { return }
             try validateOwner()
             do {
                 let staged = try await stageUploadWindow(window, rejections: rejections,
-                    existingSlotsOnly: blockedType != nil, validateOwner: validateOwner)
+                    existingSlotsOnly: blockedType != nil, assetWindow: assetWindow, validateOwner: validateOwner)
                 resultArray.append(contentsOf: staged)
                 if staged.count < window.count { rejected = true }
             } catch BigSyncRecordContractError.evidenceCapacityExceeded {
@@ -6485,23 +6287,42 @@ public final class RealmSwiftAdapter:
             var offset = 0
             while offset < count && resultArray.count < limit {
                 try validateOwner()
+                let firstResult = resultArray.count
+                let assetWindow = PersistentAssetManager.PreparationWindow()
+                defer {
+                    // Also runs for all-hint misses, rollback and cancellation.
+                    if assetWindow.hasClaims {
+                        // An uncertain save replays the archived generation. Its
+                        // file may differ from the current row's for the same ID.
+                        var kept = Set<String>()
+                        for item in resultArray[firstResult...] {
+                            for key in item.record.allKeys() {
+                                if let url = (item.record[key] as? CKAsset)?.fileURL {
+                                    kept.insert(url.lastPathComponent)
+                                }
+                            }
+                        }
+                        persistentAssetManager.finish(assetWindow, keeping: kept)
+                    }
+                }
                 let end = offset + min(BigSyncUploadWindow.size, limit - resultArray.count, count - offset)
                 while offset < end {
                     let candidate = results[offset]
                     offset += 1
                     let name = candidate.identifier
                     if !quarantinedNames.contains(name), include(name) {
-                        try await appendUploadRecords(startingAt: candidate)
+                        try await appendUploadRecords(startingAt: candidate, assetWindow: assetWindow)
                         try validateOwner()
                     }
                 }
                 windowSnapshots.removeAll(keepingCapacity: true)
-                try await flush()
+                try await flush(assetWindow)
                 if rejected && !resultArray.isEmpty { break }
             }
         }
 
-        func appendUploadRecords(startingAt syncedEntity: SyncedEntity) async throws {
+        func appendUploadRecords(startingAt syncedEntity: SyncedEntity,
+                                 assetWindow: PersistentAssetManager.PreparationWindow) async throws {
             if let restrictedEntityType, syncedEntity.entityType != restrictedEntityType {
                 return
             }
@@ -6591,7 +6412,8 @@ public final class RealmSwiftAdapter:
             guard let record = try recordToUpload(
                 syncedEntity: syncedEntity,
                 isDummyRecord: isDummyRecord,
-                targetReadSnapshot: targetSnapshot
+                targetReadSnapshot: targetSnapshot,
+                assetWindow: assetWindow
             ) else {
                 // Missing-target recovery may advance the committed cut.
                 windowSnapshots.removeAll(keepingCapacity: true)
@@ -6689,7 +6511,8 @@ public final class RealmSwiftAdapter:
         isDummyRecord: Bool,
         targetZoneID: CKRecordZone.ID? = nil,
         includeAllProperties: Bool = false,
-        targetReadSnapshot: Realm? = nil
+        targetReadSnapshot: Realm? = nil,
+        assetWindow: PersistentAssetManager.PreparationWindow? = nil
     ) throws -> CKRecord? {
         try Self.validateCloudKitRecordName(syncedEntity.identifier)
         let record = if let targetZoneID {
@@ -6768,7 +6591,8 @@ public final class RealmSwiftAdapter:
                 }
             }
             return try BigSyncRecordPayload.record(from: object, recordID: record.recordID,
-                template: template, assetManager: forceDataTypeInsteadOfAsset ? nil : persistentAssetManager)
+                template: template, assetManager: forceDataTypeInsteadOfAsset ? nil : persistentAssetManager,
+                assetWindow: assetWindow)
         }
 
         let skippedKeys: Set<String>
@@ -6805,21 +6629,6 @@ public final class RealmSwiftAdapter:
                 )
             }
 
-            func relationshipRecordName(for target: Object, primaryKey: String) throws -> String {
-                guard let targetEntityType = property.objectClassName else {
-                    throw unsupportedProperty()
-                }
-                let targetIdentifier = Self.getTargetObjectStringIdentifier(
-                    for: target, usingPrimaryKey: primaryKey
-                )
-                guard !targetIdentifier.isEmpty else {
-                    throw unsupportedProperty()
-                }
-                let recordName = "\(targetEntityType).\(targetIdentifier)"
-                try Self.validateCloudKitRecordName(recordName)
-                return recordName
-            }
-
             //            if object.objectSchema.className == "HistoryRecord" && property.name == "content" && record.id == "6657C67E-95EC-479B-B5F5-9F7F44EAB1C5" {
             //                debugPrint(property)
             //            }
@@ -6843,44 +6652,30 @@ public final class RealmSwiftAdapter:
                 // authored collection. Delegates above retain their override.
                 guard property.type != .linkingObjects else { continue }
 
-                if property.type == PropertyType.object,
-                   !property.isArray, !property.isSet, !property.isMap {
-                    if let value = object[property.name] {
-                        guard let target = value as? Object,
-                              let targetPrimaryKey = type(of: target).primaryKey()
-                                ?? target.objectSchema.primaryKeyProperty?.name else {
+                if property.type == .object, !property.isMap {
+                    let value = object[property.name]
+                    if property.isArray || property.isSet {
+                        var names = [String]()
+                        let supported = try Self.visitRelationshipNames(value, property: property) { name in
+                            try Self.validateCloudKitRecordName(name)
+                            names.append(name)
+                            return true
+                        }
+                        guard supported else { throw unsupportedProperty() }
+                        record[property.name] = names.isEmpty ? nil : names as CKRecordValue
+                    } else if let value {
+                        guard let target = value as? Object, let type = property.objectClassName,
+                              let name = BigSyncRecordIdentity.rawRecordName(for: target, entityType: type) else {
                             throw unsupportedProperty()
                         }
-                        record[property.name] = try relationshipRecordName(
-                            for: target, primaryKey: targetPrimaryKey
-                        ) as CKRecordValue
+                        try Self.validateCloudKitRecordName(name)
+                        record[property.name] = name as CKRecordValue
                     } else {
                         record[property.name] = nil
                     }
                 } else if property.isSet {
                     let value = object[property.name]
                     switch property.type {
-                    case .object:
-                        /// We may get MutableSet<Cat> here
-                        /// The item cannot be casted as MutableSet<Object>
-                        /// It can be casted at a low-level type `SetBase`
-                        /// Updated -- see: https://github.com/caiyue1993/IceCream/pull/256#issuecomment-1034336992
-                        guard let set = value as? RLMSwiftCollectionBase else { throw unsupportedProperty() }
-                        var referenceArray = [String]()
-                        let wrappedSet = set._rlmCollection
-                        for index in 0..<wrappedSet.count {
-                            guard let object = wrappedSet[index] as? Object,
-                                  let targetPrimaryKey = (type(of: object).primaryKey() ?? object.objectSchema.primaryKeyProperty?.name) else {
-                                throw unsupportedProperty()
-                            }
-                            if (object as? SoftDeletable)?.isDeleted == true { continue }
-                            referenceArray.append(try relationshipRecordName(
-                                for: object, primaryKey: targetPrimaryKey
-                            ))
-                        }
-                        record[property.name] = referenceArray.isEmpty
-                            ? nil
-                            : referenceArray as CKRecordValue
                     case .int:
                         guard let set = value as? MutableSet<Int> else { throw unsupportedProperty() }
                         let array = Array(set)
@@ -6976,27 +6771,6 @@ public final class RealmSwiftAdapter:
                     // Array handling forked from IceCream: https://github.com/caiyue1993/IceCream/blob/b29dfe81e41cc929c8191c3266189a7070cb5bc5/IceCream/Classes/CKRecordConvertible.swift
                     let value = object[property.name]
                     switch property.type {
-                    case .object:
-                        /// We may get List<Cat> here
-                        /// The item cannot be casted as List<Object>
-                        /// It can be casted at a low-level type `ListBase`
-                        /// Updated -- see: https://github.com/caiyue1993/IceCream/pull/256#issuecomment-1034336992
-                        guard let list = value as? RLMSwiftCollectionBase else { throw unsupportedProperty() }
-                        var referenceArray = [String]()
-                        let wrappedArray = list._rlmCollection
-                        for index in 0..<wrappedArray.count {
-                            guard let object = wrappedArray[index] as? Object,
-                                  let targetPrimaryKey = (type(of: object).primaryKey() ?? object.objectSchema.primaryKeyProperty?.name) else {
-                                throw unsupportedProperty()
-                            }
-                            if (object as? SoftDeletable)?.isDeleted == true { continue }
-                            referenceArray.append(try relationshipRecordName(
-                                for: object, primaryKey: targetPrimaryKey
-                            ))
-                        }
-                        record[property.name] = referenceArray.isEmpty
-                            ? nil
-                            : referenceArray as CKRecordValue
                     case .int:
                         guard let list = value as? List<Int> else { throw unsupportedProperty() }
                         let array = Array(list)
@@ -9325,6 +9099,7 @@ public final class RealmSwiftAdapter:
             }
         }
 
+        let assetGeneration = assetCleanupGeneration
         var recordsArray = [PreparedRecordUpload]()
         let recordLimit = limit == 0 ? Int.max : limit
         var uploadingState = SyncedEntityState.new
@@ -9388,6 +9163,14 @@ public final class RealmSwiftAdapter:
                 if !retry.items.isEmpty { return retry }
             }
             return .init(items: [], blockedTypes: blockedTypes)
+        }
+        // A terminal import may have cleared files across a preparation await.
+        // Reject that selection before handing any stale paths to transport.
+        if assetGeneration != assetCleanupGeneration,
+           eligibleRecords.contains(where: { item in
+               item.record.allKeys().contains { item.record[$0] is CKAsset }
+           }) {
+            throw CancellationError()
         }
         return .init(items: try attachingRetainedDeletionQuarantineEvidence(to: eligibleRecords))
     }
@@ -9992,13 +9775,14 @@ public final class RealmSwiftAdapter:
         try validateOwner()
         progress("adapter-import-quarantine-completed")
         try validateOwner()
-        // didFinishImport is reached only after the operation that consumed
-        // prepared CKAssets is terminal. Realm data, not these files, owns any
-        // still-pending generation, so future retries can safely rematerialize
-        // their current values without retaining superseded offline versions.
+        // An overlapping import cannot retire another batch's live files.
+        // Leave them for the consuming operation's terminal import.
         progress("adapter-import-assets-started")
         try validateOwner()
-        persistentAssetManager.clearAssetFiles()
+        if activeUploadBatches == 0 {
+            assetCleanupGeneration &+= 1
+            persistentAssetManager.clearAssetFiles()
+        }
         progress("adapter-import-assets-completed")
         try validateOwner()
         progress("adapter-import-status-started")
@@ -12466,8 +12250,9 @@ extension RealmSwiftAdapter {
             else { continue }
             try validateConflictAuthority()
             let name = selected.name, typeName = selected.entity
-            let incoming = try selected.incomingRecord(zone: recordZoneID,
-                reviewedSnapshot: reviewedSnapshot, assetManager: persistentAssetManager)
+            // Keep the archived bytes inline, as for conflict review. An import
+            // can clear upload files while this decision waits for its writer.
+            let incoming = try selected.incomingRecord(zone: recordZoneID, reviewedSnapshot: reviewedSnapshot)
 #if DEBUG
             try await _testBeforeRecordConflictDecisionWrite?()
 #endif
