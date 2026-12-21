@@ -94,6 +94,21 @@ final class WorkerReviewReconciliationTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testInboundReplacementRetiresOnlyMatchingLocalUndoEvidence() async throws {
+        let (adapter, realm) = try await fixture()
+        let incoming = remote(id: "page", zone: adapter.recordZoneID,
+                              date: Date(timeIntervalSinceReferenceDate: 1000), explicit: true)
+        let name = incoming.recordID.recordName
+        let receipt = BigSyncInboundReplacementFence(in: realm, recordNames: [name])
+        let other = BigSyncInboundReplacementFence(in: realm, recordNames: [name + "-other"])
+        XCTAssertTrue(receipt.isCurrent)
+        _ = try await adapter.saveChanges(in: [incoming], forceSave: true)
+        XCTAssertFalse(receipt.isCurrent)
+        XCTAssertTrue(other.isCurrent)
+        try await adapter.didFinishImport()
+    }
+
+    @BigSyncBackgroundActor
     func testReviewFirstImportWithExplicitTimestampControl() async throws {
         let (adapter, realm) = try await fixture()
         let incoming = remote(id: "explicit", zone: adapter.recordZoneID,

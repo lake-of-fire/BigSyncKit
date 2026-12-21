@@ -2,6 +2,40 @@ import CloudKit
 import Foundation
 import RealmSwift
 
+/// Records whose local effects are still reversible must not have been
+/// replaced by an inbound write, even one with the same field values.
+/// Upload acknowledgements do not change this process-local evidence.
+public final class BigSyncInboundReplacementFence: @unchecked Sendable {
+    private static let lock = NSLock()
+    private static nonisolated(unsafe) let live = NSHashTable<BigSyncInboundReplacementFence>.weakObjects()
+    private let file: URL?
+    private let memory: String?
+    private let names: Set<String>
+    private var valid = true
+
+    public init(in realm: Realm, recordNames: Set<String>) {
+        file = realm.configuration.fileURL
+        memory = realm.configuration.inMemoryIdentifier
+        names = recordNames
+        Self.lock.withLock { Self.live.add(self) }
+    }
+
+    public var isCurrent: Bool { Self.lock.withLock { valid } }
+
+    /// Run inside the inbound write so no waiting local writer can slip in.
+    /// A rollback may conservatively invalidate an operation, never re-arm it.
+    static func willReplace(_ name: String, in realm: Realm) {
+        lock.withLock {
+            for fence in live.allObjects where fence.valid && fence.names.contains(name) {
+                if fence.file == realm.configuration.fileURL,
+                   fence.memory == realm.configuration.inMemoryIdentifier {
+                    fence.valid = false
+                }
+            }
+        }
+    }
+}
+
 /// Implemented by synchronized Realm model classes whose CloudKit payload has
 /// semantic invariants that must hold before it is admitted to the target
 /// Realm. Validation is intentionally performed on the record, before Realm's
