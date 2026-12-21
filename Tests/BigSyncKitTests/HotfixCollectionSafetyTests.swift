@@ -319,6 +319,52 @@ final class HotfixCollectionSafetyTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testCustomMergeDistinguishesMissingFileFromIntentionalAssetClear() async throws {
+        final class Delegate: RealmSwiftAdapterDelegate {
+            var values = [Any]()
+            func realmSwiftAdapter(_ adapter: RealmSwiftAdapter, gotChanges changes: [String: Any],
+                                   object: Object) -> Bool {
+                if let value = changes["optionalPayload"] { values.append(value) }
+                return true
+            }
+        }
+        let fixture = try await fixture()
+        let zone = fixture.adapter.recordZoneID
+        let initial = assetRecord(id: "delegate", zone: zone)
+        let bytes = Data([7, 8, 9])
+        initial["optionalPayload"] = bytes as CKRecordValue
+        _ = try await fixture.adapter.saveChanges(in: [initial], forceSave: true)
+        let delegate = Delegate()
+        fixture.adapter.mergePolicy = .custom
+        fixture.adapter.delegate = delegate
+        let record = assetRecord(id: "delegate", zone: zone, time: 30_000)
+        let url = try assetFile(contents: bytes)
+        record["optionalPayload"] = CKAsset(fileURL: url.appendingPathExtension("absent"))
+        do {
+            _ = try await fixture.adapter.saveChanges(in: [record], forceSave: true)
+            XCTFail("An unreadable asset must fail before conflict resolution")
+        } catch RealmSwiftRemoteRecordDecodingError.malformedField(_, let property, _) {
+            XCTAssertEqual(property, "optionalPayload")
+        }
+        fixture.target.refresh()
+        let row = try XCTUnwrap(fixture.target.object(ofType: HotfixCollectionReviewAssets.self,
+                                                     forPrimaryKey: "delegate"))
+        XCTAssertEqual(row.optionalPayload, bytes)
+        XCTAssertTrue(delegate.values.isEmpty)
+        XCTAssertTrue(fixture.target.objects(BigSyncPendingMutation.self).isEmpty)
+
+        record["optionalPayload"] = CKAsset(fileURL: url)
+        _ = try await fixture.adapter.saveChanges(in: [record], forceSave: true)
+        XCTAssertEqual(delegate.values.first as? Data, bytes)
+        let clear = assetRecord(id: "delegate", zone: zone, time: 40_000)
+        _ = try await fixture.adapter.saveChanges(in: [clear], forceSave: true)
+        fixture.target.refresh()
+        XCTAssertEqual(delegate.values.count, 2)
+        XCTAssertTrue(delegate.values.last is NSNull)
+        XCTAssertNil(row.optionalPayload)
+    }
+
+    @BigSyncBackgroundActor
     func testReadableDataAssetsDecodeAndMissingFilesRollBack() async throws {
         let fixture = try await fixture()
         let bytes = Data([4, 5, 6])

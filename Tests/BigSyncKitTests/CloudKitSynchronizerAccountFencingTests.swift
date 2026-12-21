@@ -339,6 +339,7 @@ private final class AccountFencingModelAdapter:
         forceSave: Bool
     ) async throws -> [InboundLiveResult] {
         if let fetchedRecordFailure { throw fetchedRecordFailure }
+        for record in records { observeServerRecord?(record) }
         return records.enumerated().map {
             .init(
                 event: .init(
@@ -369,10 +370,13 @@ private final class AccountFencingModelAdapter:
         limit: Int,
         restrictedToEntityType: String?
     ) async throws -> [PreparedRecordUpload] { [] }
+    var observeServerRecord: ((CKRecord) -> Void)?
     func didUpload(
         savedRecords: [CKRecord],
         matchingGenerations: [String: String]
-    ) async throws {}
+    ) async throws {
+        for record in savedRecords { observeServerRecord?(record) }
+    }
     func preparedRecordDeletions(
         limit: Int,
         restrictedToEntityType: String?
@@ -4414,6 +4418,50 @@ extension CloudKitSynchronizerAccountFencingTests {
 }
 
 extension CloudKitSynchronizerAccountFencingTests {
+    @BigSyncBackgroundActor
+    func testLatePageCannotReplaceNewerAcknowledgementOnSameAdapter() async throws {
+        let (sync, adapter, transport) = await cursorCleanupFixture()
+        let entered = expectation(description: "old page in flight")
+        let release = ClosureRestorationGate()
+        let id = CKRecord.ID(recordName: "same-id", zoneID: sync.recordZoneID)
+        let old = CKRecord(recordType: "AccountFencingObject", recordID: id)
+        old["value"] = "old" as CKRecordValue
+        let oldCursor = cursorLoadingToken("older-page")
+        transport.zoneChangeHandler = {
+            entered.fulfill()
+            await release.wait()
+            return .init(cursor: oldCursor, records: [old], deletedRecordIDs: [], moreComing: false)
+        }
+        let request = Task { @BigSyncBackgroundActor in
+            try await sync.fetchZoneChanges([sync.recordZoneID])
+        }
+        addTeardownBlock { request.cancel(); await release.open(); _ = await request.result }
+        await fulfillment(of: [entered], timeout: 2)
+
+        // Normal fetch and upload phases are serial. A held response can
+        // overlap the next run even when the account and adapter are reused.
+        sync.synchronizationAttemptID = UUID()
+        sync.synchronizationRunID = await sync.changeRequestProcessor.beginRun()
+        sync.activeRunContext = .init(attemptID: sync.synchronizationAttemptID,
+            runID: sync.synchronizationRunID, accountIdentifier: "account-a",
+            accountScopeIdentifier: CloudKitSynchronizer.accountScopeIdentifier(for: "account-a"))
+        let current = cursorLoadingToken("newer-page")
+        sync.activeZoneTokens[sync.recordZoneID] = current
+        var accepted = [String]()
+        adapter.observeServerRecord = { record in accepted.append(record["value"] as? String ?? "") }
+        let saved = CKRecord(recordType: old.recordType, recordID: id)
+        saved["value"] = "new" as CKRecordValue
+        try await adapter.didUpload(savedRecords: [saved], matchingGenerations: [id.recordName: "new"])
+        await release.open()
+        do {
+            try await request.value
+            XCTFail("The retired page reached the successor")
+        } catch is CancellationError {}
+        XCTAssertEqual(accepted, ["new"])
+        XCTAssertEqual(sync.activeZoneTokens[sync.recordZoneID]?.serializedData, current.serializedData)
+        XCTAssertFalse(sync.synchronizationDrainDidImportChanges)
+    }
+
     @BigSyncBackgroundActor
     func testSuccessfulHeldZonePageCannotReachReplacedAdapterOwner() async throws {
         let (sync, adapter, transport) = await cursorCleanupFixture()
