@@ -350,6 +350,33 @@ private final class ResponseResultCapture { var calls = 0; var error: Error? }
 
 final class SyncMutationResponseIdentityTests: XCTestCase {
     @BigSyncBackgroundActor
+    func testPriorityRejectionsRespectAccountBackoffAndUnresolvedSiblings() async {
+        let id = CKRecord.ID(recordName: "rejected")
+        let other = CKRecord.ID(recordName: "other")
+        let invalid = CKError(.invalidArguments, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: "CKInternalErrorDomain", code: 2006)
+        ]) as NSError
+        for stop in [
+            CKError(.quotaExceeded, userInfo: [CKErrorRetryAfterKey: 60]) as NSError,
+            CKError(.invalidArguments, userInfo: [NSUnderlyingErrorKey: CKError(.notAuthenticated)]) as NSError,
+            CKError(.invalidArguments, userInfo: [NSUnderlyingErrorKey: CancellationError()]) as NSError,
+            CKError(.requestRateLimited) as NSError,
+            CocoaError(.coderValueNotFound) as NSError,
+        ] {
+            let pass = PrioritySaveRejections()
+            XCTAssertFalse(pass.deferItems([id: invalid, other: stop], for: "Bookmark"))
+            XCTAssertTrue(pass.failures.isEmpty)
+        }
+        let pass = PrioritySaveRejections()
+        XCTAssertTrue(pass.deferItems([id: invalid], for: "Bookmark"))
+        XCTAssertFalse(pass.canSave("Bookmark"))
+        XCTAssertTrue(pass.canSave("Progress"))
+        XCTAssertTrue(pass.deferItems([other: CKError(.quotaExceeded) as NSError], for: "Progress"))
+        XCTAssertFalse(pass.canSave("History"))
+        XCTAssertEqual(Set(pass.failures.keys), [id, other])
+    }
+
+    @BigSyncBackgroundActor
     private func run(_ route: ResponseRoute, _ alteration: ResponseAlteration, sibling: CKError? = nil,
                      expectedAccount: String = "identity-account",
                      recoveryCount: Int? = nil,

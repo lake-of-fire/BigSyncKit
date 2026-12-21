@@ -215,6 +215,44 @@ func preservingSiblingMutationFailures(
     ])
 }
 
+/// Scoped to one adapter pass. Skip rejected priority types during the
+/// remaining selections and report all rejected items before publication.
+@BigSyncBackgroundActor
+final class PrioritySaveRejections {
+    private(set) var failures = [CKRecord.ID: NSError]()
+    private(set) var storageFull = false
+    private(set) var rejectedTypes = Set<String>()
+
+    func canSave(_ type: String) -> Bool {
+        !storageFull && !rejectedTypes.contains(type)
+    }
+
+    // Only explicit item responses qualify. A missing result, backoff, or
+    // secondary cause must still stop the attempt through the ordinary path.
+    func deferItems(_ items: [CKRecord.ID: NSError], for type: String?) -> Bool {
+        guard !items.isEmpty, items.values.allSatisfy({ error in
+            guard let cloud = error as? CKError,
+                  cloud.code == .invalidArguments || cloud.code == .quotaExceeded else { return false }
+            let constraints = CloudKitRetryConstraints(error)
+            guard constraints.isErrorGraphComplete, !constraints.blocksImmediateRetry,
+                  !constraints.blocksAccountOperations, constraints.codes == [cloud.code] else { return false }
+            let underlying = cloudKitUnderlyingErrors(in: error.userInfo)
+            guard underlying.isComplete else { return false }
+            // Production schema rejections can carry a diagnostic leaf under
+            // the public invalidArguments response. Never infer a rejection
+            // from that private detail alone.
+            return underlying.errors.isEmpty || (cloud.code == .invalidArguments
+                && underlying.errors.count == 1
+                && CloudKitRetryConstraints.isObservedProviderDetail(
+                    underlying.errors[0] as NSError, expectedCode: 2006))
+        }) else { return false }
+        failures.merge(items) { first, _ in first }
+        if let type { rejectedTypes.insert(type) }
+        storageFull = storageFull || items.values.contains { $0.code == CKError.quotaExceeded.rawValue }
+        return true
+    }
+}
+
 struct HandledMutationRetryBudget {
     private(set) var attemptsByKey = [PreparedMutationRetryKey: Int]()
     private(set) var totalAttempts = 0
@@ -383,6 +421,7 @@ extension CloudKitSynchronizer {
         adapter: ModelAdapter,
         restrictedToEntityType: String?,
         attemptID: UUID,
+        priorityRejections: PrioritySaveRejections? = nil,
         completion: @Sendable @BigSyncBackgroundActor @escaping (Error?) async throws -> Void
     ) async throws {
         let operationError: Error?
@@ -390,7 +429,8 @@ extension CloudKitSynchronizer {
             try await drainRecordUploadsUsingAsyncStore(
                 adapter: adapter,
                 restrictedToEntityType: restrictedToEntityType,
-                attemptID: attemptID
+                attemptID: attemptID,
+                priorityRejections: priorityRejections
             )
             // A final synchronous adapter observation can revoke this caller.
             try checkSynchronizationAttempt(attemptID)
@@ -407,7 +447,8 @@ extension CloudKitSynchronizer {
     private func drainRecordUploadsUsingAsyncStore(
         adapter: ModelAdapter,
         restrictedToEntityType: String?,
-        attemptID: UUID
+        attemptID: UUID,
+        priorityRejections: PrioritySaveRejections?
     ) async throws {
         var retryBudget = HandledMutationRetryBudget()
         var sizeLimitCeiling: Int?
@@ -424,7 +465,8 @@ extension CloudKitSynchronizer {
             if let realm = adapter as? RealmSwiftAdapter {
                 let selection = try await realm.selectRecordUploads(
                     limit: requestedBatchSize, restrictedToEntityType: restrictedToEntityType,
-                    allowExistingSlotFallback: true)
+                    allowExistingSlotFallback: true,
+                    excludingTypes: priorityRejections?.rejectedTypes ?? [])
                 try checkSynchronizationAttempt(attemptID)
                 if !selection.blockedTypes.isEmpty {
                     // A pending physical delete can own the last archive slot.
@@ -826,6 +868,13 @@ extension CloudKitSynchronizer {
             }
 
             guard unresolvedFailures.isEmpty else {
+                if let priorityRejections,
+                   records.allSatisfy({ restrictedToEntityType == nil || $0.recordType == restrictedToEntityType }),
+                   missingRecordIDs.isEmpty, conflictedRecordsByID.isEmpty,
+                   priorityRejections.deferItems(unresolvedFailures, for: restrictedToEntityType) {
+                    try checkSynchronizationAttempt(attemptID)
+                    return
+                }
                 let error = partialMutationError(unresolvedFailures)
                 if try retrySmallerMutationBatch(
                     after: error, attemptedCount: records.count,
@@ -859,6 +908,7 @@ extension CloudKitSynchronizer {
         adapter: ModelAdapter,
         restrictedToEntityType: String?,
         attemptID: UUID,
+        bypassRejectedSaves: Bool = false,
         completion: @Sendable @BigSyncBackgroundActor @escaping (Error?) async throws -> Void
     ) async throws {
         let operationError: Error?
@@ -866,7 +916,8 @@ extension CloudKitSynchronizer {
             _ = try await drainRecordDeletionsUsingAsyncStore(
                 adapter: adapter,
                 restrictedToEntityType: restrictedToEntityType,
-                attemptID: attemptID
+                attemptID: attemptID,
+                bypassRejectedSaves: bypassRejectedSaves
             )
             // A final synchronous adapter observation can revoke this caller.
             try checkSynchronizationAttempt(attemptID)
@@ -978,6 +1029,7 @@ extension CloudKitSynchronizer {
         adapter: ModelAdapter,
         restrictedToEntityType: String?,
         attemptID: UUID,
+        bypassRejectedSaves: Bool = false,
         freeingCapacityFor blockedTypes: Set<String> = [],
         previouslyReleased: Set<String> = []
     ) async throws -> Set<String> {
@@ -987,12 +1039,12 @@ extension CloudKitSynchronizer {
             try checkSynchronizationAttempt(attemptID)
             let requestedBatchSize = min(batchSize, sizeLimitCeiling ?? batchSize)
             let selected: [PreparedRecordDeletion]
-            if !blockedTypes.isEmpty, let realm = adapter as? RealmSwiftAdapter {
+            if bypassRejectedSaves || !blockedTypes.isEmpty, let realm = adapter as? RealmSwiftAdapter {
                 // A superseded acknowledgement can leave its slot in place.
                 // Skip that identity before counting against the batch limit.
                 selected = try await realm.selectRecordDeletions(
                     limit: requestedBatchSize, restrictedToEntityType: nil, freeingCapacityFor: blockedTypes,
-                    excludingSubmissions: previouslyReleased)
+                    excludingSubmissions: previouslyReleased, bypassRejectedSaves: bypassRejectedSaves)
                 try checkSynchronizationAttempt(attemptID)
             } else {
                 selected = try await adapter.preparedRecordDeletions(

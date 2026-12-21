@@ -1974,6 +1974,7 @@ extension CloudKitSynchronizer {
         adapter: ModelAdapter,
         restrictedToEntityType: String? = nil,
         attemptID: UUID,
+        priorityRejections: PrioritySaveRejections? = nil,
         completion: @Sendable @BigSyncBackgroundActor @escaping (Error?) async throws -> ()
     ) async throws {
         try checkSynchronizationAttempt(attemptID)
@@ -2009,6 +2010,7 @@ extension CloudKitSynchronizer {
                 adapter: adapter,
                 restrictedToEntityType: restrictedToEntityType,
                 attemptID: attemptID,
+                priorityRejections: priorityRejections,
                 completion: { [weak self] (error) in
                     guard let self else {
                         try await completion(CancellationError())
@@ -2173,35 +2175,59 @@ extension CloudKitSynchronizer {
     func synchronizeAdapter(_ adapter: ModelAdapter) async throws {
         let attemptID = synchronizationAttemptID
         try checkSynchronizationAttempt(attemptID)
-        for priorityEntityType in adapter.priorityEntityTypeNames {
+        // Realm selections are type-restricted. A rejected save need not
+        // starve independent priorities or already journaled deletes. Quota
+        // is account-wide, so stop further saves in that case.
+        let rejections = adapter is RealmSwiftAdapter ? PrioritySaveRejections() : nil
+        do {
+            try await runAdapterPhases(adapter, attemptID: attemptID, rejections: rejections)
+        } catch {
+            guard let rejections, !rejections.failures.isEmpty,
+                  !(error is CancellationError) else { throw error }
+            // An account probe can wrap a transport failure in an NSError.
+            // Preserve its retry floor together with the rejected saves, but
+            // leave typed local recovery errors on their original path.
+            let constraints = CloudKitRetryConstraints(error)
             try checkSynchronizationAttempt(attemptID)
-            try await runSyncPhase(for: adapter, restrictedToEntityType: priorityEntityType)
-            try checkSynchronizationAttempt(attemptID)
+            guard !constraints.codes.isEmpty else { throw error }
+            throw preservingSiblingMutationFailures(
+                error, failedRecordIDs: [], otherFailures: rejections.failures)
         }
-
         try checkSynchronizationAttempt(attemptID)
-        try await runFetchedChangesPhase(for: adapter, restrictedToEntityType: nil)
-        try checkSynchronizationAttempt(attemptID)
-        try await saveActiveTokenIfNeeded(for: adapter)
-        try checkSynchronizationAttempt(attemptID)
-        try await uploadRecordsIfNeeded(adapter: adapter, restrictedToEntityType: nil)
-        try checkSynchronizationAttempt(attemptID)
-        try await uploadDeletionsIfNeeded(adapter: adapter, restrictedToEntityType: nil)
-        try checkSynchronizationAttempt(attemptID)
+        if let rejections, !rejections.failures.isEmpty {
+            throw CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: rejections.failures])
+        }
     }
 
     @BigSyncBackgroundActor
-    func runSyncPhase(
-        for adapter: ModelAdapter,
-        restrictedToEntityType restrictedEntityType: String?
-    ) async throws {
-        let attemptID = synchronizationAttemptID
+    private func runAdapterPhases(_ adapter: ModelAdapter, attemptID: UUID,
+                                  rejections: PrioritySaveRejections?) async throws {
+        for type in adapter.priorityEntityTypeNames {
+            try checkSynchronizationAttempt(attemptID)
+            try await runFetchedChangesPhase(for: adapter, restrictedToEntityType: type)
+            try checkSynchronizationAttempt(attemptID)
+            if rejections?.canSave(type) != false {
+                try await uploadRecordsIfNeeded(adapter: adapter, restrictedToEntityType: type,
+                                                priorityRejections: rejections)
+                try checkSynchronizationAttempt(attemptID)
+            }
+            try await uploadDeletionsIfNeeded(adapter: adapter, restrictedToEntityType: type)
+            try checkSynchronizationAttempt(attemptID)
+        }
         try checkSynchronizationAttempt(attemptID)
-        try await runFetchedChangesPhase(for: adapter, restrictedToEntityType: restrictedEntityType)
+        try await runFetchedChangesPhase(for: adapter, restrictedToEntityType: nil)
         try checkSynchronizationAttempt(attemptID)
-        try await uploadRecordsIfNeeded(adapter: adapter, restrictedToEntityType: restrictedEntityType)
-        try checkSynchronizationAttempt(attemptID)
-        try await uploadDeletionsIfNeeded(adapter: adapter, restrictedToEntityType: restrictedEntityType)
+        if rejections?.failures.isEmpty != false {
+            try await saveActiveTokenIfNeeded(for: adapter)
+            try checkSynchronizationAttempt(attemptID)
+        }
+        if rejections?.storageFull != true {
+            try await uploadRecordsIfNeeded(adapter: adapter, restrictedToEntityType: nil,
+                                            priorityRejections: rejections)
+            try checkSynchronizationAttempt(attemptID)
+        }
+        try await uploadDeletionsIfNeeded(adapter: adapter, restrictedToEntityType: nil,
+                                          bypassRejectedSaves: rejections?.failures.isEmpty == false)
         try checkSynchronizationAttempt(attemptID)
     }
 
@@ -2294,7 +2320,8 @@ extension CloudKitSynchronizer {
     @BigSyncBackgroundActor
     func uploadRecordsIfNeeded(
         adapter: ModelAdapter,
-        restrictedToEntityType restrictedEntityType: String?
+        restrictedToEntityType restrictedEntityType: String?,
+        priorityRejections: PrioritySaveRejections? = nil
     ) async throws {
         let attemptID = synchronizationAttemptID
         try await awaitAttemptCallback(for: attemptID) { completion in
@@ -2308,7 +2335,8 @@ extension CloudKitSynchronizer {
                     try await setupZoneAndUploadRecords(
                         adapter: adapter,
                         restrictedToEntityType: restrictedEntityType,
-                        attemptID: attemptID
+                        attemptID: attemptID,
+                        priorityRejections: priorityRejections
                     ) { error in
                         if let error {
                             completion(.failure(error))
@@ -2326,7 +2354,8 @@ extension CloudKitSynchronizer {
     @BigSyncBackgroundActor
     func uploadDeletionsIfNeeded(
         adapter: ModelAdapter,
-        restrictedToEntityType restrictedEntityType: String?
+        restrictedToEntityType restrictedEntityType: String?,
+        bypassRejectedSaves: Bool = false
     ) async throws {
         let attemptID = synchronizationAttemptID
         try await awaitAttemptCallback(for: attemptID) { completion in
@@ -2340,7 +2369,8 @@ extension CloudKitSynchronizer {
                     try await uploadDeletionsUsingAsyncStore(
                         adapter: adapter,
                         restrictedToEntityType: restrictedEntityType,
-                        attemptID: attemptID
+                        attemptID: attemptID,
+                        bypassRejectedSaves: bypassRejectedSaves
                     ) { error in
                         if let error {
                             completion(.failure(error))

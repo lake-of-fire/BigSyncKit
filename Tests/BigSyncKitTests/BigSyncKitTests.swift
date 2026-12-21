@@ -215,6 +215,9 @@ private final class FakeCloudKitDatabase: NSObject, CloudKitDatabaseAdapter, @un
     private(set) var lastDatabaseChangeCursor: DatabaseChangeCursor?
     private(set) var recordZoneChangeFetchCount = 0
     private(set) var lastRecordZoneChangeCursor: RecordZoneChangeCursor?
+    private(set) var recordZoneChangeRequests: [(
+        cursor: RecordZoneChangeCursor?, limit: Int?, requestedAt: Date
+    )] = []
     private(set) var savedZoneCount = 0
     private(set) var modifyRecordsAtomicValues = [Bool]()
     private(set) var modifyRecordsSavePolicies = [CKModifyRecordsOperation.RecordSavePolicy]()
@@ -490,6 +493,7 @@ extension FakeCloudKitDatabase: CloudKitChangeFeed {
     }
 
     func recordZoneChanges(in zoneID: CKRecordZone.ID, since cursor: RecordZoneChangeCursor?, desiredKeys: [CKRecord.FieldKey]?, resultsLimit: Int?) async throws -> CloudKitRecordZoneChangePage {
+        recordZoneChangeRequests.append((cursor, resultsLimit, Date()))
         try await reviewZoneGate?()
         if let nextRecordZoneChangesError {
             self.nextRecordZoneChangesError = nil
@@ -14496,6 +14500,182 @@ final class BigSyncKitTests: XCTestCase {
             adapter.events.filter { $0.hasPrefix("save:") },
             ["save:FirstPage", "save:SecondPage"]
         )
+    }
+
+    @BigSyncBackgroundActor
+    func testRateLimitedMultiPageRelationshipImportConvergesAfterReopening() async throws {
+        let fixture = try await makeRealmAdapterFixture(fileBacked: true)
+        let adapter = fixture.adapter
+        let zoneID = adapter.recordZoneID
+        let trackingConfiguration = fixture.persistenceRealm.configuration
+        let targetConfiguration = fixture.targetRealm.configuration
+        let directory = try XCTUnwrap(trackingConfiguration.fileURL).deletingLastPathComponent()
+        let storeURL = directory.appendingPathComponent("sync.plist")
+        let backupURL = directory.appendingPathComponent("backup", isDirectory: true)
+        let identifier = "paged-relationship-recovery-\(UUID().uuidString)"
+        let database = FakeCloudKitDatabase()
+        database.completesEmptyZoneChangeOperation = true
+
+        func makeSync(store: FileKeyValueStore, adapter: RealmSwiftAdapter) -> CloudKitSynchronizer {
+            let sync = makeSynchronizer(
+                database: database, keyValueStore: store, identifier: identifier,
+                recordZoneID: zoneID, backupDetectionBaseURL: backupURL
+            )
+            adapter.mergePolicy = .server
+            sync.addModelAdapter(adapter)
+            return sync
+        }
+
+        let first = makeSync(store: FileKeyValueStore(fileURL: storeURL), adapter: adapter)
+        let initial = try await first.synchronize()
+        XCTAssertNotNil(initial.receipt)
+        first.syncMode = .downloadOnly
+        let databaseCursor = try XCTUnwrap(try first.readStoredDatabaseTokenDurably())
+        let initialZoneToken = await adapter.serverChangeToken
+        let initialZoneCursor = try XCTUnwrap(initialZoneToken)
+        let initialZoneFetches = database.recordZoneChangeFetchCount
+        let initialRequestCount = database.recordZoneChangeRequests.count
+
+        let pageSize = 200
+        let parentIDs = (0..<pageSize).map { "parent-\($0)" }
+        let earlyChildIDs = (0..<pageSize).map { "early-child-\($0)" }
+        let lateChildIDs = (0..<pageSize).map { "late-child-\($0)" }
+        let unrelatedIDs = (0..<17).map { "unrelated-\($0)" }
+        let childType = BigSyncRelationshipChild.className()
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        func record(type: String, id: String) -> CKRecord {
+            let record = makeRecord(type: type, id: id, zoneID: zoneID)
+            record["createdAt"] = timestamp as CKRecordValue
+            record["modifiedAt"] = timestamp as CKRecordValue
+            record["explicitlyModifiedAt"] = timestamp as CKRecordValue
+            record["isDeleted"] = false as CKRecordValue
+            return record
+        }
+        let parents = parentIDs.enumerated().map { index, id in
+            let parent = record(type: BigSyncRelationshipParent.className(), id: id)
+            let early = "\(childType).\(earlyChildIDs[index])"
+            let late = "\(childType).\(lateChildIDs[index])"
+            parent["children"] = [late, early] as CKRecordValue
+            parent["relatedChildren"] = [early, late] as CKRecordValue
+            parent["favoriteChild"] = late as CKRecordValue
+            return parent
+        }
+        let earlyChildren = earlyChildIDs.map { record(type: childType, id: $0) }
+        let lateChildren = lateChildIDs.map { record(type: childType, id: $0) }
+        let unrelated = unrelatedIDs.map { record(type: BigSyncTrackedObject.className(), id: $0) }
+        let pages = [parents, earlyChildren, lateChildren, unrelated]
+        database.databaseChangePages = [.init(changedZoneIDs: [zoneID], deletions: [], moreComing: false)]
+        database.zoneChangePages = pages.enumerated().map { index, records in
+            .init(zoneID: zoneID, records: records, deletedRecordIDs: [], moreComing: index < pages.count - 1)
+        }
+
+        // Fail the next page after the parents commit. The failed page and all
+        // later pages stay available from the last committed cursor.
+        let retryAfter: TimeInterval = 3
+        let limitedPageRecordID = earlyChildren[0].recordID
+        database.reviewZoneGate = { [weak database] in
+            guard let database, database.recordZoneChangeFetchCount == initialZoneFetches + 1 else { return }
+            database.reviewZoneGate = nil
+            throw CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: [
+                limitedPageRecordID: CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: retryAfter]),
+            ]])
+        }
+        let interrupted = Task { @BigSyncBackgroundActor in try await first.synchronize() }
+        let watchdog = ProcessInfo.processInfo.systemUptime + 30
+        while first.retrySleepUntil == nil, ProcessInfo.processInfo.systemUptime < watchdog {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let scheduledRetry = first.retrySleepUntil
+        await first.cancelSynchronizationAndWait()
+        do {
+            _ = try await interrupted.value
+            XCTFail("Expected cancellation during CloudKit backoff")
+        } catch is CancellationError {}
+
+        XCTAssertNotNil(scheduledRetry)
+        XCTAssertEqual(try first.readStoredDatabaseTokenDurably(), databaseCursor)
+        let committedZoneToken = await adapter.serverChangeToken
+        let committedZoneCursor = try XCTUnwrap(committedZoneToken)
+        XCTAssertNotEqual(committedZoneCursor, initialZoneCursor)
+        let interruptedRequests = Array(database.recordZoneChangeRequests.dropFirst(initialRequestCount))
+        XCTAssertEqual(interruptedRequests.map { $0.cursor }, [initialZoneCursor, committedZoneCursor])
+        let failedRequest = try XCTUnwrap(interruptedRequests.last)
+        await fixture.targetRealm.asyncRefresh()
+        XCTAssertEqual(Set(fixture.targetRealm.objects(BigSyncRelationshipParent.self).map(\.id)), Set(parentIDs))
+        XCTAssertTrue(fixture.targetRealm.objects(BigSyncRelationshipChild.self).isEmpty)
+        fixture.persistenceRealm.refresh()
+        XCTAssertEqual(fixture.persistenceRealm.objects(PendingRelationship.self).count, pageSize * 5)
+
+        // Close the interrupted adapter's Realm readers and evict its cached
+        // writer before opening both files under a new adapter and synchronizer.
+        adapter.invalidateTokens()
+        adapter.realmProvider = nil
+        fixture.persistenceRealm.invalidate()
+        fixture.targetRealm.invalidate()
+        let evicted = await Task { @RealmBackgroundActor in
+            await RealmBackgroundActor.shared.removeCachedRealm(for: targetConfiguration)
+        }.value
+        XCTAssertTrue(evicted)
+        let reopenedAdapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: trackingConfiguration,
+            targetRealmConfigurations: [targetConfiguration], excludedClassNames: [], recordZoneID: zoneID,
+            logger: Logger(label: "BigSyncKitTests"), startSetupTask: false,
+            assetDirectoryURL: directory.appendingPathComponent("reopened-assets", isDirectory: true)
+        )
+        let reopenedOwner = RealmAdapterFixtureOwner(testCase: self)
+        reopenedOwner.own(reopenedAdapter)
+        try await reopenedAdapter.ensureSetup()
+        let reopenedStore = FileKeyValueStore(fileURL: storeURL)
+        let resumed = makeSync(store: reopenedStore, adapter: reopenedAdapter)
+        resumed.syncMode = .downloadOnly
+        let retryKey = resumed.durableStateKey("TransientRetryState.v2")
+        let retryState = try XCTUnwrap(try reopenedStore.durableObject(forKey: retryKey) as? [String: Any])
+        let retryDeadline = try XCTUnwrap(retryState["notBefore"] as? Date)
+        XCTAssertGreaterThanOrEqual(retryDeadline, failedRequest.requestedAt.addingTimeInterval(retryAfter))
+
+        // The database page was uncommitted, so CloudKit announces the zone again.
+        database.databaseChangePages = [.init(changedZoneIDs: [zoneID], deletions: [], moreComing: false)]
+        let result = try await resumed.synchronize()
+        XCTAssertTrue(result.didImportChanges)
+        XCTAssertEqual(result.publicationState, .complete)
+        XCTAssertEqual(database.lastDatabaseChangeCursor, databaseCursor)
+        XCTAssertNotEqual(try resumed.readStoredDatabaseTokenDurably(), databaseCursor)
+        let allRequests = Array(database.recordZoneChangeRequests.dropFirst(initialRequestCount))
+        XCTAssertEqual(allRequests.map { $0.cursor }, [
+            initialZoneCursor, committedZoneCursor, committedZoneCursor,
+            .init(serializedData: Data("zone-\(initialZoneFetches + 2)".utf8)),
+            .init(serializedData: Data("zone-\(initialZoneFetches + 3)".utf8)),
+        ])
+        XCTAssertEqual(allRequests.compactMap { $0.limit }, Array(repeating: pageSize, count: 5))
+        let firstResumedRequest = try XCTUnwrap(allRequests.dropFirst(2).first)
+        XCTAssertGreaterThanOrEqual(firstResumedRequest.requestedAt, retryDeadline)
+        XCTAssertTrue(database.zoneChangePages.isEmpty)
+        XCTAssertNil(try reopenedStore.durableObject(forKey: retryKey))
+        let finalZoneCursor = await reopenedAdapter.serverChangeToken
+        XCTAssertEqual(finalZoneCursor, .init(serializedData: Data("zone-\(initialZoneFetches + 4)".utf8)))
+
+        let reopenedTarget = try XCTUnwrap(reopenedAdapter.realmProvider?.targetReaderRealms?.first)
+        await reopenedTarget.asyncRefresh()
+        let recoveredParents = reopenedTarget.objects(BigSyncRelationshipParent.self)
+        XCTAssertEqual(Set(recoveredParents.map(\.id)), Set(parentIDs))
+        XCTAssertEqual(Set(reopenedTarget.objects(BigSyncRelationshipChild.self).map(\.id)), Set(earlyChildIDs + lateChildIDs))
+        XCTAssertEqual(Set(reopenedTarget.objects(BigSyncTrackedObject.self).map(\.id)), Set(unrelatedIDs))
+        for (index, id) in parentIDs.enumerated() {
+            let parent = try XCTUnwrap(reopenedTarget.object(ofType: BigSyncRelationshipParent.self, forPrimaryKey: id))
+            let early = earlyChildIDs[index]
+            let late = lateChildIDs[index]
+            XCTAssertEqual(parent.children.map(\.id), [late, early], id)
+            XCTAssertEqual(Set(parent.relatedChildren.map(\.id)), [early, late], id)
+            XCTAssertEqual(parent.favoriteChild?.id, late, id)
+        }
+        let reopenedTracking = try XCTUnwrap(reopenedAdapter.realmProvider?.persistenceRealm)
+        reopenedTracking.refresh()
+        XCTAssertEqual(Set(reopenedTracking.objects(SyncedEntity.self).map(\.identifier)),
+                       Set(pages.flatMap { $0 }.map { $0.recordID.recordName }))
+        XCTAssertTrue(reopenedTracking.objects(PendingRelationship.self).isEmpty)
+        XCTAssertTrue(reopenedTarget.objects(BigSyncPendingMutation.self).isEmpty)
+        XCTAssertEqual(database.modifyRecordsOperationCount, 0)
+        await resumed.cancelSynchronizationAndWait()
     }
 
 #if DEBUG

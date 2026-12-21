@@ -2,6 +2,7 @@ import CloudKit
 import Foundation
 import Logging
 import RealmSwift
+import RealmSwiftGaps
 import XCTest
 @testable import BigSyncKit
 
@@ -69,6 +70,91 @@ private final class ConflictDecisionAuthorityTransport: NSObject,
     func modifyRecords(saving records: [CKRecord], deleting recordIDs: [CKRecord.ID],
         savePolicy: CKModifyRecordsOperation.RecordSavePolicy, atomically: Bool)
         async throws -> CloudKitRecordMutationResults { throw Failure.unexpectedTransport }
+}
+
+/// A protocol fake that can reject one independently saved record while
+/// retaining successful siblings. It archives every accepted record so the
+/// integration test can inspect server state after a real adapter drain.
+private actor JournalDrainTransport: CloudKitZoneStore, CloudKitRecordStore, CloudKitRecordFetching {
+    struct Call: Sendable {
+        let savedNames: [String]
+        let deletedNames: [String]
+    }
+
+    private var rejectedRecordNames: Set<String>
+    private var rejectionCode: CKError.Code
+    private var records = [String: Data]()
+    private var calls = [Call]()
+    private var deleteFailure: Error?
+    func failDeletes(_ error: Error) { deleteFailure = error }
+
+    init(rejecting recordNames: Set<String> = [], code: CKError.Code = .quotaExceeded) {
+        rejectedRecordNames = recordNames
+        rejectionCode = code
+    }
+
+    func reject(_ recordNames: Set<String>, code: CKError.Code = .quotaExceeded) {
+        rejectedRecordNames = recordNames
+        rejectionCode = code
+    }
+    func history() -> [Call] { calls }
+
+    func seed(_ record: CKRecord) throws {
+        records[record.recordID.recordName] = try NSKeyedArchiver.archivedData(
+            withRootObject: record, requiringSecureCoding: true)
+    }
+
+    func serverRecord(named name: String) throws -> CKRecord? {
+        guard let data = records[name] else { return nil }
+        return try NSKeyedUnarchiver.unarchivedObject(ofClass: CKRecord.self, from: data)
+    }
+
+    func recordZone(withID identifier: CKRecordZone.ID) async throws -> CKRecordZone {
+        CKRecordZone(zoneID: identifier)
+    }
+    func save(recordZone: CKRecordZone) async throws -> CKRecordZone { recordZone }
+    func deleteRecordZone(withID identifier: CKRecordZone.ID) async throws {}
+
+    func fetchRecords(with recordIDs: [CKRecord.ID]) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
+        Dictionary(uniqueKeysWithValues: recordIDs.map { recordID in
+            guard let data = records[recordID.recordName],
+                  let record = try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKRecord.self, from: data) else {
+                return (recordID, .failure(CKError(.unknownItem)))
+            }
+            return (recordID, .success(record))
+        })
+    }
+
+    func modifyRecords(saving recordsToSave: [CKRecord], deleting recordIDs: [CKRecord.ID],
+        savePolicy: CKModifyRecordsOperation.RecordSavePolicy, atomically: Bool)
+        async throws -> CloudKitRecordMutationResults {
+        calls.append(.init(savedNames: recordsToSave.map { $0.recordID.recordName },
+                           deletedNames: recordIDs.map(\.recordName)))
+        var saves = [CKRecord.ID: Result<CKRecord, Error>]()
+        var deletes = [CKRecord.ID: Result<Void, Error>]()
+        for record in recordsToSave {
+            if rejectedRecordNames.contains(record.recordID.recordName) {
+                saves[record.recordID] = .failure(CKError(rejectionCode))
+            } else {
+                let bytes = try NSKeyedArchiver.archivedData(withRootObject: record, requiringSecureCoding: true)
+                records[record.recordID.recordName] = bytes
+                guard let saved = try NSKeyedUnarchiver.unarchivedObject(
+                    ofClass: CKRecord.self, from: bytes) else {
+                    throw CocoaError(.coderReadCorrupt)
+                }
+                saves[record.recordID] = .success(saved)
+            }
+        }
+        if !recordIDs.isEmpty, let deleteFailure { throw deleteFailure }
+        for recordID in recordIDs {
+            if records.removeValue(forKey: recordID.recordName) == nil {
+                deletes[recordID] = .failure(CKError(.unknownItem))
+            } else {
+                deletes[recordID] = .success(())
+            }
+        }
+        return .init(saveResults: saves, deleteResults: deletes)
+    }
 }
 #endif
 
@@ -3927,3 +4013,367 @@ extension SyncRetainedRecordContractTests {
         try await exerciseConcurrentLegacyLifetimeBundles(winningEpoch: "legacy-z", losingEpoch: "legacy-a")
     }
 }
+
+#if DEBUG
+extension SyncRetainedRecordContractTests {
+    @BigSyncBackgroundActor
+    private func journalDrainFixture(
+        label: String,
+        priorities: [String]
+    ) async throws -> (RealmSwiftAdapter, Realm) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("journal-drain-" + label + "-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        realmFixtureOwner.ownDirectory(directory)
+        var target = Realm.Configuration()
+        target.fileURL = directory.appendingPathComponent("target.realm")
+        target.objectTypes = [RetainedContractRow.self, ContractRecoveryNote.self,
+                              UnadoptedContractRow.self,
+                              BigSyncPendingMutation.self]
+        BigSyncMutationPolicy.enableRecordRebasing(in: &target)
+        BigSyncMutationPolicy(excludedClassNames: []).install(
+            configurations: [target],
+            mutationJournalIdentityProvider: {
+                BigSyncMutationJournalIdentity(
+                    installationIdentifier: "journal-drain-" + label,
+                    replicaBindingGenerationIdentifier: "journal-drain-binding"
+                )
+            }
+        )
+        var tracking = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        tracking.fileURL = directory.appendingPathComponent("tracking.realm")
+        return try await openJournalDrainAdapter(target: target, tracking: tracking,
+            zone: .init(zoneName: "journal-drain-" + label), priorities: priorities)
+    }
+
+    @BigSyncBackgroundActor
+    private func openJournalDrainAdapter(target: Realm.Configuration, tracking: Realm.Configuration,
+                                         zone: CKRecordZone.ID, priorities: [String]) async throws -> (RealmSwiftAdapter, Realm) {
+        let adapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: tracking,
+            targetRealmConfigurations: [target],
+            excludedClassNames: [],
+            priorityEntityTypeNames: priorities,
+            recordZoneID: zone,
+            logger: Logger(label: "JournalDrainTests"),
+            startSetupTask: false
+        )
+        realmFixtureOwner.own(adapter)
+        adapter.mergePolicy = .custom
+        try await adapter.ensureSetup()
+        try await adapter.activateReplicaBinding(
+            accountScopeIdentifier: "journal-drain-account",
+            replicaBindingGenerationIdentifier: "journal-drain-binding"
+        )
+        try await adapter.activateTransportNamespace(
+            containerIdentifier: "iCloud.test.journal-drain", databaseScope: .private
+        )
+        return (adapter, try XCTUnwrap(adapter.realmProvider?.targetReaderRealms?.first))
+    }
+
+    @BigSyncBackgroundActor
+    private func reopenJournalDrainAdapter(
+        from original: RealmSwiftAdapter,
+        priorities: [String]
+    ) async throws -> (RealmSwiftAdapter, Realm) {
+        let target = try XCTUnwrap(original.targetRealmConfigurations.first)
+        original.invalidateTokens()
+        original.realmProvider?.targetReaderRealms?.first?.invalidate()
+        original.realmProvider?.persistenceRealm?.invalidate()
+        original.realmProvider = nil
+        let evicted = await Task { @RealmBackgroundActor in
+            await RealmBackgroundActor.shared.removeCachedRealm(for: target)
+        }.value
+        XCTAssertTrue(evicted)
+        return try await openJournalDrainAdapter(target: target, tracking: original.persistenceRealmConfiguration,
+            zone: original.recordZoneID, priorities: priorities)
+    }
+
+    @BigSyncBackgroundActor
+    private func journalDrainSynchronizer(
+        _ adapter: RealmSwiftAdapter,
+        transport: JournalDrainTransport
+    ) -> CloudKitSynchronizer {
+        let identity = ConflictDecisionAuthorityTransport()
+        let synchronizer = CloudKitSynchronizer(
+            identifier: UUID().uuidString,
+            containerIdentifier: "iCloud.test.journal-drain",
+            database: identity,
+            recordZoneID: adapter.recordZoneID,
+            keyValueStore: ConflictDecisionAuthorityStore(),
+            accountIdentifierProvider: { "journal-drain-account" },
+            accountStatusProvider: { .available },
+            changeFeed: identity,
+            subscriptionStore: identity,
+            zoneStore: transport,
+            recordStore: transport,
+            backupDetectionBaseURL: adapter.persistenceRealmConfiguration.fileURL?.deletingLastPathComponent(),
+            logger: Logger(label: "JournalDrainSync")
+        )
+        synchronizer.addModelAdapter(adapter)
+        addTeardownBlock { @BigSyncBackgroundActor in
+            await synchronizer.cancelSynchronizationAndWait()
+        }
+        return synchronizer
+    }
+
+    private func journalDrainProgressRecord(
+        zoneID: CKRecordZone.ID,
+        id: String,
+        text: String
+    ) -> CKRecord {
+        let record = CKRecord(
+            recordType: UnadoptedContractRow.className(),
+            recordID: .init(recordName: UnadoptedContractRow.className() + "." + id, zoneID: zoneID)
+        )
+        record["id"] = id as CKRecordValue
+        record["text"] = text as CKRecordValue
+        record["createdAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        record["modifiedAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        record["explicitlyModifiedAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        record["isDeleted"] = false as CKRecordValue
+        return record
+    }
+
+    @BigSyncBackgroundActor
+    private func seedProgressDeletion(
+        _ adapter: RealmSwiftAdapter,
+        realm: Realm,
+        transport: JournalDrainTransport
+    ) async throws -> (String, String) {
+        let deletedRecord = journalDrainProgressRecord(
+            zoneID: adapter.recordZoneID, id: "will-delete", text: "server value"
+        )
+        try await transport.seed(deletedRecord)
+        _ = try await deliver([deletedRecord], to: adapter)
+        let progressID = "independent-progress"
+        var progressGeneration = ""
+        var deletionGeneration = ""
+        try realm.write {
+            let progress = UnadoptedContractRow()
+            progress.id = progressID
+            progress.text = "unsent progress"
+            realm.add(progress)
+            progress.refreshChangeMetadata(explicitlyModified: true)
+            let deleted = try XCTUnwrap(realm.object(
+                ofType: UnadoptedContractRow.self, forPrimaryKey: "will-delete"))
+            deleted.isDeleted = true
+            deleted.refreshChangeMetadata(explicitlyModified: true)
+            progressGeneration = try XCTUnwrap(realm.object(
+                ofType: BigSyncPendingMutation.self,
+                forPrimaryKey: UnadoptedContractRow.className() + "." + progressID)?.generation)
+            deletionGeneration = try XCTUnwrap(realm.object(
+                ofType: BigSyncPendingMutation.self,
+                forPrimaryKey: deletedRecord.recordID.recordName)?.generation)
+        }
+        try await adapter.didFinishImport()
+        return (progressGeneration, deletionGeneration)
+    }
+
+    @BigSyncBackgroundActor
+    func testRejectedSavePreservesLaterDeletionBackoff() async throws {
+        let limited = CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 72])
+        try await verifyDeletionBackoff(limited)
+        try await verifyDeletionBackoff(NSError(domain: "BigSyncKit.CloudKitOperationRevalidation",
+            code: 1, userInfo: [NSUnderlyingErrorKey: CKError(.accountTemporarilyUnavailable),
+                                NSMultipleUnderlyingErrorsKey: [limited]]))
+    }
+
+    @BigSyncBackgroundActor
+    private func verifyDeletionBackoff(_ error: Error) async throws {
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "blocked-deletion", priorities: [RetainedContractRow.className()])
+        let row = RetainedContractRow()
+        try realm.write {
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        let name = RetainedContractRow.className() + "." + row.id
+        let transport = JournalDrainTransport(rejecting: [name])
+        let (_, deletion) = try await seedProgressDeletion(adapter, realm: realm, transport: transport)
+        await transport.failDeletes(error)
+        do {
+            try await journalDrainSynchronizer(adapter, transport: transport).synchronizeAdapter(adapter)
+            XCTFail("The failed delete must stop this pass")
+        } catch let error as CKError {
+            let constraints = CloudKitRetryConstraints(error)
+            XCTAssertTrue(constraints.codes.contains(.quotaExceeded))
+            XCTAssertTrue(constraints.codes.contains(.requestRateLimited))
+            XCTAssertEqual(constraints.serverMinimum, 72)
+        }
+        realm.refresh()
+        XCTAssertNotNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name))
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: UnadoptedContractRow.className() + ".will-delete")?.generation, deletion)
+        let history = await transport.history()
+        XCTAssertEqual(history.count, 2)
+    }
+
+    @BigSyncBackgroundActor
+    func testQuotaRejectedPriorityKeepsLaterWorkDurableAndStillSendsPhysicalDeletion() async throws {
+        // Keep the deletion outside the priority list. The rejected save
+        // must not shadow it during unrestricted deletion selection.
+        let priorities = [RetainedContractRow.className(), ContractRecoveryNote.className()]
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "quota", priorities: priorities
+        )
+        let accepted = RetainedContractRow()
+        accepted.id = "accepted"
+        let rejected = RetainedContractRow()
+        rejected.id = "quota-rejected"
+        let laterPriority = ContractRecoveryNote()
+        laterPriority.id = UUID(uuidString: "C0000000-0000-0000-0000-000000000001")!
+        laterPriority.text = "later priority"
+        try realm.write {
+            for row in [accepted, rejected] {
+                realm.add(row)
+                row.refreshChangeMetadata(explicitlyModified: true)
+            }
+            realm.add(laterPriority)
+            laterPriority.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let acceptedName = RetainedContractRow.className() + ".accepted"
+        let rejectedName = RetainedContractRow.className() + ".quota-rejected"
+        XCTAssertNotNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: acceptedName))
+        let rejectedGeneration = try XCTUnwrap(realm.object(
+            ofType: BigSyncPendingMutation.self, forPrimaryKey: rejectedName)?.generation)
+        let laterPriorityName = ContractRecoveryNote.className() + "." + laterPriority.id.uuidString
+        let laterPriorityGeneration = try XCTUnwrap(realm.object(
+            ofType: BigSyncPendingMutation.self, forPrimaryKey: laterPriorityName)?.generation)
+        let transport = JournalDrainTransport(rejecting: [rejectedName])
+        let (progressGeneration, deletionGeneration) = try await seedProgressDeletion(
+            adapter, realm: realm, transport: transport
+        )
+
+        do {
+            try await journalDrainSynchronizer(adapter, transport: transport).synchronizeAdapter(adapter)
+            XCTFail("A rejected priority save must still report failure")
+        } catch let error as CKError {
+            let failures = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey]
+                as? [CKRecord.ID: NSError])
+            XCTAssertEqual(failures[.init(recordName: rejectedName, zoneID: adapter.recordZoneID)]?.code,
+                           CKError.quotaExceeded.rawValue)
+        }
+
+        realm.refresh()
+        XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: acceptedName),
+            "The successful sibling's exact generation should be acknowledged")
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: rejectedName)?.generation, rejectedGeneration)
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: laterPriorityName)?.generation, laterPriorityGeneration)
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: UnadoptedContractRow.className() + ".independent-progress")?.generation,
+            progressGeneration)
+        XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: UnadoptedContractRow.className() + ".will-delete"),
+            "A physical deletion can settle while quota-blocked saves remain pending")
+        let firstHistory = await transport.history()
+        guard firstHistory.count == 2 else {
+            XCTFail("Expected a failed priority save followed by the physical deletion")
+            return
+        }
+        XCTAssertEqual(Set(firstHistory[0].savedNames), [acceptedName, rejectedName])
+        XCTAssertTrue(firstHistory[0].deletedNames.isEmpty)
+        XCTAssertEqual(firstHistory[1].deletedNames, [UnadoptedContractRow.className() + ".will-delete"])
+        XCTAssertTrue(firstHistory[1].savedNames.isEmpty)
+        XCTAssertFalse(deletionGeneration.isEmpty)
+
+        let (reopened, reopenedRealm) = try await reopenJournalDrainAdapter(
+            from: adapter, priorities: priorities
+        )
+        reopenedRealm.refresh()
+        XCTAssertEqual(reopenedRealm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: rejectedName)?.generation, rejectedGeneration)
+        XCTAssertEqual(reopenedRealm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: laterPriorityName)?.generation, laterPriorityGeneration)
+        XCTAssertEqual(reopenedRealm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: UnadoptedContractRow.className() + ".independent-progress")?.generation,
+            progressGeneration)
+        XCTAssertNil(reopenedRealm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: UnadoptedContractRow.className() + ".will-delete"))
+
+        await transport.reject([])
+        try await journalDrainSynchronizer(reopened, transport: transport).synchronizeAdapter(reopened)
+        reopenedRealm.refresh()
+        XCTAssertTrue(reopenedRealm.objects(BigSyncPendingMutation.self).isEmpty)
+        let acceptedServer = try await transport.serverRecord(named: acceptedName)
+        let rejectedServer = try await transport.serverRecord(named: rejectedName)
+        let laterPriorityServer = try await transport.serverRecord(named: laterPriorityName)
+        let progressServer = try await transport.serverRecord(named:
+            UnadoptedContractRow.className() + ".independent-progress")
+        let deletedServer = try await transport.serverRecord(named:
+            UnadoptedContractRow.className() + ".will-delete")
+        XCTAssertNotNil(acceptedServer)
+        XCTAssertEqual(rejectedServer?["title"] as? String, "original")
+        XCTAssertEqual(laterPriorityServer?["text"] as? String, "later priority")
+        XCTAssertEqual(progressServer?["text"] as? String, "unsent progress")
+        XCTAssertNil(deletedServer)
+    }
+
+    @BigSyncBackgroundActor
+    func testInvalidArgumentsPriorityFailureStillSendsLaterPriorityAndRetainsRejectedGeneration() async throws {
+        let priorities = [RetainedContractRow.className(), ContractRecoveryNote.className()]
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "invalid-arguments", priorities: priorities
+        )
+        let rejected = RetainedContractRow()
+        rejected.id = "invalid-rejected"
+        let laterPriority = ContractRecoveryNote()
+        laterPriority.id = UUID(uuidString: "C0000000-0000-0000-0000-000000000002")!
+        laterPriority.text = "later priority survives"
+        let progress = UnadoptedContractRow()
+        progress.id = "unrestricted"
+        let progressName = UnadoptedContractRow.className() + "." + progress.id
+        try realm.write {
+            realm.add(progress)
+            progress.refreshChangeMetadata(explicitlyModified: true)
+            realm.add(rejected)
+            rejected.refreshChangeMetadata(explicitlyModified: true)
+            realm.add(laterPriority)
+            laterPriority.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let rejectedName = RetainedContractRow.className() + ".invalid-rejected"
+        let laterPriorityName = ContractRecoveryNote.className() + "." + laterPriority.id.uuidString
+        let rejectedGeneration = try XCTUnwrap(realm.object(
+            ofType: BigSyncPendingMutation.self, forPrimaryKey: rejectedName)?.generation)
+        XCTAssertNotNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: laterPriorityName))
+        let transport = JournalDrainTransport(rejecting: [rejectedName], code: .invalidArguments)
+        do {
+            try await journalDrainSynchronizer(adapter, transport: transport).synchronizeAdapter(adapter)
+            XCTFail("A rejected priority save must still report failure")
+        } catch let error as CKError {
+            let failures = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey]
+                as? [CKRecord.ID: NSError])
+            XCTAssertEqual(failures[.init(recordName: rejectedName, zoneID: adapter.recordZoneID)]?.code,
+                           CKError.invalidArguments.rawValue)
+        }
+        realm.refresh()
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: rejectedName)?.generation, rejectedGeneration)
+        XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: laterPriorityName),
+            "The later explicit priority type should have uploaded successfully")
+        let firstHistory = await transport.history()
+        XCTAssertEqual(firstHistory.map(\.savedNames), [[rejectedName], [laterPriorityName], [progressName]])
+        XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: progressName))
+
+        let (reopened, reopenedRealm) = try await reopenJournalDrainAdapter(
+            from: adapter, priorities: priorities
+        )
+        reopenedRealm.refresh()
+        XCTAssertEqual(reopenedRealm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: rejectedName)?.generation, rejectedGeneration)
+        XCTAssertNil(reopenedRealm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: laterPriorityName))
+        await transport.reject([])
+        try await journalDrainSynchronizer(reopened, transport: transport).synchronizeAdapter(reopened)
+        reopenedRealm.refresh()
+        XCTAssertTrue(reopenedRealm.objects(BigSyncPendingMutation.self).isEmpty)
+        let rejectedServer = try await transport.serverRecord(named: rejectedName)
+        let laterPriorityServer = try await transport.serverRecord(named: laterPriorityName)
+        XCTAssertEqual(rejectedServer?["title"] as? String, "original")
+        XCTAssertEqual(laterPriorityServer?["text"] as? String, "later priority survives")
+    }
+}
+#endif

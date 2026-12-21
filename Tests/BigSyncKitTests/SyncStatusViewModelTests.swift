@@ -1,3 +1,4 @@
+import CloudKit
 import Foundation
 import RealmSwift
 import XCTest
@@ -26,6 +27,48 @@ private actor HealthSnapshotContinuationSequence {
 }
 
 final class SyncStatusViewModelTests: XCTestCase {
+    @MainActor
+    func testStorageAndRequestRejectionsExplainRecoveryWithoutLeakingRecordNames() {
+        let model = SyncStatusViewModel(realmConfiguration: .init(inMemoryIdentifier: UUID().uuidString))
+        let quota = CKError(.quotaExceeded)
+        let rejected = CKError(.invalidArguments)
+        func partial(_ error: Error) -> CKError {
+            CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: ["private-record": error]])
+        }
+        for (error, guidance) in [(quota, "Free up space"), (partial(partial(quota)), "Free up space"),
+                                  (rejected, "contact support"), (partial(rejected), "contact support")] {
+            model.applySynchronizationFailure(error)
+            XCTAssertTrue(model.syncFailed)
+            XCTAssertFalse(model.syncStatus.contains("private-record"))
+            XCTAssertTrue(model.syncStatus.contains(guidance))
+        }
+        model.applySynchronizationFailure(CKError(.accountTemporarilyUnavailable,
+            userInfo: [NSUnderlyingErrorKey: partial(quota)]))
+        XCTAssertEqual(model.syncStatus, "Account Temporarily Unavailable")
+        let id = CKRecord.ID(recordName: "private-record")
+        let wrapped = NSError(domain: "BigSyncKit.CloudKitOperationRevalidation", code: 1, userInfo: [
+            NSUnderlyingErrorKey: CKError(.notAuthenticated),
+            NSMultipleUnderlyingErrorsKey: [CKError(.requestRateLimited)],
+        ])
+        model.applySynchronizationFailure(preservingSiblingMutationFailures(
+            wrapped, failedRecordIDs: [], otherFailures: [id: quota as NSError]))
+        XCTAssertEqual(model.syncStatus, "Sign in to iCloud to resume syncing.")
+        model.applySynchronizationFailure(preservingSiblingMutationFailures(
+            CKError(.accountTemporarilyUnavailable), failedRecordIDs: [], otherFailures: [id: quota as NSError]))
+        XCTAssertEqual(model.syncStatus, "Account Temporarily Unavailable")
+        for code: CKError.Code in [.zoneNotFound, .userDeletedZone, .operationCancelled, .changeTokenExpired] {
+            model.applySynchronizationFailure(preservingSiblingMutationFailures(
+                CKError(code), failedRecordIDs: [], otherFailures: [id: quota as NSError]))
+            XCTAssertFalse(model.syncStatus.contains("private-record"))
+            XCTAssertFalse(model.syncStatus.contains("Free up space"))
+            XCTAssertEqual(model.syncFailed, code != .changeTokenExpired)
+        }
+        XCTAssertEqual(model.syncStatus, "Reloading Synchronization")
+        model.applySynchronizationFailure(partial(CKError(.internalError)))
+        XCTAssertTrue(model.syncFailed)
+        XCTAssertFalse(model.syncStatus.contains("private-record"))
+    }
+
     @MainActor
     func testHealthNotificationPayloadIsOnlyAWakeup() async {
         let expected = CloudKitSyncHealthSnapshot(

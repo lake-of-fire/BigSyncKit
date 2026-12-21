@@ -237,6 +237,37 @@ public class SyncStatusViewModel: ObservableObject {
         }
     }
 
+    // Item failures can be nested under a partial result or a local error.
+    // Do not surface raw record identifiers or mistake a schema rejection for
+    // a storage problem. Account and recovery gates take precedence.
+    private static func cloudKitStatus(for error: Error) -> (message: String, failed: Bool)? {
+        let constraints = CloudKitRetryConstraints(error)
+        let codes = constraints.codes
+        if constraints.containsAccountChange {
+            return ("iCloud account changed. Check your account before syncing again.", true)
+        }
+        if codes.contains(.notAuthenticated) { return ("Sign in to iCloud to resume syncing.", true) }
+        if codes.contains(.accountTemporarilyUnavailable) { return ("Account Temporarily Unavailable", true) }
+        if !codes.isDisjoint(with: [.zoneNotFound, .userDeletedZone]) {
+            return ("The iCloud sync zone is unavailable.", true)
+        }
+        if constraints.requestsTokenRecovery { return ("Reloading Synchronization", false) }
+        if codes.contains(.operationCancelled) { return ("iCloud synchronization was cancelled.", true) }
+        if codes.contains(.quotaExceeded) {
+            return ("iCloud storage is full. Free up space in iCloud, then sync again.", true)
+        }
+        if codes.contains(.invalidArguments) {
+            return ("iCloud rejected a sync request. Check for an app update. If this continues, contact support.", true)
+        }
+        if codes.contains(.constraintViolation) { return ("Synchronization Failed: Constraint Violation", true) }
+        if constraints.containsOnlySizeLimitFailures, (error as? CKError)?.code == .limitExceeded {
+            return ("Retrying Synchronization", false)
+        }
+        guard !codes.isEmpty else { return nil }
+        // CKError descriptions can include record names and entire item maps.
+        return ("iCloud synchronization failed. Please try again later.", true)
+    }
+
     func applySynchronizationFailure(_ error: Error?) {
         var didFail = true
         if let error {
@@ -256,21 +287,9 @@ public class SyncStatusViewModel: ObservableObject {
                     syncStatus = "Restarting iCloud Synchronization"
                     didFail = false
                 }
-            } else if let error = error as? CKError {
-                switch error.code {
-                case .changeTokenExpired:
-                    syncStatus = "Reloading Synchronization"
-                    didFail = false
-                case .accountTemporarilyUnavailable:
-                    syncStatus = "Account Temporarily Unavailable"
-                case .constraintViolation:
-                    syncStatus = "Synchronization Failed: Constraint Violation"
-                case .limitExceeded:
-                    // It restarts...
-                    didFail = false
-                default:
-                    syncStatus = "Synchronization Failed: \(String(describing: error).prefix(150))"
-                }
+            } else if let status = Self.cloudKitStatus(for: error) {
+                syncStatus = status.message
+                didFail = status.failed
             } else if error is CancellationError {
                 didFail = false
             } else {
