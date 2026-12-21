@@ -200,6 +200,21 @@ final class SyncRecordRebaseTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testEqualInboundEditRetiresLocalUndoEvidenceOnlyOnNewBaseline() async throws {
+        let (adapter, realm) = try await fixture()
+        try await deliver([row(adapter)], to: adapter)
+        _ = try edit(realm) { $0.localField = "local-v1" }
+        let names: Set<String> = [RebaseRow.className() + ".row"]
+        let receipt = BigSyncInboundReplacementFence(in: realm, recordNames: names)
+        try await deliver([row(adapter, local: "local-v1", at: 30)], to: adapter)
+        XCTAssertFalse(receipt.isCurrent)
+
+        let following = BigSyncInboundReplacementFence(in: realm, recordNames: names)
+        try await deliver([row(adapter, local: "local-v1", at: 30)], to: adapter)
+        XCTAssertTrue(following.isCurrent)
+    }
+
+    @BigSyncBackgroundActor
     func testDisjointFieldsPreserveBothEditsAndOldAcknowledgementCannotEraseRebase() async throws {
         let (adapter, realm) = try await fixture()
         try await deliver([row(adapter)], to: adapter)
@@ -276,7 +291,9 @@ final class SyncRecordRebaseTests: XCTestCase {
         }
         try await adapter.didFinishImport()
         let first = try await adapter.prepareUploadBatch(limit: 10)
+        let receipt = BigSyncInboundReplacementFence(in: realm, recordNames: [RebaseRow.className() + ".row"])
         try await adapter.acknowledgeUploadedRecords(first.records, from: first)
+        XCTAssertTrue(receipt.isCurrent)
         XCTAssertFalse(try baseline(realm).revision.isEmpty)
         _ = try edit(realm) { $0.localField = "local-v1" }
         try await deliver([row(adapter, remote: "remote-v1", at: 30)], to: adapter)

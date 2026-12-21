@@ -7883,7 +7883,9 @@ public final class RealmSwiftAdapter:
                                             switch result {
                                             case .notAdopted: break
                                             case let .committed(changed):
-                                                if changed { changedModelNames.insert(candidate.syncedEntityID) }
+                                                if changed {
+                                                    changedModelNames.insert(candidate.syncedEntityID)
+                                                }
                                                 if let priorGeneration = currentMutationGeneration,
                                                    targetReaderRealm.object(
                                                        ofType: BigSyncPendingMutation.self,
@@ -8172,7 +8174,10 @@ public final class RealmSwiftAdapter:
                                                     throw BigSyncSemanticAdmissionUnavailable(entityType: candidate.entityType)
                                                 }
                                             }
-                                            if didApply { changedModelNames.insert(candidate.syncedEntityID) }
+                                            if didApply {
+                                                BigSyncInboundReplacementFence.willReplace(candidate.syncedEntityID, in: targetReaderRealm)
+                                                changedModelNames.insert(candidate.syncedEntityID)
+                                            }
                                             appliedRecordNames.insert(candidate.syncedEntityID)
                                         }
                                     }
@@ -11577,7 +11582,16 @@ extension RealmSwiftAdapter {
             try (object as? ChangeMetadataRecordable)?.journalCurrentValuePreservingChangeMetadata(at: Date())
         }
         try context.validate(in: realm)
-        return isNew || merged != local
+        let changedModel = isNew || merged != local
+        // Independently produced edits can converge on the same value. A
+        // newly accepted inbound version then ends exclusive local ownership
+        // even though observers need no model-change event. Redelivery and
+        // upload acknowledgements already have an accepted baseline.
+        if !preservesPendingMutationGeneration,
+           changedModel || (changedBase && merged == remote) {
+            BigSyncInboundReplacementFence.willReplace(record.recordID.recordName, in: realm)
+        }
+        return changedModel
     }
 
     @BigSyncBackgroundActor
