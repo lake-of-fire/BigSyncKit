@@ -417,13 +417,17 @@ extension RealmSwiftAdapter {
                 }
                 if let mutation {
                     disposition = .preservedNewerLive(generation: mutation.generation)
-                } else if liveObject?.isInvalidated == true {
-                    throw RealmSwiftInboundTargetChangedError(recordName: name)
-                } else if let deleted = liveObject as? SoftDeletable {
-                    disposition = deleted.isDeleted ? .alreadyDeleted : .appliedTombstone
-                    deleted.isDeleted = true
-                } else if liveObject != nil {
-                    throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+                } else {
+                    if liveObject?.isInvalidated == true {
+                        throw RealmSwiftInboundTargetChangedError(recordName: name)
+                    }
+                    if let deleted = liveObject as? SoftDeletable {
+                        disposition = deleted.isDeleted ? .alreadyDeleted : .appliedTombstone
+                        deleted.isDeleted = true
+                    } else if liveObject != nil {
+                        throw BigSyncRecordRebaseError.inconsistentReceipt(name)
+                    }
+                    BigSyncInboundReplacementFence.willReplace(name, in: target)
                 }
                 // Journaling a pre-existing local tombstone can create a newer
                 // invalidated revision. Publish the final target revision only.

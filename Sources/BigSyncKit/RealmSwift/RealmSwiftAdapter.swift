@@ -230,6 +230,16 @@ public protocol RealmSwiftAdapterRecordProcessing: AnyObject {
      *  @return Boolean indicating whether the adapter should process property normally. Return false if property was already handled in this method.
      */
     func shouldProcessPropertyInDownload(propertyName: String, object: Object, record: CKRecord) -> Bool
+
+    /// Opt a custom wire representation into conflict resolution. Return true
+    /// only for fields whose download hook decodes a CKAsset itself. The merge
+    /// delegate receives the bytes before the hook can mutate the local row.
+    /// Scalar Data properties need no opt-in.
+    func handlesAssetInCustomMerge(propertyName: String, recordType: String) -> Bool
+}
+
+public extension RealmSwiftAdapterRecordProcessing {
+    func handlesAssetInCustomMerge(propertyName: String, recordType: String) -> Bool { false }
 }
 
 actor RealmProvider {
@@ -1689,14 +1699,19 @@ public final class RealmSwiftAdapter:
 
     @BigSyncBackgroundActor
     private func transportEligiblePendingEntities(
-        _ entities: Results<SyncedEntity>
+        _ entities: Results<SyncedEntity>,
+        excludingRecordNames: [String] = []
     ) -> Results<SyncedEntity> {
+        // Apply the same zone-local exclusion before choosing a priority,
+        // counting a batch, or staging an archived submission for replay.
+        let candidates = excludingRecordNames.isEmpty
+            ? entities : entities.where { !$0.identifier.in(excludingRecordNames) }
         guard let activeReplicaBindingGenerationIdentifier else {
-            return entities.where {
+            return candidates.where {
                 $0.pendingReplicaBindingGenerationIdentifier == nil
             }
         }
-        return entities.where {
+        return candidates.where {
             $0.pendingReplicaBindingGenerationIdentifier
                 == activeReplicaBindingGenerationIdentifier
         }
@@ -4018,10 +4033,13 @@ public final class RealmSwiftAdapter:
                     if !shouldIgnore(key: property.name) {
                         if let asset = record[property.name] as? CKAsset {
                             try Task.checkCancellation()
-                            guard property.type == .data,
-                                  !property.isArray,
-                                  !property.isSet,
-                                  !property.isMap else {
+                            // Keeping the local value bypasses download processing,
+                            // so validate ownership before asking the merge delegate.
+                            let scalarData = property.type == .data && !property.isArray
+                                && !property.isSet && !property.isMap
+                            guard scalarData || recordProcessingDelegate?.handlesAssetInCustomMerge(
+                                propertyName: property.name, recordType: record.recordType
+                            ) == true else {
                                 throw RealmSwiftRemoteRecordDecodingError.malformedField(
                                     recordName: record.recordID.recordName,
                                     propertyName: property.name,
@@ -6203,7 +6221,7 @@ public final class RealmSwiftAdapter:
 
     @BigSyncBackgroundActor
     private func prioritizedEntityTypeWithPendingUploadOrDeletion(
-        excludingTypes: Set<String> = []
+        excludingRecordNames: [String] = []
     ) -> String? {
         guard let persistenceRealm = realmProvider?.persistenceRealm,
               !priorityEntityTypeNames.isEmpty else { return nil }
@@ -6214,10 +6232,10 @@ public final class RealmSwiftAdapter:
         ]
         let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
         let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
-        let pendingEntities = transportEligiblePendingEntities(trackingSnapshot.objects(SyncedEntity.self))
+        let pendingEntities = transportEligiblePendingEntities(
+            trackingSnapshot.objects(SyncedEntity.self), excludingRecordNames: excludingRecordNames)
         for entityType in priorityEntityTypeNames {
-            guard !excludingTypes.contains(entityType),
-                  isOwnedEntityType(entityType) else { continue }
+            guard isOwnedEntityType(entityType) else { continue }
             let targetSnapshot = realmProvider?.targetReaderRealmPerSchemaName[entityType]
                 .map { committedRealmReadSnapshot(in: $0) }
             if pendingEntities.where({
@@ -6246,7 +6264,7 @@ public final class RealmSwiftAdapter:
         limit: Int,
         restrictedToEntityType restrictedEntityType: String? = nil,
         drainExistingSlotsFor blockedType: String? = nil,
-        excludingTypes: Set<String>
+        excludingRecordNames: [String]
     ) async throws -> (items: [PreparedRecordUpload], rejected: Bool, spaceConstrainedTypes: Set<String>) {
 #if DEBUG
         // Read the RealmBackgroundActor-owned debug set before creating or
@@ -6259,12 +6277,9 @@ public final class RealmSwiftAdapter:
         // tracking handle. Selection and generation capture share one durable cut.
         let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
         let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
-        let pending = transportEligiblePendingEntities(
-            trackingSnapshot.objects(SyncedEntity.self)
+        let allResults = transportEligiblePendingEntities(
+            trackingSnapshot.objects(SyncedEntity.self), excludingRecordNames: excludingRecordNames
         )
-        // Filter before taking a batch or staging submission evidence. A
-        // rejected type must not fill the next batch or reappear via replay.
-        let allResults = excludingTypes.isEmpty ? pending : pending.where { !$0.entityType.in(excludingTypes) }
         let results: Results<SyncedEntity>
         if let restrictedEntityType {
             results = allResults.where {
@@ -9121,7 +9136,7 @@ public final class RealmSwiftAdapter:
     func selectRecordUploads(limit: Int, restrictedToEntityType: String?,
                                      allowExistingSlotFallback: Bool = false,
                                      drainExistingSlotsFor blockedType: String? = nil,
-                                     excludingTypes: Set<String> = []) async throws -> UploadSelection {
+                                     excludingRecordNames: [String] = []) async throws -> UploadSelection {
         let validatePreparationOwner = preparationOwnerValidator()
         try validatePreparationOwner()
         if !hasChanges {
@@ -9144,10 +9159,8 @@ public final class RealmSwiftAdapter:
         } else if let restrictedToEntityType {
             targetEntityType = restrictedToEntityType
         } else {
-            // After the explicit priority pass, pending rejected saves cannot
-            // be allowed to keep selecting their own type, while non-rejected
-            // priority types retain priority.
-            targetEntityType = prioritizedEntityTypeWithPendingUploadOrDeletion(excludingTypes: excludingTypes)
+            targetEntityType = prioritizedEntityTypeWithPendingUploadOrDeletion(
+                excludingRecordNames: excludingRecordNames)
         }
 
         var blockedTypes = Set<String>()
@@ -9158,7 +9171,7 @@ public final class RealmSwiftAdapter:
 
             let selection = try await recordsToUpload(
                 withState: uploadingState, limit: innerLimit, restrictedToEntityType: targetEntityType,
-                drainExistingSlotsFor: blockedType, excludingTypes: excludingTypes)
+                drainExistingSlotsFor: blockedType, excludingRecordNames: excludingRecordNames)
             rejected = rejected || selection.rejected
             blockedTypes.formUnion(selection.spaceConstrainedTypes)
             recordsArray.append(contentsOf: selection.items)
@@ -9202,7 +9215,8 @@ public final class RealmSwiftAdapter:
             guard !blockedTypes.isEmpty else { throw BigSyncRecordContractError.evidenceCapacityExceeded }
             if allowExistingSlotFallback, let targetEntityType, priorityEntityTypeNames.contains(targetEntityType) {
                 let retry = try await selectRecordUploads(limit: limit, restrictedToEntityType: nil,
-                                                          drainExistingSlotsFor: targetEntityType, excludingTypes: excludingTypes)
+                                                          drainExistingSlotsFor: targetEntityType,
+                                                          excludingRecordNames: excludingRecordNames)
                 try validatePreparationOwner()
                 if !retry.items.isEmpty { return retry }
             }

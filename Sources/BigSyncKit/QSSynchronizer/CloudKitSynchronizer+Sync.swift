@@ -2175,9 +2175,8 @@ extension CloudKitSynchronizer {
     func synchronizeAdapter(_ adapter: ModelAdapter) async throws {
         let attemptID = synchronizationAttemptID
         try checkSynchronizationAttempt(attemptID)
-        // Realm selections are type-restricted. A rejected save need not
-        // starve independent priorities or already journaled deletes. Quota
-        // is account-wide, so stop further saves in that case.
+        // Realm can exclude rejected IDs while draining sibling saves and
+        // journaled deletes. Only quota stops all remaining save phases.
         let rejections = adapter is RealmSwiftAdapter ? PrioritySaveRejections() : nil
         do {
             try await runAdapterPhases(adapter, attemptID: attemptID, rejections: rejections)
@@ -2206,7 +2205,7 @@ extension CloudKitSynchronizer {
             try checkSynchronizationAttempt(attemptID)
             try await runFetchedChangesPhase(for: adapter, restrictedToEntityType: type)
             try checkSynchronizationAttempt(attemptID)
-            if rejections?.canSave(type) != false {
+            if rejections?.storageFull != true {
                 try await uploadRecordsIfNeeded(adapter: adapter, restrictedToEntityType: type,
                                                 priorityRejections: rejections)
                 try checkSynchronizationAttempt(attemptID)

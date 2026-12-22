@@ -385,17 +385,16 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
             CocoaError(.coderValueNotFound) as NSError,
         ] {
             let pass = PrioritySaveRejections()
-            XCTAssertFalse(pass.deferItems([id: invalid, other: stop], for: "Bookmark"))
+            XCTAssertFalse(pass.deferItems([id: invalid, other: stop]))
             XCTAssertTrue(pass.failures.isEmpty)
         }
         let pass = PrioritySaveRejections()
-        XCTAssertTrue(pass.deferItems([id: invalid], for: ["Bookmark", "Note"]))
-        XCTAssertFalse(pass.canSave("Bookmark"))
-        XCTAssertFalse(pass.canSave("Note"))
-        XCTAssertTrue(pass.canSave("Progress"))
-        XCTAssertTrue(pass.deferItems([other: quotaWithProviderDetail], for: "Progress"))
+        XCTAssertTrue(pass.deferItems([id: invalid]))
+        XCTAssertEqual(pass.rejectedRecordNames, [id.recordName])
+        XCTAssertFalse(pass.deferItems([id: invalid, other: quotaWithProviderDetail]))
+        XCTAssertFalse(pass.storageFull)
+        XCTAssertTrue(pass.deferItems([other: quotaWithProviderDetail]))
         XCTAssertTrue(pass.storageFull)
-        XCTAssertFalse(pass.canSave("History"))
         XCTAssertEqual(Set(pass.failures.keys), [id, other])
     }
 
