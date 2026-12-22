@@ -151,6 +151,43 @@ private final class HotfixContractSkippedModel: Object,
 }
 
 final class HotfixCollectionSafetyTests: XCTestCase {
+    private final class TextAssetDelegate: RealmSwiftAdapterDelegate, RealmSwiftAdapterRecordProcessing {
+        enum Event: Equatable {
+            case merge(Data?, localText: String)
+            case process
+        }
+
+        var events = [Event]()
+        var acceptsRemoteChanges = true
+        var processesTextAssets = true
+
+        func realmSwiftAdapter(_ adapter: RealmSwiftAdapter, gotChanges changes: [String: Any],
+                               object: Object) -> Bool {
+            if let row = object as? HotfixCollectionReviewAssets {
+                events.append(.merge(changes["text"] as? Data, localText: row.text))
+            }
+            return acceptsRemoteChanges
+        }
+
+        func shouldProcessPropertyBeforeUpload(propertyName: String, object: Object, record: CKRecord) -> Bool {
+            true
+        }
+
+        func handlesAssetInCustomMerge(propertyName: String, recordType: String) -> Bool {
+            recordType == HotfixCollectionReviewAssets.className() && propertyName == "text"
+        }
+
+        func shouldProcessPropertyInDownload(propertyName: String, object: Object, record: CKRecord) -> Bool {
+            guard propertyName == "text", let row = object as? HotfixCollectionReviewAssets,
+                  let asset = record[propertyName] as? CKAsset else { return true }
+            events.append(.process)
+            guard processesTextAssets, let url = asset.fileURL,
+                  let text = try? String(contentsOf: url, encoding: .utf8) else { return true }
+            row.text = text
+            return false
+        }
+    }
+
     @BigSyncBackgroundActor
     private lazy var realmFixtureOwner = RealmAdapterFixtureOwner(testCase: self)
 
@@ -380,6 +417,101 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         XCTAssertEqual(delegate.values.count, 2)
         XCTAssertTrue(delegate.values.last is NSNull)
         XCTAssertNil(row.optionalPayload)
+    }
+
+    @BigSyncBackgroundActor
+    func testCustomMergeProcessesTextAssetsOnFirstImportAndAfterAcceptingUpdates() async throws {
+        let fixture = try await fixture()
+        let adapter = fixture.adapter
+        let delegate = TextAssetDelegate()
+        adapter.mergePolicy = .custom
+        adapter.delegate = delegate
+        adapter.recordProcessingDelegate = delegate
+
+        let initial = assetRecord(id: "custom-text", zone: adapter.recordZoneID)
+        initial["text"] = CKAsset(fileURL: try assetFile(contents: Data("first import".utf8)))
+        _ = try await adapter.saveChanges(in: [initial], forceSave: true)
+        fixture.target.refresh()
+        let row = try XCTUnwrap(fixture.target.object(ofType: HotfixCollectionReviewAssets.self,
+                                                     forPrimaryKey: "custom-text"))
+        XCTAssertEqual(row.text, "first import")
+        XCTAssertEqual(delegate.events, [.process])
+
+        delegate.events = []
+        let updateBytes = Data("accepted update".utf8)
+        let update = assetRecord(id: row.id, zone: adapter.recordZoneID, time: 30_000)
+        update["text"] = CKAsset(fileURL: try assetFile(contents: updateBytes))
+        _ = try await adapter.saveChanges(in: [update], forceSave: true)
+        fixture.target.refresh()
+        XCTAssertEqual(row.text, "accepted update")
+        XCTAssertEqual(delegate.events, [.merge(updateBytes, localText: "first import"), .process])
+
+        delegate.events = []
+        delegate.acceptsRemoteChanges = false
+        let rejectedBytes = Data("rejected update".utf8)
+        let rejected = assetRecord(id: row.id, zone: adapter.recordZoneID, time: 40_000)
+        rejected["text"] = CKAsset(fileURL: try assetFile(contents: rejectedBytes))
+        _ = try await adapter.saveChanges(in: [rejected], forceSave: true)
+        fixture.target.refresh()
+        XCTAssertEqual(row.text, "accepted update")
+        XCTAssertEqual(delegate.events, [.merge(rejectedBytes, localText: "accepted update")])
+    }
+
+    @BigSyncBackgroundActor
+    func testCustomMergeWithProcessingDelegateRejectsMissingAndUnhandledTextAssets() async throws {
+        let fixture = try await fixture()
+        let adapter = fixture.adapter
+        let delegate = TextAssetDelegate()
+        adapter.mergePolicy = .custom
+        adapter.delegate = delegate
+        adapter.recordProcessingDelegate = delegate
+
+        let initial = assetRecord(id: "custom-text-validation", zone: adapter.recordZoneID)
+        _ = try await adapter.saveChanges(in: [initial], forceSave: true)
+        let assetBytes = Data("unhandled update".utf8)
+        let url = try assetFile(contents: assetBytes)
+        let update = assetRecord(id: "custom-text-validation", zone: adapter.recordZoneID, time: 30_000)
+        update["text"] = CKAsset(fileURL: url.appendingPathExtension("absent"))
+        do {
+            _ = try await adapter.saveChanges(in: [update], forceSave: true)
+            XCTFail("A missing file must fail before either delegate runs")
+        } catch RealmSwiftRemoteRecordDecodingError.malformedField(_, let property, _) {
+            XCTAssertEqual(property, "text")
+        }
+        XCTAssertTrue(delegate.events.isEmpty)
+
+        // An unrelated decoder must not authorize a local journal entry
+        // when the merge delegate would decline the malformed update.
+        delegate.acceptsRemoteChanges = false
+        for key in ["number", "payloadList"] {
+            let malformed = assetRecord(id: "custom-text-validation", zone: adapter.recordZoneID, time: 30_000)
+            malformed[key] = CKAsset(fileURL: url)
+            do {
+                _ = try await adapter.saveChanges(in: [malformed], forceSave: true)
+                XCTFail("An undeclared asset must fail before conflict resolution")
+            } catch RealmSwiftRemoteRecordDecodingError.malformedField(_, let property, _) {
+                XCTAssertEqual(property, key)
+            }
+            XCTAssertTrue(delegate.events.isEmpty)
+            fixture.target.refresh()
+            XCTAssertTrue(fixture.target.objects(BigSyncPendingMutation.self).isEmpty)
+        }
+
+        delegate.acceptsRemoteChanges = true
+        delegate.processesTextAssets = false
+        update["text"] = CKAsset(fileURL: url)
+        do {
+            _ = try await adapter.saveChanges(in: [update], forceSave: true)
+            XCTFail("An unhandled asset must fail default decoding for a String field")
+        } catch RealmSwiftRemoteRecordDecodingError.malformedField(_, let property, _) {
+            XCTAssertEqual(property, "text")
+        }
+        XCTAssertEqual(delegate.events, [.merge(assetBytes, localText: "retained-text"), .process])
+        fixture.target.refresh()
+        let row = try XCTUnwrap(fixture.target.object(ofType: HotfixCollectionReviewAssets.self,
+                                                     forPrimaryKey: "custom-text-validation"))
+        XCTAssertEqual(row.text, "retained-text")
+        XCTAssertTrue(fixture.target.objects(BigSyncPendingMutation.self).isEmpty)
     }
 
     @BigSyncBackgroundActor

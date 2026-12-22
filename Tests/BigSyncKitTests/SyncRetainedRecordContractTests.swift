@@ -1465,6 +1465,48 @@ final class SyncRetainedRecordContractTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testPhysicalDeletionRetiresUndoFenceOnlyForAcceptedTombstone() async throws {
+        let (adapter, realm) = try await fixture()
+        let deleted = ContractRecoveryNote()
+        let edited = ContractRecoveryNote()
+        try realm.write {
+            for note in [deleted, edited] {
+                realm.add(note)
+                note.refreshChangeMetadata(explicitlyModified: true)
+            }
+        }
+        try await adapter.didFinishImport()
+        let batch = try await adapter.prepareUploadBatch(limit: 2)
+        XCTAssertEqual(batch.records.count, 2)
+        try await adapter.acknowledgeUploadedRecords(batch.records, from: batch)
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+
+        try realm.write {
+            edited.text = "local edit"
+            edited.refreshChangeMetadata(explicitlyModified: true)
+        }
+        let deletedName = try XCTUnwrap(BigSyncRecordIdentity.recordName(for: deleted))
+        let editedName = try XCTUnwrap(BigSyncRecordIdentity.recordName(for: edited))
+        let pendingEdit = try XCTUnwrap(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: editedName))
+        let generation = pendingEdit.generation
+        let deletedFence = BigSyncInboundReplacementFence(in: realm, recordNames: [deletedName])
+        let editedFence = BigSyncInboundReplacementFence(in: realm, recordNames: [editedName])
+        let ids = [deletedName, editedName].map { CKRecord.ID(recordName: $0, zoneID: adapter.recordZoneID) }
+
+        let outcomes = try await adapter.deleteRecords(with: ids)
+
+        XCTAssertEqual(outcomes.map(\.disposition), [
+            .appliedTombstone, .preservedNewerLive(generation: generation)
+        ])
+        XCTAssertTrue(deleted.isDeleted)
+        XCTAssertFalse(deletedFence.isCurrent)
+        XCTAssertFalse(edited.isDeleted)
+        XCTAssertEqual(edited.text, "local edit")
+        XCTAssertTrue(editedFence.isCurrent)
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: editedName)?.generation, generation)
+    }
+
+    @BigSyncBackgroundActor
     func testDisappearancePreservesTrackingDirtiedByContractGetter() async throws {
         let (adapter, realm) = try await fixture(noteAuthority: true, revokingModel: true)
         let row = RevokingContractNote()
@@ -4543,8 +4585,26 @@ extension SyncRetainedRecordContractTests {
 
     @BigSyncBackgroundActor
     func testInvalidArgumentsUnrestrictedMixedBatchRebasesAndUploadsConflictSibling() async throws {
+        try await checkInvalidArgumentsWithConflict(sameType: false, batchSize: 10, priorities: [])
+    }
+
+    @BigSyncBackgroundActor
+    func testInvalidArgumentsRebasesAndUploadsSameTypeConflictSibling() async throws {
+        try await checkInvalidArgumentsWithConflict(sameType: true, batchSize: 10, priorities: [])
+    }
+
+    @BigSyncBackgroundActor
+    func testInvalidArgumentsDoesNotStarveNextPriorityRowAtBatchSizeOne() async throws {
+        try await checkInvalidArgumentsWithConflict(
+            sameType: true, batchSize: 1, priorities: [RetainedContractRow.className()])
+    }
+
+    @BigSyncBackgroundActor
+    private func checkInvalidArgumentsWithConflict(
+        sameType: Bool, batchSize: Int, priorities: [String]
+    ) async throws {
         let (adapter, realm) = try await journalDrainFixture(
-            label: "unrestricted-mixed-conflict", priorities: []
+            label: "mixed-conflict", priorities: priorities
         )
         let conflictedName = RetainedContractRow.className() + ".mixed-conflicted"
         let baseRecord = CKRecord(
@@ -4561,18 +4621,28 @@ extension SyncRetainedRecordContractTests {
         baseRecord["isDeleted"] = false as CKRecordValue
         _ = try await deliver([baseRecord], to: adapter)
 
-        let rejected = UnadoptedContractRow()
-        rejected.id = "mixed-rejected"
+        // The new row precedes the modified row even when the batch holds one.
+        let rejectedID = "mixed-rejected"
+        let rejectedType = sameType ? RetainedContractRow.className() : UnadoptedContractRow.className()
         try realm.write {
             let conflicted = try XCTUnwrap(realm.object(
                 ofType: RetainedContractRow.self, forPrimaryKey: "mixed-conflicted"))
             conflicted.title = "local-title"
             conflicted.refreshChangeMetadata(explicitlyModified: true)
-            realm.add(rejected)
-            rejected.refreshChangeMetadata(explicitlyModified: true)
+            if sameType {
+                let rejected = RetainedContractRow()
+                rejected.id = rejectedID
+                realm.add(rejected)
+                rejected.refreshChangeMetadata(explicitlyModified: true)
+            } else {
+                let rejected = UnadoptedContractRow()
+                rejected.id = rejectedID
+                realm.add(rejected)
+                rejected.refreshChangeMetadata(explicitlyModified: true)
+            }
         }
         try await adapter.didFinishImport()
-        let rejectedName = UnadoptedContractRow.className() + "." + rejected.id
+        let rejectedName = rejectedType + "." + rejectedID
         let rejectedGeneration = try XCTUnwrap(realm.object(
             ofType: BigSyncPendingMutation.self, forPrimaryKey: rejectedName)?.generation)
 
@@ -4596,10 +4666,10 @@ extension SyncRetainedRecordContractTests {
         let synchronizer = journalDrainSynchronizer(adapter, transport: transport)
         synchronizer.syncing = true
         defer { synchronizer.syncing = false }
-        synchronizer.batchSize = 10
+        synchronizer.batchSize = batchSize
         do {
             try await synchronizer.synchronizeAdapter(adapter)
-            XCTFail("A rejected non-priority save must still report failure")
+            XCTFail("A rejected save must still report failure")
         } catch let error as CKError {
             let failures = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey]
                 as? [CKRecord.ID: NSError])
@@ -4613,16 +4683,18 @@ extension SyncRetainedRecordContractTests {
         XCTAssertEqual(rebased.title, "local-title")
         XCTAssertEqual(rebased.count, 5)
         XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: conflictedName),
-            "Rebased sibling of an independent type must upload and acknowledge after continuing past invalidArguments")
+            "The rebased sibling must upload and acknowledge after invalidArguments")
         XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
             forPrimaryKey: rejectedName)?.generation, rejectedGeneration)
         let uploadedServer = try await transport.serverRecord(named: conflictedName)
         XCTAssertEqual(uploadedServer?["title"] as? String, "local-title")
         XCTAssertEqual(uploadedServer?["count"] as? Int, 5)
         let history = await transport.history()
-        XCTAssertEqual(history.count, 2)
-        XCTAssertEqual(Set(history[0].savedNames), [rejectedName, conflictedName])
-        XCTAssertEqual(history[1].savedNames, [conflictedName])
+        if batchSize == 1 {
+            XCTAssertEqual(history.map(\.savedNames), [[rejectedName], [conflictedName], [conflictedName]])
+        } else {
+            XCTAssertEqual(history.map { Set($0.savedNames) }, [[rejectedName, conflictedName], [conflictedName]])
+        }
     }
 
     @BigSyncBackgroundActor
