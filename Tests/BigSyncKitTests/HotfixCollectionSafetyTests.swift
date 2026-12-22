@@ -71,6 +71,7 @@ private final class HotfixCollectionReviewAssets: Object,
     @Persisted var number = 0
     @Persisted var payload = Data()
     @Persisted var optionalPayload: Data?
+    @Persisted var payloadList: List<Data>
     @Persisted var integerValues: Map<String, Int>
 }
 
@@ -356,12 +357,97 @@ final class HotfixCollectionSafetyTests: XCTestCase {
         record["optionalPayload"] = CKAsset(fileURL: url)
         _ = try await fixture.adapter.saveChanges(in: [record], forceSave: true)
         XCTAssertEqual(delegate.values.first as? Data, bytes)
+        let wrongField = assetRecord(id: "delegate", zone: zone, time: 35_000)
+        wrongField["text"] = CKAsset(fileURL: url)
+        do {
+            _ = try await fixture.adapter.saveChanges(in: [wrongField], forceSave: true)
+            XCTFail("An asset in a non-Data field must fail before calling the delegate")
+        } catch RealmSwiftRemoteRecordDecodingError.malformedField(_, let property, _) {
+            XCTAssertEqual(property, "text")
+        }
+        let wrongListField = assetRecord(id: "delegate", zone: zone, time: 36_000)
+        wrongListField["payloadList"] = CKAsset(fileURL: url)
+        do {
+            _ = try await fixture.adapter.saveChanges(in: [wrongListField], forceSave: true)
+            XCTFail("An asset in a Data collection field must fail before calling the delegate")
+        } catch RealmSwiftRemoteRecordDecodingError.malformedField(_, let property, _) {
+            XCTAssertEqual(property, "payloadList")
+        }
+        XCTAssertEqual(delegate.values.count, 1)
         let clear = assetRecord(id: "delegate", zone: zone, time: 40_000)
         _ = try await fixture.adapter.saveChanges(in: [clear], forceSave: true)
         fixture.target.refresh()
         XCTAssertEqual(delegate.values.count, 2)
         XCTAssertTrue(delegate.values.last is NSNull)
         XCTAssertNil(row.optionalPayload)
+    }
+
+    @BigSyncBackgroundActor
+    func testDeferredRelationshipApplicationRetiresFenceOnlyWhenLinksChange() async throws {
+        let fixture = try await fixture()
+        let zone = fixture.adapter.recordZoneID
+        let parentName = HotfixCollectionReviewSupported.className() + ".fence-parent"
+        let childName = HotfixCollectionReviewChild.className() + ".fence-child"
+        let parentRecord = CKRecord(
+            recordType: HotfixCollectionReviewSupported.className(),
+            recordID: .init(recordName: parentName, zoneID: zone)
+        )
+        parentRecord["favoriteChild"] = childName as CKRecordValue
+        parentRecord["children"] = [childName] as CKRecordValue
+        parentRecord["createdAt"] = Date(timeIntervalSinceReferenceDate: 100) as CKRecordValue
+        parentRecord["modifiedAt"] = Date(timeIntervalSinceReferenceDate: 100) as CKRecordValue
+        parentRecord["explicitlyModifiedAt"] = Date(timeIntervalSinceReferenceDate: 100) as CKRecordValue
+        parentRecord["isDeleted"] = false as CKRecordValue
+        _ = try await fixture.adapter.saveChanges(in: [parentRecord], forceSave: true)
+        try await fixture.adapter.persistImportedChanges()
+
+        let childRecord = CKRecord(
+            recordType: HotfixCollectionReviewChild.className(),
+            recordID: .init(recordName: childName, zoneID: zone)
+        )
+        childRecord["createdAt"] = Date(timeIntervalSinceReferenceDate: 100) as CKRecordValue
+        childRecord["modifiedAt"] = Date(timeIntervalSinceReferenceDate: 100) as CKRecordValue
+        childRecord["explicitlyModifiedAt"] = Date(timeIntervalSinceReferenceDate: 100) as CKRecordValue
+        childRecord["isDeleted"] = false as CKRecordValue
+        _ = try await fixture.adapter.saveChanges(in: [childRecord], forceSave: true)
+
+        let parentFence = BigSyncInboundReplacementFence(in: fixture.target, recordNames: [parentName])
+        let unrelatedFence = BigSyncInboundReplacementFence(in: fixture.target, recordNames: [parentName + "-other"])
+        XCTAssertTrue(parentFence.isCurrent)
+        let applied = try await fixture.adapter.persistImportedChangesReportingMutation()
+        XCTAssertTrue(applied)
+        XCTAssertFalse(parentFence.isCurrent)
+        XCTAssertTrue(unrelatedFence.isCurrent)
+
+        // Re-deliver the same links via tracking replay without changing them:
+        // unchanged deferred relationship application must consume the rows
+        // without retiring a fresh fence.
+        let persistence = try XCTUnwrap(fixture.adapter.realmProvider?.persistenceRealm)
+        let timestamp = Date(timeIntervalSinceReferenceDate: 100)
+        try await persistence.asyncWrite {
+            let syncedParent = try XCTUnwrap(persistence.object(ofType: SyncedEntity.self, forPrimaryKey: parentName))
+            let replayOne = PendingRelationship()
+            replayOne.relationshipName = "favoriteChild"
+            replayOne.targetIdentifier = "fence-child"
+            replayOne.expectedModifiedAt = timestamp
+            replayOne.expectedExplicitlyModifiedAt = timestamp
+            replayOne.forSyncedEntity = syncedParent
+            persistence.add(replayOne)
+            let replayList = PendingRelationship()
+            replayList.relationshipName = "children"
+            replayList.targetIdentifier = "fence-child"
+            replayList.position = 0
+            replayList.expectedModifiedAt = timestamp
+            replayList.expectedExplicitlyModifiedAt = timestamp
+            replayList.forSyncedEntity = syncedParent
+            persistence.add(replayList)
+        }
+        let unchangedFence = BigSyncInboundReplacementFence(in: fixture.target, recordNames: [parentName])
+        let reapplied = try await fixture.adapter.persistImportedChangesReportingMutation()
+        XCTAssertFalse(reapplied)
+        XCTAssertTrue(unchangedFence.isCurrent)
+        persistence.refresh()
+        XCTAssertTrue(persistence.objects(PendingRelationship.self).isEmpty)
     }
 
     @BigSyncBackgroundActor

@@ -109,6 +109,59 @@ final class WorkerReviewReconciliationTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testInboundDeletionRetiresMatchingFenceAcrossNonStandardizedFileURL() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("worker-review-fence-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        realmFixtureOwner.ownDirectory(directory)
+        var persistence = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        persistence.fileURL = directory.appendingPathComponent("tracking.realm")
+        var target = Realm.Configuration()
+        target.fileURL = directory.appendingPathComponent("target.realm")
+        target.objectTypes = [WorkerReviewReceiver.self, BigSyncPendingMutation.self]
+        let adapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: persistence,
+            targetRealmConfigurations: [target],
+            excludedClassNames: [],
+            recordZoneID: CKRecordZone.ID(zoneName: "worker-review-del", ownerName: CKCurrentUserDefaultName),
+            logger: Logger(label: "WorkerReviewDeletionFence"),
+            startSetupTask: false,
+            assetDirectoryURL: directory.appendingPathComponent("assets")
+        )
+        realmFixtureOwner.own(adapter)
+        try await adapter.ensureSetup()
+        let incoming = remote(id: "page", zone: adapter.recordZoneID,
+                              date: Date(timeIntervalSinceReferenceDate: 1000), explicit: true)
+        _ = try await adapter.saveChanges(in: [incoming], forceSave: true)
+        try await adapter.didFinishImport()
+
+        var aliasConfiguration = target
+        aliasConfiguration.fileURL = directory
+            .appendingPathComponent(".")
+            .appendingPathComponent("target.realm")
+        let aliasRealm = try await Realm(configuration: aliasConfiguration, actor: BigSyncBackgroundActor.shared)
+        let name = incoming.recordID.recordName
+        let matching = BigSyncInboundReplacementFence(in: aliasRealm, recordNames: [name])
+        let unrelated = BigSyncInboundReplacementFence(in: aliasRealm, recordNames: [name + "-other"])
+        XCTAssertTrue(matching.isCurrent)
+
+        _ = try await adapter.deleteRecords(with: [incoming.recordID])
+        XCTAssertFalse(matching.isCurrent)
+        XCTAssertTrue(unrelated.isCurrent)
+        aliasRealm.refresh()
+        XCTAssertEqual(aliasRealm.object(ofType: WorkerReviewReceiver.self, forPrimaryKey: "page")?.isDeleted, true)
+
+        let cleanupFence = BigSyncInboundReplacementFence(in: aliasRealm, recordNames: [name])
+        let cleanupUnrelated = BigSyncInboundReplacementFence(in: aliasRealm, recordNames: [name + "-other"])
+        try await adapter.cleanUp()
+        XCTAssertFalse(cleanupFence.isCurrent)
+        XCTAssertTrue(cleanupUnrelated.isCurrent)
+        aliasRealm.refresh()
+        XCTAssertNil(aliasRealm.object(ofType: WorkerReviewReceiver.self, forPrimaryKey: "page"))
+        aliasRealm.invalidate()
+    }
+
+    @BigSyncBackgroundActor
     func testReviewFirstImportWithExplicitTimestampControl() async throws {
         let (adapter, realm) = try await fixture()
         let incoming = remote(id: "explicit", zone: adapter.recordZoneID,

@@ -4018,6 +4018,16 @@ public final class RealmSwiftAdapter:
                     if !shouldIgnore(key: property.name) {
                         if let asset = record[property.name] as? CKAsset {
                             try Task.checkCancellation()
+                            guard property.type == .data,
+                                  !property.isArray,
+                                  !property.isSet,
+                                  !property.isMap else {
+                                throw RealmSwiftRemoteRecordDecodingError.malformedField(
+                                    recordName: record.recordID.recordName,
+                                    propertyName: property.name,
+                                    expected: "a scalar matching the Realm property type"
+                                )
+                            }
                             // NSNull means an intentional clear. A missing asset
                             // must not authorize a delegate-authored local edit.
                             guard let url = asset.fileURL, let data = NSData(contentsOf: url) else {
@@ -4982,6 +4992,7 @@ public final class RealmSwiftAdapter:
                     }
                     originObject.setValue(targetObjects.first, forKey: group.key.relationshipName)
                 }
+                BigSyncInboundReplacementFence.willReplace(group.key.syncedEntityID, in: targetRealm)
                 // Realm KVO can synchronously reenter the adapter during
                 // assignment. Reject a retired owner before this write commits.
                 try validatePreparationOwner()
@@ -6191,7 +6202,9 @@ public final class RealmSwiftAdapter:
     }
 
     @BigSyncBackgroundActor
-    private func prioritizedEntityTypeWithPendingUploadOrDeletion() -> String? {
+    private func prioritizedEntityTypeWithPendingUploadOrDeletion(
+        excludingTypes: Set<String> = []
+    ) -> String? {
         guard let persistenceRealm = realmProvider?.persistenceRealm,
               !priorityEntityTypeNames.isEmpty else { return nil }
         let pendingStates = [
@@ -6203,7 +6216,8 @@ public final class RealmSwiftAdapter:
         let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
         let pendingEntities = transportEligiblePendingEntities(trackingSnapshot.objects(SyncedEntity.self))
         for entityType in priorityEntityTypeNames {
-            guard isOwnedEntityType(entityType) else { continue }
+            guard !excludingTypes.contains(entityType),
+                  isOwnedEntityType(entityType) else { continue }
             let targetSnapshot = realmProvider?.targetReaderRealmPerSchemaName[entityType]
                 .map { committedRealmReadSnapshot(in: $0) }
             if pendingEntities.where({
@@ -7076,6 +7090,7 @@ public final class RealmSwiftAdapter:
                     // that confirmed disappearance reaches deletedRemotely.
                     guard !BigSyncRecordLifecycle.retainsTombstone(objectClass)
                             || BigSyncRecordLifecycle.usesVersionedNoteDeletion(objectClass) else { continue }
+                    BigSyncInboundReplacementFence.willReplace(deletion.recordName, in: targetRealm)
                     targetRealm.delete(object)
                     committedRecordNames.insert(deletion.recordName)
                 }
@@ -8799,6 +8814,9 @@ public final class RealmSwiftAdapter:
                             changedModelNames.insert(deletion.recordName)
                         }
                     }
+                    BigSyncInboundReplacementFence.willReplace(
+                        deletion.recordName, in: targetRealm
+                    )
                     BigSyncRecordBaseline.invalidate(
                         recordName: deletion.recordName, in: targetRealm
                     )
@@ -9127,8 +9145,9 @@ public final class RealmSwiftAdapter:
             targetEntityType = restrictedToEntityType
         } else {
             // After the explicit priority pass, pending rejected saves cannot
-            // be allowed to keep selecting their own type.
-            targetEntityType = excludingTypes.isEmpty ? prioritizedEntityTypeWithPendingUploadOrDeletion() : nil
+            // be allowed to keep selecting their own type, while non-rejected
+            // priority types retain priority.
+            targetEntityType = prioritizedEntityTypeWithPendingUploadOrDeletion(excludingTypes: excludingTypes)
         }
 
         var blockedTypes = Set<String>()
@@ -9491,8 +9510,14 @@ public final class RealmSwiftAdapter:
               let persistenceRealm = provider.persistenceRealm else { return [] }
         // An unresolved priority save would otherwise keep selecting its
         // own type even when all remaining physical deletes belong elsewhere.
-        let targetEntityType = blockedTypes.isEmpty && !bypassRejectedSaves
-            ? (restrictedToEntityType ?? prioritizedEntityTypeWithPendingUploadOrDeletion()) : nil
+        let targetEntityType: String?
+        if !blockedTypes.isEmpty {
+            targetEntityType = nil
+        } else if let restrictedToEntityType {
+            targetEntityType = restrictedToEntityType
+        } else {
+            targetEntityType = bypassRejectedSaves ? nil : prioritizedEntityTypeWithPendingUploadOrDeletion()
+        }
         let blockedTargets = blockedTypes.compactMap { provider.targetReaderRealmPerSchemaName[$0] }
         if let targetEntityType, !isOwnedEntityType(targetEntityType) { return [] }
 
