@@ -83,19 +83,36 @@ private actor JournalDrainTransport: CloudKitZoneStore, CloudKitRecordStore, Clo
 
     private var rejectedRecordNames: Set<String>
     private var rejectionCode: CKError.Code
+    private var rejectionUnderlyingCode: Int?
+    private var conflictServerRecords = [String: Data]()
     private var records = [String: Data]()
     private var calls = [Call]()
     private var deleteFailure: Error?
     func failDeletes(_ error: Error) { deleteFailure = error }
 
-    init(rejecting recordNames: Set<String> = [], code: CKError.Code = .quotaExceeded) {
+    init(
+        rejecting recordNames: Set<String> = [],
+        code: CKError.Code = .quotaExceeded,
+        underlyingProviderDetailCode: Int? = nil
+    ) {
         rejectedRecordNames = recordNames
         rejectionCode = code
+        rejectionUnderlyingCode = underlyingProviderDetailCode
     }
 
-    func reject(_ recordNames: Set<String>, code: CKError.Code = .quotaExceeded) {
+    func reject(
+        _ recordNames: Set<String>,
+        code: CKError.Code = .quotaExceeded,
+        underlyingProviderDetailCode: Int? = nil
+    ) {
         rejectedRecordNames = recordNames
         rejectionCode = code
+        rejectionUnderlyingCode = underlyingProviderDetailCode
+    }
+
+    func conflictOnce(with serverRecord: CKRecord) throws {
+        conflictServerRecords[serverRecord.recordID.recordName] = try NSKeyedArchiver.archivedData(
+            withRootObject: serverRecord, requiringSecureCoding: true)
     }
     func history() -> [Call] { calls }
 
@@ -133,8 +150,20 @@ private actor JournalDrainTransport: CloudKitZoneStore, CloudKitRecordStore, Clo
         var saves = [CKRecord.ID: Result<CKRecord, Error>]()
         var deletes = [CKRecord.ID: Result<Void, Error>]()
         for record in recordsToSave {
-            if rejectedRecordNames.contains(record.recordID.recordName) {
-                saves[record.recordID] = .failure(CKError(rejectionCode))
+            if let conflictBytes = conflictServerRecords.removeValue(forKey: record.recordID.recordName) {
+                guard let serverRecord = try NSKeyedUnarchiver.unarchivedObject(
+                    ofClass: CKRecord.self, from: conflictBytes) else {
+                    throw CocoaError(.coderReadCorrupt)
+                }
+                records[record.recordID.recordName] = conflictBytes
+                saves[record.recordID] = .failure(CKError(.serverRecordChanged, userInfo: [
+                    CKRecordChangedErrorServerRecordKey: serverRecord,
+                ]))
+            } else if rejectedRecordNames.contains(record.recordID.recordName) {
+                let userInfo: [String: Any] = rejectionUnderlyingCode.map {
+                    [NSUnderlyingErrorKey: NSError(domain: "CKInternalErrorDomain", code: $0)]
+                } ?? [:]
+                saves[record.recordID] = .failure(CKError(rejectionCode, userInfo: userInfo))
             } else {
                 let bytes = try NSKeyedArchiver.archivedData(withRootObject: record, requiringSecureCoding: true)
                 records[record.recordID.recordName] = bytes
@@ -4374,6 +4403,255 @@ extension SyncRetainedRecordContractTests {
         let laterPriorityServer = try await transport.serverRecord(named: laterPriorityName)
         XCTAssertEqual(rejectedServer?["title"] as? String, "original")
         XCTAssertEqual(laterPriorityServer?["text"] as? String, "later priority survives")
+    }
+
+    @BigSyncBackgroundActor
+    func testInvalidArgumentsUnrestrictedFailureStillDrainsIndependentNonPriorityType() async throws {
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "unrestricted-invalid", priorities: []
+        )
+        let rejected = RetainedContractRow()
+        rejected.id = "schema-rejected"
+        let independent = UnadoptedContractRow()
+        independent.id = "independent-unrestricted"
+        try realm.write {
+            realm.add(rejected)
+            rejected.refreshChangeMetadata(explicitlyModified: true)
+            realm.add(independent)
+            independent.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let rejectedName = RetainedContractRow.className() + "." + rejected.id
+        let independentName = UnadoptedContractRow.className() + "." + independent.id
+        let rejectedGeneration = try XCTUnwrap(realm.object(
+            ofType: BigSyncPendingMutation.self, forPrimaryKey: rejectedName)?.generation)
+        let transport = JournalDrainTransport(
+            rejecting: [rejectedName], code: .invalidArguments, underlyingProviderDetailCode: 2006
+        )
+        let synchronizer = journalDrainSynchronizer(adapter, transport: transport)
+        synchronizer.batchSize = 1
+        do {
+            try await synchronizer.synchronizeAdapter(adapter)
+            XCTFail("A rejected non-priority save must still report failure")
+        } catch let error as CKError {
+            let failures = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey]
+                as? [CKRecord.ID: NSError])
+            XCTAssertEqual(failures[.init(recordName: rejectedName, zoneID: adapter.recordZoneID)]?.code,
+                           CKError.invalidArguments.rawValue)
+        }
+        realm.refresh()
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: rejectedName)?.generation, rejectedGeneration)
+        XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: independentName),
+            "Independent non-priority saves must still drain after another non-priority type is rejected")
+        let independentServer = try await transport.serverRecord(named: independentName)
+        XCTAssertNotNil(independentServer)
+
+        let (reopened, reopenedRealm) = try await reopenJournalDrainAdapter(from: adapter, priorities: [])
+        await transport.reject([])
+        try await journalDrainSynchronizer(reopened, transport: transport).synchronizeAdapter(reopened)
+        reopenedRealm.refresh()
+        XCTAssertTrue(reopenedRealm.objects(BigSyncPendingMutation.self).isEmpty)
+        let rejectedServer = try await transport.serverRecord(named: rejectedName)
+        XCTAssertEqual(rejectedServer?["title"] as? String, "original")
+    }
+
+    @BigSyncBackgroundActor
+    func testQuotaExceededWithResolvedConflictSiblingAndProviderDetailStillSendsPhysicalDeletion() async throws {
+        let priorities = [RetainedContractRow.className()]
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "quota-conflict-sibling", priorities: priorities
+        )
+        let conflictedName = RetainedContractRow.className() + ".conflicted"
+        let baseRecord = CKRecord(
+            recordType: RetainedContractRow.className(),
+            recordID: .init(recordName: conflictedName, zoneID: adapter.recordZoneID)
+        )
+        baseRecord["epoch"] = "E0" as CKRecordValue
+        baseRecord["title"] = "original" as CKRecordValue
+        baseRecord["count"] = 0 as CKRecordValue
+        baseRecord["bytes"] = Data() as CKRecordValue
+        baseRecord["createdAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        baseRecord["modifiedAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        baseRecord["explicitlyModifiedAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        baseRecord["isDeleted"] = false as CKRecordValue
+        _ = try await deliver([baseRecord], to: adapter)
+
+        let rejected = RetainedContractRow()
+        rejected.id = "quota-sibling"
+        try realm.write {
+            let conflicted = try XCTUnwrap(realm.object(
+                ofType: RetainedContractRow.self, forPrimaryKey: "conflicted"))
+            conflicted.title = "local-title"
+            conflicted.refreshChangeMetadata(explicitlyModified: true)
+            realm.add(rejected)
+            rejected.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let rejectedName = RetainedContractRow.className() + ".quota-sibling"
+        let rejectedGeneration = try XCTUnwrap(realm.object(
+            ofType: BigSyncPendingMutation.self, forPrimaryKey: rejectedName)?.generation)
+
+        let serverUpdate = CKRecord(
+            recordType: RetainedContractRow.className(),
+            recordID: .init(recordName: conflictedName, zoneID: adapter.recordZoneID)
+        )
+        serverUpdate["epoch"] = "E0" as CKRecordValue
+        serverUpdate["title"] = "original" as CKRecordValue
+        serverUpdate["count"] = 5 as CKRecordValue
+        serverUpdate["bytes"] = Data() as CKRecordValue
+        serverUpdate["createdAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        serverUpdate["modifiedAt"] = Date(timeIntervalSinceReferenceDate: 20) as CKRecordValue
+        serverUpdate["explicitlyModifiedAt"] = Date(timeIntervalSinceReferenceDate: 20) as CKRecordValue
+        serverUpdate["isDeleted"] = false as CKRecordValue
+
+        let transport = JournalDrainTransport(
+            rejecting: [rejectedName], code: .quotaExceeded, underlyingProviderDetailCode: 2035
+        )
+        try await transport.conflictOnce(with: serverUpdate)
+        let (_, deletionGeneration) = try await seedProgressDeletion(
+            adapter, realm: realm, transport: transport
+        )
+        XCTAssertFalse(deletionGeneration.isEmpty)
+
+        let synchronizer = journalDrainSynchronizer(adapter, transport: transport)
+        synchronizer.syncing = true
+        defer { synchronizer.syncing = false }
+        do {
+            try await synchronizer.synchronizeAdapter(adapter)
+            XCTFail("Quota rejection must still report failure")
+        } catch let error as CKError {
+            let failures = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey]
+                as? [CKRecord.ID: NSError])
+            XCTAssertEqual(failures[.init(recordName: rejectedName, zoneID: adapter.recordZoneID)]?.code,
+                           CKError.quotaExceeded.rawValue)
+        }
+
+        realm.refresh()
+        let rebased = try XCTUnwrap(realm.object(ofType: RetainedContractRow.self, forPrimaryKey: "conflicted"))
+        XCTAssertEqual(rebased.title, "local-title")
+        XCTAssertEqual(rebased.count, 5)
+        XCTAssertNotNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: conflictedName))
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: rejectedName)?.generation, rejectedGeneration)
+        XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: UnadoptedContractRow.className() + ".will-delete"),
+            "Physical deletion must still drain when quotaExceeded carries CKInternalErrorDomain 2035 alongside a rebased conflict sibling")
+        let deletedServer = try await transport.serverRecord(named: UnadoptedContractRow.className() + ".will-delete")
+        XCTAssertNil(deletedServer)
+    }
+
+    @BigSyncBackgroundActor
+    func testInvalidArgumentsUnrestrictedMixedBatchRebasesAndUploadsConflictSibling() async throws {
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "unrestricted-mixed-conflict", priorities: []
+        )
+        let conflictedName = RetainedContractRow.className() + ".mixed-conflicted"
+        let baseRecord = CKRecord(
+            recordType: RetainedContractRow.className(),
+            recordID: .init(recordName: conflictedName, zoneID: adapter.recordZoneID)
+        )
+        baseRecord["epoch"] = "E0" as CKRecordValue
+        baseRecord["title"] = "original" as CKRecordValue
+        baseRecord["count"] = 0 as CKRecordValue
+        baseRecord["bytes"] = Data() as CKRecordValue
+        baseRecord["createdAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        baseRecord["modifiedAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        baseRecord["explicitlyModifiedAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        baseRecord["isDeleted"] = false as CKRecordValue
+        _ = try await deliver([baseRecord], to: adapter)
+
+        let rejected = UnadoptedContractRow()
+        rejected.id = "mixed-rejected"
+        try realm.write {
+            let conflicted = try XCTUnwrap(realm.object(
+                ofType: RetainedContractRow.self, forPrimaryKey: "mixed-conflicted"))
+            conflicted.title = "local-title"
+            conflicted.refreshChangeMetadata(explicitlyModified: true)
+            realm.add(rejected)
+            rejected.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let rejectedName = UnadoptedContractRow.className() + "." + rejected.id
+        let rejectedGeneration = try XCTUnwrap(realm.object(
+            ofType: BigSyncPendingMutation.self, forPrimaryKey: rejectedName)?.generation)
+
+        let serverUpdate = CKRecord(
+            recordType: RetainedContractRow.className(),
+            recordID: .init(recordName: conflictedName, zoneID: adapter.recordZoneID)
+        )
+        serverUpdate["epoch"] = "E0" as CKRecordValue
+        serverUpdate["title"] = "original" as CKRecordValue
+        serverUpdate["count"] = 5 as CKRecordValue
+        serverUpdate["bytes"] = Data() as CKRecordValue
+        serverUpdate["createdAt"] = Date(timeIntervalSinceReferenceDate: 1) as CKRecordValue
+        serverUpdate["modifiedAt"] = Date(timeIntervalSinceReferenceDate: 20) as CKRecordValue
+        serverUpdate["explicitlyModifiedAt"] = Date(timeIntervalSinceReferenceDate: 20) as CKRecordValue
+        serverUpdate["isDeleted"] = false as CKRecordValue
+
+        let transport = JournalDrainTransport(
+            rejecting: [rejectedName], code: .invalidArguments, underlyingProviderDetailCode: 2006
+        )
+        try await transport.conflictOnce(with: serverUpdate)
+        let synchronizer = journalDrainSynchronizer(adapter, transport: transport)
+        synchronizer.syncing = true
+        defer { synchronizer.syncing = false }
+        synchronizer.batchSize = 10
+        do {
+            try await synchronizer.synchronizeAdapter(adapter)
+            XCTFail("A rejected non-priority save must still report failure")
+        } catch let error as CKError {
+            let failures = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey]
+                as? [CKRecord.ID: NSError])
+            XCTAssertEqual(Set(failures.keys), [.init(recordName: rejectedName, zoneID: adapter.recordZoneID)])
+            XCTAssertEqual(failures[.init(recordName: rejectedName, zoneID: adapter.recordZoneID)]?.code,
+                           CKError.invalidArguments.rawValue)
+        }
+
+        realm.refresh()
+        let rebased = try XCTUnwrap(realm.object(ofType: RetainedContractRow.self, forPrimaryKey: "mixed-conflicted"))
+        XCTAssertEqual(rebased.title, "local-title")
+        XCTAssertEqual(rebased.count, 5)
+        XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: conflictedName),
+            "Rebased sibling of an independent type must upload and acknowledge after continuing past invalidArguments")
+        XCTAssertEqual(realm.object(ofType: BigSyncPendingMutation.self,
+            forPrimaryKey: rejectedName)?.generation, rejectedGeneration)
+        let uploadedServer = try await transport.serverRecord(named: conflictedName)
+        XCTAssertEqual(uploadedServer?["title"] as? String, "local-title")
+        XCTAssertEqual(uploadedServer?["count"] as? Int, 5)
+        let history = await transport.history()
+        XCTAssertEqual(history.count, 2)
+        XCTAssertEqual(Set(history[0].savedNames), [rejectedName, conflictedName])
+        XCTAssertEqual(history[1].savedNames, [conflictedName])
+    }
+
+    @BigSyncBackgroundActor
+    func testSelectRecordDeletionsRespectsRestrictedTypeEvenWhenBypassingRejectedSaves() async throws {
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "restricted-deletion-bypass", priorities: [RetainedContractRow.className()]
+        )
+        let deleted = journalDrainProgressRecord(
+            zoneID: adapter.recordZoneID, id: "other-type-delete", text: "bye"
+        )
+        _ = try await deliver([deleted], to: adapter)
+        try realm.write {
+            let row = try XCTUnwrap(realm.object(ofType: UnadoptedContractRow.self, forPrimaryKey: "other-type-delete"))
+            row.isDeleted = true
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+        let restricted = try await adapter.selectRecordDeletions(
+            limit: 10,
+            restrictedToEntityType: ContractRecoveryNote.className(),
+            bypassRejectedSaves: true
+        )
+        XCTAssertTrue(restricted.isEmpty)
+        let matching = try await adapter.selectRecordDeletions(
+            limit: 10,
+            restrictedToEntityType: UnadoptedContractRow.className(),
+            bypassRejectedSaves: true
+        )
+        XCTAssertEqual(matching.map(\.recordID.recordName), [deleted.recordID.recordName])
     }
 }
 #endif

@@ -353,8 +353,29 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
         let invalid = CKError(.invalidArguments, userInfo: [
             NSUnderlyingErrorKey: NSError(domain: "CKInternalErrorDomain", code: 2006)
         ]) as NSError
+        let quotaWithProviderDetail = CKError(.quotaExceeded, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: "CKInternalErrorDomain", code: 2035)
+        ]) as NSError
         for stop in [
             CKError(.quotaExceeded, userInfo: [CKErrorRetryAfterKey: 60]) as NSError,
+            CKError(.quotaExceeded, userInfo: [
+                NSUnderlyingErrorKey: NSError(domain: "CKInternalErrorDomain", code: 2006)
+            ]) as NSError,
+            CKError(.quotaExceeded, userInfo: [
+                NSUnderlyingErrorKey: NSError(
+                    domain: "CKInternalErrorDomain", code: 2035,
+                    userInfo: [CKErrorRetryAfterKey: 30]
+                )
+            ]) as NSError,
+            CKError(.invalidArguments, userInfo: [
+                NSUnderlyingErrorKey: NSError(domain: "CKInternalErrorDomain", code: 2035)
+            ]) as NSError,
+            CKError(.invalidArguments, userInfo: [
+                CKPartialErrorsByItemIDKey: [other: CocoaError(.fileReadUnknown) as NSError]
+            ]) as NSError,
+            CKError(.quotaExceeded, userInfo: [
+                CKPartialErrorsByItemIDKey: [CKRecord.ID: NSError]()
+            ]) as NSError,
             CKError(.invalidArguments, userInfo: [NSUnderlyingErrorKey: CKError(.notAuthenticated)]) as NSError,
             CKError(.invalidArguments, userInfo: [NSUnderlyingErrorKey: CancellationError()]) as NSError,
             CKError(.requestRateLimited) as NSError,
@@ -365,10 +386,12 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
             XCTAssertTrue(pass.failures.isEmpty)
         }
         let pass = PrioritySaveRejections()
-        XCTAssertTrue(pass.deferItems([id: invalid], for: "Bookmark"))
+        XCTAssertTrue(pass.deferItems([id: invalid], for: ["Bookmark", "Note"]))
         XCTAssertFalse(pass.canSave("Bookmark"))
+        XCTAssertFalse(pass.canSave("Note"))
         XCTAssertTrue(pass.canSave("Progress"))
-        XCTAssertTrue(pass.deferItems([other: CKError(.quotaExceeded) as NSError], for: "Progress"))
+        XCTAssertTrue(pass.deferItems([other: quotaWithProviderDetail], for: "Progress"))
+        XCTAssertTrue(pass.storageFull)
         XCTAssertFalse(pass.canSave("History"))
         XCTAssertEqual(Set(pass.failures.keys), [id, other])
     }

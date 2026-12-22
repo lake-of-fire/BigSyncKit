@@ -230,24 +230,29 @@ final class PrioritySaveRejections {
     // Only explicit item responses qualify. A missing result, backoff, or
     // secondary cause must still stop the attempt through the ordinary path.
     func deferItems(_ items: [CKRecord.ID: NSError], for type: String?) -> Bool {
+        deferItems(items, for: type.map { [$0] } ?? [])
+    }
+
+    func deferItems(_ items: [CKRecord.ID: NSError], for types: Set<String>) -> Bool {
         guard !items.isEmpty, items.values.allSatisfy({ error in
             guard let cloud = error as? CKError,
-                  cloud.code == .invalidArguments || cloud.code == .quotaExceeded else { return false }
+                  cloud.code == .invalidArguments || cloud.code == .quotaExceeded,
+                  error.userInfo[CKPartialErrorsByItemIDKey] == nil else { return false }
             let constraints = CloudKitRetryConstraints(error)
             guard constraints.isErrorGraphComplete, !constraints.blocksImmediateRetry,
                   !constraints.blocksAccountOperations, constraints.codes == [cloud.code] else { return false }
             let underlying = cloudKitUnderlyingErrors(in: error.userInfo)
             guard underlying.isComplete else { return false }
-            // Production schema rejections can carry a diagnostic leaf under
-            // the public invalidArguments response. Never infer a rejection
-            // from that private detail alone.
-            return underlying.errors.isEmpty || (cloud.code == .invalidArguments
-                && underlying.errors.count == 1
+            // Production schema and quota rejections can carry a diagnostic
+            // leaf under the public response (2006 for invalidArguments, 2035
+            // for quotaExceeded). Never infer a rejection from that detail alone.
+            let expectedProviderDetailCode = cloud.code == .invalidArguments ? 2006 : 2035
+            return underlying.errors.isEmpty || (underlying.errors.count == 1
                 && CloudKitRetryConstraints.isObservedProviderDetail(
-                    underlying.errors[0] as NSError, expectedCode: 2006))
+                    underlying.errors[0] as NSError, expectedCode: expectedProviderDetailCode))
         }) else { return false }
         failures.merge(items) { first, _ in first }
-        if let type { rejectedTypes.insert(type) }
+        rejectedTypes.formUnion(types)
         storageFull = storageFull || items.values.contains { $0.code == CKError.quotaExceeded.rawValue }
         return true
     }
@@ -870,12 +875,28 @@ extension CloudKitSynchronizer {
             }
 
             guard unresolvedFailures.isEmpty else {
-                if let priorityRejections,
-                   records.allSatisfy({ restrictedToEntityType == nil || $0.recordType == restrictedToEntityType }),
-                   missingRecordIDs.isEmpty, conflictedRecordsByID.isEmpty,
-                   priorityRejections.deferItems(unresolvedFailures, for: restrictedToEntityType) {
-                    try checkSynchronizationAttempt(attemptID)
-                    return
+                if let priorityRejections {
+                    let recordTypesByID = Dictionary(uniqueKeysWithValues: records.map {
+                        ($0.recordID, $0.recordType)
+                    })
+                    let batchRejectedTypes: Set<String>
+                    if let restrictedToEntityType {
+                        batchRejectedTypes = [restrictedToEntityType]
+                    } else {
+                        batchRejectedTypes = Set(unresolvedFailures.keys.compactMap { recordTypesByID[$0] })
+                    }
+                    if records.allSatisfy({ restrictedToEntityType == nil || $0.recordType == restrictedToEntityType }),
+                       unresolvedFailures.keys.allSatisfy({ recordTypesByID[$0] != nil }),
+                       !batchRejectedTypes.isEmpty,
+                       batchRejectedTypes.isDisjoint(with: priorityRejections.rejectedTypes),
+                       priorityRejections.deferItems(unresolvedFailures, for: batchRejectedTypes) {
+                        try checkSynchronizationAttempt(attemptID)
+                        if restrictedToEntityType != nil || priorityRejections.storageFull {
+                            return
+                        }
+                        await Task.yield()
+                        continue
+                    }
                 }
                 let error = partialMutationError(unresolvedFailures)
                 if try retrySmallerMutationBatch(
@@ -1045,7 +1066,9 @@ extension CloudKitSynchronizer {
                 // A superseded acknowledgement can leave its slot in place.
                 // Skip that identity before counting against the batch limit.
                 selected = try await realm.selectRecordDeletions(
-                    limit: requestedBatchSize, restrictedToEntityType: nil, freeingCapacityFor: blockedTypes,
+                    limit: requestedBatchSize,
+                    restrictedToEntityType: blockedTypes.isEmpty ? restrictedToEntityType : nil,
+                    freeingCapacityFor: blockedTypes,
                     excludingSubmissions: previouslyReleased, bypassRejectedSaves: bypassRejectedSaves)
                 try checkSynchronizationAttempt(attemptID)
             } else {
