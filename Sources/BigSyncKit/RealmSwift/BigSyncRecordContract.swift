@@ -255,13 +255,12 @@ struct BigSyncCompiledRecordContract: Sendable {
         return compiled
     }
 
-    private static func compileUncached(
+    static func validateDeclaration(
         _ object: Object,
         schema: ObjectSchema,
         fields: Set<String>,
-        key: CacheKey,
         contract: BigSyncRecordContract
-    ) throws -> Self {
+    ) throws {
         let name = schema.className
         guard contract.policy != .disabled,
               contract.semanticMetadataFields.isSubset(of: BigSyncRecordFingerprint.metadata),
@@ -306,6 +305,22 @@ struct BigSyncCompiledRecordContract: Sendable {
                 throw BigSyncRecordContractError.invalidDeclaration(name)
             }
         }
+    }
+
+    private static func compileUncached(
+        _ object: Object,
+        schema: ObjectSchema,
+        fields: Set<String>,
+        key: CacheKey,
+        contract: BigSyncRecordContract
+    ) throws -> Self {
+        let name = schema.className
+        try Self.validateDeclaration(
+            object,
+            schema: schema,
+            fields: fields,
+            contract: contract
+        )
         var contractBodyParts = contract.incomingRepresentation.signatureParts
         switch contract.policy {
         case .disabled: contractBodyParts.append("disabled")
@@ -411,13 +426,31 @@ public extension BigSyncRecordContract {
             throw BigSyncRecordContractError.missingEvidenceSchema("explicit objectTypes")
         }
         let names = Set(types.map { $0.className() })
-        for type in types.compactMap({ $0 as? Object.Type })
-            where type is BigSyncRecordContractProviding.Type {
+        for type in types.compactMap({ $0 as? Object.Type }) {
+            guard let provider = type as? BigSyncRecordContractProviding.Type else {
+                continue
+            }
             guard names.contains(BigSyncPendingMutation.className()),
                   BigSyncLocalRecordEvidence.objectTypes.allSatisfy({ names.contains($0.className()) }) else {
                 throw BigSyncRecordContractError.missingEvidenceSchema(type.className())
             }
-            _ = try BigSyncCompiledRecordContract.compile(type.init(), validatingFields: true)
+            let object = type.init()
+            let schema = object.objectSchema
+            let skipped = (object as? SyncSkippablePropertiesModel)?.skipSyncingProperties() ?? []
+            let fingerprintProperties = BigSyncRecordFingerprint.properties(
+                of: object,
+                schema: schema,
+                skipped: skipped
+            )
+            guard BigSyncRecordFingerprint.supports(properties: fingerprintProperties) else {
+                throw BigSyncRecordContractError.invalidDeclaration(schema.className)
+            }
+            try BigSyncCompiledRecordContract.validateDeclaration(
+                object,
+                schema: schema,
+                fields: Set(fingerprintProperties.map(\.name)),
+                contract: provider.bigSyncRecordContract
+            )
         }
     }
 }
