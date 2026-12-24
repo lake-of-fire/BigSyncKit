@@ -205,6 +205,24 @@ final class OrderedSemanticRecordTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testImmutableReplayRetiresFenceOnlyWhenItConsumesPendingGeneration() async throws {
+        let f = try await fixture()
+        defer { f.adapter.invalidateTokens() }
+        let object = try await seed(f)
+        XCTAssertNotNil(journal(f))
+        let pending = BigSyncInboundReplacementFence(in: f.realm, recordNames: [f.recordName])
+        _ = try await f.adapter.saveChanges(in: [record(f, rank: 1, time: 50_000)], forceSave: true)
+        f.realm.refresh()
+        XCTAssertNil(journal(f))
+        XCTAssertFalse(pending.isCurrent)
+        XCTAssertEqual(object.modifiedAt, Date(timeIntervalSinceReferenceDate: 1_000))
+
+        let settled = BigSyncInboundReplacementFence(in: f.realm, recordNames: [f.recordName])
+        _ = try await f.adapter.saveChanges(in: [record(f, rank: 1, time: 50_000)], forceSave: true)
+        XCTAssertTrue(settled.isCurrent)
+    }
+
+    @BigSyncBackgroundActor
     func testWinnerIsRecomputedAfterAConcurrentLocalMutation() async throws {
         let f = try await fixture()
         defer { f.adapter.invalidateTokens() }

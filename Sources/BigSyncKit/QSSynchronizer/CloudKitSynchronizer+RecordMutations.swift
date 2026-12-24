@@ -216,19 +216,41 @@ func preservingSiblingMutationFailures(
 }
 
 /// Scoped to one adapter and zone. Skip each rejected ID for this pass,
+/// escalate an entity type after sustained zero-progress schema rejections,
 /// then report the original item failures before publishing progress.
 @BigSyncBackgroundActor
 final class PrioritySaveRejections {
+    static let maximumConsecutiveZeroProgressRejectionsPerType = 16
+
     private(set) var failures = [CKRecord.ID: NSError]()
     private(set) var storageFull = false
+    private(set) var rejectedTypes = Set<String>()
+    private var consecutiveZeroProgressByType = [String: Int]()
     var rejectedRecordNames: [String] { failures.keys.map(\.recordName) }
+
+    func canSave(_ type: String) -> Bool {
+        !storageFull && !rejectedTypes.contains(type)
+    }
+
+    func recordProgress(for types: some Sequence<String>) {
+        guard !consecutiveZeroProgressByType.isEmpty else { return }
+        for type in types {
+            consecutiveZeroProgressByType.removeValue(forKey: type)
+        }
+    }
 
     // Only explicit item responses qualify. A missing result, backoff, or
     // secondary cause must still stop the attempt through the ordinary path.
-    func deferItems(_ items: [CKRecord.ID: NSError]) -> Bool {
-        // A repeated ID means selection failed to make progress. Stop the
-        // drain even if the server returned the same deferrable error.
+    func deferItems(
+        _ items: [CKRecord.ID: NSError],
+        recordTypesByID: [CKRecord.ID: String] = [:],
+        progressedTypes: Set<String> = []
+    ) -> Bool {
+        // A repeated ID or already-escalated type means selection failed to
+        // make progress. Stop the drain even for the same deferrable error.
+        let batchRejectedTypes = Set(items.keys.compactMap { recordTypesByID[$0] })
         guard !items.isEmpty, items.keys.allSatisfy({ failures[$0] == nil }),
+              batchRejectedTypes.isDisjoint(with: rejectedTypes),
               items.values.allSatisfy({ error in
             guard let cloud = error as? CKError,
                   cloud.code == .invalidArguments || cloud.code == .quotaExceeded,
@@ -248,6 +270,19 @@ final class PrioritySaveRejections {
         }) else { return false }
         failures.merge(items) { first, _ in first }
         storageFull = storageFull || items.values.contains { $0.code == CKError.quotaExceeded.rawValue }
+        recordProgress(for: progressedTypes)
+        var invalidCountsByType = [String: Int]()
+        for (id, error) in items where error.code == CKError.invalidArguments.rawValue {
+            guard let type = recordTypesByID[id], !progressedTypes.contains(type) else { continue }
+            invalidCountsByType[type, default: 0] += 1
+        }
+        for (type, count) in invalidCountsByType {
+            let total = consecutiveZeroProgressByType[type, default: 0] + count
+            consecutiveZeroProgressByType[type] = total
+            if total >= Self.maximumConsecutiveZeroProgressRejectionsPerType {
+                rejectedTypes.insert(type)
+            }
+        }
         return true
     }
 }
@@ -465,7 +500,8 @@ extension CloudKitSynchronizer {
                 let selection = try await realm.selectRecordUploads(
                     limit: requestedBatchSize, restrictedToEntityType: restrictedToEntityType,
                     allowExistingSlotFallback: true,
-                    excludingRecordNames: priorityRejections?.rejectedRecordNames ?? [])
+                    excludingRecordNames: priorityRejections?.rejectedRecordNames ?? [],
+                    excludingTypes: priorityRejections?.rejectedTypes ?? [])
                 try checkSynchronizationAttempt(attemptID)
                 if !selection.blockedTypes.isEmpty {
                     // A pending physical delete can own the last archive slot.
@@ -601,6 +637,7 @@ extension CloudKitSynchronizer {
                         )
                     }
                     try requireResolvedUploadConflictOutcomes(outcomes, preservingFailures: lookupFailures)
+                    priorityRejections?.recordProgress(for: observations.lazy.map(\.recordType))
                 }
                 if !lookupFailures.isEmpty {
                     let error = partialMutationError(lookupFailures)
@@ -869,11 +906,31 @@ extension CloudKitSynchronizer {
             guard unresolvedFailures.isEmpty else {
                 // Only the submitted IDs can enter unresolvedFailures. Drain
                 // healthy siblings in this phase, including any rebased rows.
-                if let priorityRejections, priorityRejections.deferItems(unresolvedFailures) {
-                    try checkSynchronizationAttempt(attemptID)
-                    if priorityRejections.storageFull { return }
-                    await Task.yield()
-                    continue
+                if let priorityRejections {
+                    // Only validated submissions whose receipt or repair
+                    // completed above count as progress for their own type.
+                    var recordTypesByID = [CKRecord.ID: String]()
+                    var progressedTypes = Set<String>()
+                    for record in records {
+                        if unresolvedFailures[record.recordID] != nil {
+                            recordTypesByID[record.recordID] = record.recordType
+                        } else {
+                            progressedTypes.insert(record.recordType)
+                        }
+                    }
+                    if priorityRejections.deferItems(
+                        unresolvedFailures,
+                        recordTypesByID: recordTypesByID,
+                        progressedTypes: progressedTypes
+                    ) {
+                        try checkSynchronizationAttempt(attemptID)
+                        if priorityRejections.storageFull { return }
+                        if let restrictedToEntityType, !priorityRejections.canSave(restrictedToEntityType) {
+                            return
+                        }
+                        await Task.yield()
+                        continue
+                    }
                 }
                 let error = partialMutationError(unresolvedFailures)
                 if try retrySmallerMutationBatch(
@@ -887,6 +944,8 @@ extension CloudKitSynchronizer {
                 throw error
             }
 
+            // A completely successful batch never passes through deferItems.
+            priorityRejections?.recordProgress(for: records.lazy.map(\.recordType))
             let handledFailures = missingRecordIDs.count
                 + conflictedRecordsByID.count
             if sizeLimitCeiling == nil, handledFailures == 0,

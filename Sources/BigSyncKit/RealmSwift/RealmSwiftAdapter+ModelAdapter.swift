@@ -906,6 +906,7 @@ extension RealmSwiftAdapter {
                                             // offline duplicate never overwrites or
                                             // deadlocks against the accepted server row.
                                             var keptPendingGeneration: String?
+                                            var changedBase = false
                                             if let comparisonContext,
                                                BigSyncRecordBaseline.isEnabled(in: targetReaderRealm),
                                                candidate.objectType is BigSyncRecordContractProviding.Type {
@@ -915,6 +916,10 @@ extension RealmSwiftAdapter {
                                                 let remoteFields = try BigSyncRecordFingerprint.fields(of: decoded)
                                                 let schemaSignature = try BigSyncCompiledRecordContract.compile(candidate.objectType)?.signature ?? ""
                                                 if BigSyncRecordLifecycle.isPhysicalDeletion(decoded) {
+                                                    changedBase = targetReaderRealm.object(
+                                                        ofType: BigSyncRecordBaseline.self,
+                                                        forPrimaryKey: candidate.record.recordID.recordName
+                                                    ) != nil
                                                     BigSyncRecordBaseline.invalidate(
                                                         recordName: candidate.record.recordID.recordName,
                                                         namespace: comparisonContext.namespace,
@@ -922,7 +927,7 @@ extension RealmSwiftAdapter {
                                                         in: targetReaderRealm
                                                     )
                                                 } else {
-                                                    _ = BigSyncRecordBaseline.install(
+                                                    changedBase = BigSyncRecordBaseline.install(
                                                         recordName: candidate.record.recordID.recordName,
                                                         namespace: comparisonContext.namespace,
                                                         fields: remoteFields,
@@ -962,6 +967,12 @@ extension RealmSwiftAdapter {
                                                       mutation.generation == pendingGeneration {
                                                 targetReaderRealm.delete(mutation)
                                                 retiredPendingGenerations[candidate.syncedEntityID] = pendingGeneration
+                                            }
+                                            if keptPendingGeneration == nil,
+                                               changedBase || retiredPendingGenerations[candidate.syncedEntityID] != nil {
+                                                BigSyncInboundReplacementFence.willReplace(
+                                                    candidate.syncedEntityID, in: targetReaderRealm
+                                                )
                                             }
                                             logger.info(
                                                 "QSCloudKitSynchronizer >> Preserved immutable target while importing server metadata: \(candidate.syncedEntityID)"
@@ -2005,7 +2016,8 @@ extension RealmSwiftAdapter {
     func selectRecordUploads(limit: Int, restrictedToEntityType: String?,
                                      allowExistingSlotFallback: Bool = false,
                                      drainExistingSlotsFor blockedType: String? = nil,
-                                     excludingRecordNames: [String] = []) async throws -> UploadSelection {
+                                     excludingRecordNames: [String] = [],
+                                     excludingTypes: Set<String> = []) async throws -> UploadSelection {
         let validatePreparationOwner = preparationOwnerValidator()
         try validatePreparationOwner()
         if !hasChanges {
@@ -2029,7 +2041,7 @@ extension RealmSwiftAdapter {
             targetEntityType = restrictedToEntityType
         } else {
             targetEntityType = prioritizedEntityTypeWithPendingUploadOrDeletion(
-                excludingRecordNames: excludingRecordNames)
+                excludingRecordNames: excludingRecordNames, excludingTypes: excludingTypes)
         }
 
         var blockedTypes = Set<String>()
@@ -2040,7 +2052,8 @@ extension RealmSwiftAdapter {
 
             let selection = try await recordsToUpload(
                 withState: uploadingState, limit: innerLimit, restrictedToEntityType: targetEntityType,
-                drainExistingSlotsFor: blockedType, excludingRecordNames: excludingRecordNames)
+                drainExistingSlotsFor: blockedType, excludingRecordNames: excludingRecordNames,
+                excludingTypes: excludingTypes)
             rejected = rejected || selection.rejected
             blockedTypes.formUnion(selection.spaceConstrainedTypes)
             recordsArray.append(contentsOf: selection.items)
@@ -2085,7 +2098,8 @@ extension RealmSwiftAdapter {
             if allowExistingSlotFallback, let targetEntityType, priorityEntityTypeNames.contains(targetEntityType) {
                 let retry = try await selectRecordUploads(limit: limit, restrictedToEntityType: nil,
                                                           drainExistingSlotsFor: targetEntityType,
-                                                          excludingRecordNames: excludingRecordNames)
+                                                          excludingRecordNames: excludingRecordNames,
+                                                          excludingTypes: excludingTypes)
                 try validatePreparationOwner()
                 if !retry.items.isEmpty { return retry }
             }

@@ -395,7 +395,47 @@ final class SyncMutationResponseIdentityTests: XCTestCase {
         XCTAssertFalse(pass.storageFull)
         XCTAssertTrue(pass.deferItems([other: quotaWithProviderDetail]))
         XCTAssertTrue(pass.storageFull)
+        XCTAssertFalse(pass.canSave("Bookmark"))
         XCTAssertEqual(Set(pass.failures.keys), [id, other])
+    }
+
+    @BigSyncBackgroundActor
+    func testOnlyConsecutiveSameTypeSchemaFailuresEscalate() async {
+        let invalid = CKError(.invalidArguments) as NSError
+        let schemaPass = PrioritySaveRejections()
+        let threshold = PrioritySaveRejections.maximumConsecutiveZeroProgressRejectionsPerType
+        let firstBatch = (0..<(threshold - 1)).map { CKRecord.ID(recordName: "Bookmark.a\($0)") }
+        XCTAssertTrue(schemaPass.deferItems(
+            Dictionary(uniqueKeysWithValues: firstBatch.map { ($0, invalid) }),
+            recordTypesByID: Dictionary(uniqueKeysWithValues: firstBatch.map { ($0, "Bookmark") })
+        ))
+        XCTAssertTrue(schemaPass.canSave("Bookmark"))
+        schemaPass.recordProgress(for: ["Bookmark"])
+        let afterSuccess = CKRecord.ID(recordName: "Bookmark.afterSuccess")
+        XCTAssertTrue(schemaPass.deferItems(
+            [afterSuccess: invalid], recordTypesByID: [afterSuccess: "Bookmark"]
+        ))
+        XCTAssertTrue(schemaPass.canSave("Bookmark"))
+        let mixedID = CKRecord.ID(recordName: "Bookmark.mixed")
+        XCTAssertTrue(schemaPass.deferItems(
+            [mixedID: invalid],
+            recordTypesByID: [mixedID: "Bookmark"],
+            progressedTypes: ["Bookmark"]
+        ))
+        XCTAssertTrue(schemaPass.canSave("Bookmark"))
+        let secondBatch = (0..<(threshold - 1)).map { CKRecord.ID(recordName: "Bookmark.b\($0)") }
+        XCTAssertTrue(schemaPass.deferItems(
+            Dictionary(uniqueKeysWithValues: secondBatch.map { ($0, invalid) }),
+            recordTypesByID: Dictionary(uniqueKeysWithValues: secondBatch.map { ($0, "Bookmark") })
+        ))
+        XCTAssertTrue(schemaPass.canSave("Bookmark"))
+        schemaPass.recordProgress(for: ["Progress"])
+        let lastID = CKRecord.ID(recordName: "Bookmark.last")
+        XCTAssertTrue(schemaPass.deferItems([lastID: invalid], recordTypesByID: [lastID: "Bookmark"]))
+        XCTAssertFalse(schemaPass.canSave("Bookmark"))
+        XCTAssertTrue(schemaPass.canSave("Progress"))
+        let extraID = CKRecord.ID(recordName: "Bookmark.extra")
+        XCTAssertFalse(schemaPass.deferItems([extraID: invalid], recordTypesByID: [extraID: "Bookmark"]))
     }
 
     @BigSyncBackgroundActor

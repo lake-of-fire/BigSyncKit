@@ -2188,7 +2188,7 @@ extension CloudKitSynchronizer {
             // leave typed local recovery errors on their original path.
             let constraints = CloudKitRetryConstraints(error)
             try checkSynchronizationAttempt(attemptID)
-            guard !constraints.codes.isEmpty else { throw error }
+            guard !(error is ChangeFeedMigrationError), !constraints.codes.isEmpty else { throw error }
             throw preservingSiblingMutationFailures(
                 error, failedRecordIDs: [], otherFailures: rejections.failures)
         }
@@ -2205,7 +2205,7 @@ extension CloudKitSynchronizer {
             try checkSynchronizationAttempt(attemptID)
             try await runFetchedChangesPhase(for: adapter, restrictedToEntityType: type)
             try checkSynchronizationAttempt(attemptID)
-            if rejections?.storageFull != true {
+            if rejections?.canSave(type) != false {
                 try await uploadRecordsIfNeeded(adapter: adapter, restrictedToEntityType: type,
                                                 priorityRejections: rejections)
                 try checkSynchronizationAttempt(attemptID)
