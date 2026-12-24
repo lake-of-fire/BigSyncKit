@@ -7,6 +7,9 @@ import RealmSwift
 /// cache a live registration, journal identity, account or write authority.
 final class BigSyncRealmConfiguration: Sendable {
     let identity: String
+    /// Byte-exact canonical identity resolving filesystem symlinks on an
+    /// already-opened Realm handle, used by process-local replacement fences.
+    let canonicalIdentity: Data
     let schemaNames: Set<String>
     let hasExplicitTypes: Bool
     let hasRecordBaselines: Bool
@@ -20,6 +23,13 @@ final class BigSyncRealmConfiguration: Sendable {
         // In Reader's Realm fork this getter copies every schema and property.
         let configuration = realm.configuration
         identity = BigSyncMutationTrackingRegistry.identity(for: configuration)
+        if let inMemoryIdentifier = configuration.inMemoryIdentifier {
+            canonicalIdentity = Data(("memory:" + inMemoryIdentifier).utf8)
+        } else if let fileURL = configuration.fileURL {
+            canonicalIdentity = Data(("file:" + fileURL.resolvingSymlinksInPath().standardizedFileURL.path).utf8)
+        } else {
+            canonicalIdentity = Data("default".utf8)
+        }
         readOnly = configuration.readOnly
         let names = Set(realm.schema.objectSchema.map(\.className))
         schemaNames = names

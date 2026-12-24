@@ -1110,7 +1110,8 @@ extension RealmSwiftAdapter {
 
     @BigSyncBackgroundActor
     func prioritizedEntityTypeWithPendingUploadOrDeletion(
-        excludingRecordNames: [String] = []
+        excludingRecordNames: [String] = [],
+        excludingTypes: Set<String> = []
     ) -> String? {
         guard let persistenceRealm = realmProvider?.persistenceRealm,
               !priorityEntityTypeNames.isEmpty else { return nil }
@@ -1122,9 +1123,12 @@ extension RealmSwiftAdapter {
         let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
         let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
         let pendingEntities = transportEligiblePendingEntities(
-            trackingSnapshot.objects(SyncedEntity.self), excludingRecordNames: excludingRecordNames)
+            trackingSnapshot.objects(SyncedEntity.self),
+            excludingRecordNames: excludingRecordNames,
+            excludingTypes: excludingTypes)
         for entityType in priorityEntityTypeNames {
-            guard isOwnedEntityType(entityType) else { continue }
+            guard !excludingTypes.contains(entityType),
+                  isOwnedEntityType(entityType) else { continue }
             let targetSnapshot = realmProvider?.targetReaderRealmPerSchemaName[entityType]
                 .map { committedRealmReadSnapshot(in: $0) }
             if pendingEntities.where({
@@ -1153,7 +1157,8 @@ extension RealmSwiftAdapter {
         limit: Int,
         restrictedToEntityType restrictedEntityType: String? = nil,
         drainExistingSlotsFor blockedType: String? = nil,
-        excludingRecordNames: [String]
+        excludingRecordNames: [String],
+        excludingTypes: Set<String> = []
     ) async throws -> (items: [PreparedRecordUpload], rejected: Bool, spaceConstrainedTypes: Set<String>) {
 #if DEBUG
         // Read the RealmBackgroundActor-owned debug set before creating or
@@ -1167,7 +1172,9 @@ extension RealmSwiftAdapter {
         let trackingSnapshot = committedRealmReadSnapshot(in: persistenceRealm)
         let quarantinedNames = identityQuarantinedRecordNames(in: trackingSnapshot)
         let allResults = transportEligiblePendingEntities(
-            trackingSnapshot.objects(SyncedEntity.self), excludingRecordNames: excludingRecordNames
+            trackingSnapshot.objects(SyncedEntity.self),
+            excludingRecordNames: excludingRecordNames,
+            excludingTypes: excludingTypes
         )
         let results: Results<SyncedEntity>
         if let restrictedEntityType {

@@ -8,12 +8,12 @@ import RealmSwift
 public final class BigSyncInboundReplacementFence: @unchecked Sendable {
     private static let lock = NSLock()
     private static nonisolated(unsafe) let live = NSHashTable<BigSyncInboundReplacementFence>.weakObjects()
-    private let realmIdentity: String
+    private let realmIdentity: Data
     private let names: Set<Data>
     private var valid = true
 
     public init(in realm: Realm, recordNames: Set<String>) {
-        realmIdentity = BigSyncRealmConfiguration.facts(for: realm).identity
+        realmIdentity = BigSyncRealmConfiguration.facts(for: realm).canonicalIdentity
         names = Set(recordNames.map { Data($0.utf8) })
         Self.lock.withLock { Self.live.add(self) }
     }
@@ -23,7 +23,7 @@ public final class BigSyncInboundReplacementFence: @unchecked Sendable {
     /// Run inside the inbound write so no waiting local writer can slip in.
     /// A rollback may conservatively invalidate an operation, never re-arm it.
     static func willReplace(_ name: String, in realm: Realm) {
-        let identity = BigSyncRealmConfiguration.facts(for: realm).identity
+        let identity = BigSyncRealmConfiguration.facts(for: realm).canonicalIdentity
         let key = Data(name.utf8)
         lock.withLock {
             for fence in live.allObjects

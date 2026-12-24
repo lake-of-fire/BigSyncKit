@@ -4281,6 +4281,37 @@ extension SyncRetainedRecordContractTests {
     }
 
     @BigSyncBackgroundActor
+    func testRejectedSaveLeavesConstrainedZoneUnavailableUnwrapped() async throws {
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "constrained-zone-unavailable", priorities: [RetainedContractRow.className()]
+        )
+        let row = RetainedContractRow()
+        try realm.write {
+            realm.add(row)
+            row.refreshChangeMetadata(explicitlyModified: true)
+        }
+        let name = RetainedContractRow.className() + "." + row.id
+        let transport = JournalDrainTransport(rejecting: [name])
+        _ = try await seedProgressDeletion(adapter, realm: realm, transport: transport)
+        let limited = CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 72])
+        let zoneLoss = ChangeFeedMigrationError.constrainedZoneUnavailable(
+            adapter.recordZoneID, .encryptedDataReset, limited
+        )
+        await transport.failDeletes(zoneLoss)
+        let synchronizer = journalDrainSynchronizer(adapter, transport: transport)
+        do {
+            try await synchronizer.synchronizeAdapter(adapter)
+            XCTFail("Constrained zone loss must stop this pass")
+        } catch let error as ChangeFeedMigrationError {
+            XCTAssertEqual(error.deletionKind, .encryptedDataReset)
+            XCTAssertEqual(synchronizer.syncHealthCategory(for: error), .terminalZoneUnavailable)
+            let constraints = CloudKitRetryConstraints(error)
+            XCTAssertTrue(constraints.codes.contains(.requestRateLimited))
+            XCTAssertEqual(constraints.serverMinimum, 72)
+        }
+    }
+
+    @BigSyncBackgroundActor
     func testQuotaRejectedPriorityKeepsLaterWorkDurableAndStillSendsPhysicalDeletion() async throws {
         // Keep the deletion outside the priority list. The rejected save
         // must not shadow it during unrestricted deletion selection.
@@ -4724,6 +4755,68 @@ extension SyncRetainedRecordContractTests {
             bypassRejectedSaves: true
         )
         XCTAssertEqual(matching.map(\.recordID.recordName), [deleted.recordID.recordName])
+    }
+
+    @BigSyncBackgroundActor
+    func testSchemaWideInvalidArgumentsEscalatesTypeAfterBoundedZeroProgressBatches() async throws {
+        let (adapter, realm) = try await journalDrainFixture(
+            label: "schema-wide-escalation", priorities: [RetainedContractRow.className()]
+        )
+        let rejectedIDs = (0..<30).map { String(format: "schema-%02d", $0) }
+        let rejectedNames = Set(rejectedIDs.map { RetainedContractRow.className() + "." + $0 })
+        let healthy = UnadoptedContractRow()
+        healthy.id = "healthy-after-escalation"
+        let healthyName = UnadoptedContractRow.className() + "." + healthy.id
+        try realm.write {
+            for id in rejectedIDs {
+                let row = RetainedContractRow()
+                row.id = id
+                realm.add(row)
+                row.refreshChangeMetadata(explicitlyModified: true)
+            }
+            realm.add(healthy)
+            healthy.refreshChangeMetadata(explicitlyModified: true)
+        }
+        try await adapter.didFinishImport()
+
+        let transport = JournalDrainTransport(
+            rejecting: rejectedNames, code: .invalidArguments, underlyingProviderDetailCode: 2006
+        )
+        let synchronizer = journalDrainSynchronizer(adapter, transport: transport)
+        synchronizer.syncing = true
+        defer { synchronizer.syncing = false }
+        synchronizer.batchSize = 10
+        do {
+            try await synchronizer.synchronizeAdapter(adapter)
+            XCTFail("Schema-rejected saves must still report failure")
+        } catch let error as CKError {
+            let failures = try XCTUnwrap(error.userInfo[CKPartialErrorsByItemIDKey]
+                as? [CKRecord.ID: NSError])
+            XCTAssertEqual(failures.count, 20)
+            XCTAssertTrue(failures.values.allSatisfy { $0.code == CKError.invalidArguments.rawValue })
+        }
+
+        realm.refresh()
+        XCTAssertNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: healthyName),
+            "Independent healthy type must still upload after escalating a schema-rejected type")
+        let healthyServer = try await transport.serverRecord(named: healthyName)
+        XCTAssertNotNil(healthyServer)
+        for name in rejectedNames {
+            XCTAssertNotNil(realm.object(ofType: BigSyncPendingMutation.self, forPrimaryKey: name))
+        }
+        let history = await transport.history()
+        XCTAssertEqual(history.count, 3,
+            "Escalation after 20 zero-progress rejections should skip the third batch of 10 bad rows and upload the healthy type")
+        XCTAssertEqual(history.last?.savedNames, [healthyName])
+
+        // Deferral is scoped to the failed attempt. Once the server accepts
+        // the schema, both the rejected and never-submitted rows must drain.
+        await transport.reject([])
+        try await synchronizer.synchronizeAdapter(adapter)
+        realm.refresh()
+        XCTAssertTrue(realm.objects(BigSyncPendingMutation.self).isEmpty)
+        let retried = await transport.history().dropFirst(history.count)
+        XCTAssertEqual(Set(retried.flatMap(\.savedNames)), rejectedNames)
     }
 }
 #endif

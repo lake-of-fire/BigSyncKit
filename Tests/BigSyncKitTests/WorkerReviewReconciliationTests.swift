@@ -162,6 +162,59 @@ final class WorkerReviewReconciliationTests: XCTestCase {
     }
 
     @BigSyncBackgroundActor
+    func testInboundReplacementAndDeletionRetireFenceAcrossSymlinkedRealmDirectory() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("worker-review-symlink-" + UUID().uuidString)
+        let realDirectory = root.appendingPathComponent("real")
+        let symlinkDirectory = root.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: realDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDirectory, withDestinationURL: realDirectory)
+        realmFixtureOwner.ownDirectory(root)
+
+        var persistence = RealmSwiftAdapter.defaultPersistenceConfiguration()
+        persistence.fileURL = realDirectory.appendingPathComponent("tracking.realm")
+        var target = Realm.Configuration()
+        target.fileURL = realDirectory.appendingPathComponent("target.realm")
+        target.objectTypes = [WorkerReviewReceiver.self, BigSyncPendingMutation.self]
+        let adapter = RealmSwiftAdapter(
+            persistenceRealmConfiguration: persistence,
+            targetRealmConfigurations: [target],
+            excludedClassNames: [],
+            recordZoneID: CKRecordZone.ID(zoneName: "worker-review-symlink", ownerName: CKCurrentUserDefaultName),
+            logger: Logger(label: "WorkerReviewSymlinkFence"),
+            startSetupTask: false,
+            assetDirectoryURL: realDirectory.appendingPathComponent("assets")
+        )
+        realmFixtureOwner.own(adapter)
+        try await adapter.ensureSetup()
+
+        var symlinkConfig = target
+        symlinkConfig.fileURL = symlinkDirectory.appendingPathComponent("target.realm")
+        let symlinkRealm = try await Realm(configuration: symlinkConfig, actor: BigSyncBackgroundActor.shared)
+        let incoming = remote(id: "symlink-page", zone: adapter.recordZoneID,
+                              date: Date(timeIntervalSinceReferenceDate: 1000), explicit: true)
+        let name = incoming.recordID.recordName
+
+        let saveFence = BigSyncInboundReplacementFence(in: symlinkRealm, recordNames: [name])
+        let unrelatedFence = BigSyncInboundReplacementFence(in: symlinkRealm, recordNames: [name + "-other"])
+        _ = try await adapter.saveChanges(in: [incoming], forceSave: true)
+        try await adapter.didFinishImport()
+        XCTAssertFalse(saveFence.isCurrent)
+        XCTAssertTrue(unrelatedFence.isCurrent)
+
+        let deleteFence = BigSyncInboundReplacementFence(in: symlinkRealm, recordNames: [name])
+        _ = try await adapter.deleteRecords(with: [incoming.recordID])
+        XCTAssertFalse(deleteFence.isCurrent)
+        XCTAssertTrue(unrelatedFence.isCurrent)
+
+        let cleanupFence = BigSyncInboundReplacementFence(in: symlinkRealm, recordNames: [name])
+        try await adapter.cleanUp()
+        XCTAssertFalse(cleanupFence.isCurrent)
+        XCTAssertTrue(unrelatedFence.isCurrent)
+        symlinkRealm.invalidate()
+    }
+
+    @BigSyncBackgroundActor
     func testReviewFirstImportWithExplicitTimestampControl() async throws {
         let (adapter, realm) = try await fixture()
         let incoming = remote(id: "explicit", zone: adapter.recordZoneID,

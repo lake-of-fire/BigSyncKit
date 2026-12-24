@@ -1699,12 +1699,19 @@ public final class RealmSwiftAdapter:
     @BigSyncBackgroundActor
     func transportEligiblePendingEntities(
         _ entities: Results<SyncedEntity>,
-        excludingRecordNames: [String] = []
+        excludingRecordNames: [String] = [],
+        excludingTypes: Set<String> = []
     ) -> Results<SyncedEntity> {
         // Apply the same zone-local exclusion before choosing a priority,
         // counting a batch, or staging an archived submission for replay.
-        let candidates = excludingRecordNames.isEmpty
-            ? entities : entities.where { !$0.identifier.in(excludingRecordNames) }
+        var candidates = entities
+        if !excludingTypes.isEmpty {
+            let types = Array(excludingTypes)
+            candidates = candidates.where { !$0.entityType.in(types) }
+        }
+        if !excludingRecordNames.isEmpty {
+            candidates = candidates.where { !$0.identifier.in(excludingRecordNames) }
+        }
         guard let activeReplicaBindingGenerationIdentifier else {
             return candidates.where {
                 $0.pendingReplicaBindingGenerationIdentifier == nil
