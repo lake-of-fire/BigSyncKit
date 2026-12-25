@@ -689,7 +689,8 @@ extension CloudKitSynchronizer {
         case is ChangeFeedMigrationError, is BigSyncCloudAccountPortError,
              is BigSyncHandledMutationRetryError, is BigSyncSemanticUploadConflictError,
              is BigSyncDomainPublicationRequiresNewRequest,
-             is CloudKitPaginationError:
+             is CloudKitPaginationError, is BigSyncUnresolvedRecordConflicts,
+             is BigSyncComparisonEvidenceError:
             allowsLocalWorkTail = false
         default:
             allowsLocalWorkTail = constraints.isErrorGraphComplete && constraints.codes.isEmpty

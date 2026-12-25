@@ -1551,3 +1551,268 @@ extension ChangeFeedMigrationResumeTests {
         XCTAssertFalse(target.isInWriteTransaction)
     }
 }
+
+extension ChangeFeedMigrationResumeTests {
+    @BigSyncBackgroundActor
+    private func makeResumeSynchronizer(
+        database: FakeCloudKitDatabase,
+        store: DictionaryKeyValueStore,
+        identifier: String,
+        zoneID: CKRecordZone.ID
+    ) -> CloudKitSynchronizer {
+        let synchronizer = CloudKitSynchronizer(
+            identifier: identifier,
+            containerIdentifier: "iCloud.test",
+            database: database,
+            recordZoneID: zoneID,
+            keyValueStore: store,
+            accountIdentifierProvider: { database.accountIdentifier },
+            accountStatusProvider: { .available },
+            progressHandler: nil,
+            logger: Logger(label: "ChangeFeedMigrationResumeTests")
+        )
+#if DEBUG
+        synchronizer._enableDisposableZoneDeletionForTesting()
+        synchronizer._allowRecordZoneRebindingForTesting()
+#endif
+        return synchronizer
+    }
+
+    @BigSyncBackgroundActor
+    private func makeMigrationPeerRecord(id: String, zoneID: CKRecordZone.ID) -> CKRecord {
+        let now = Date()
+        let record = CKRecord(
+            recordType: MigrationPeerObject.className(),
+            recordID: CKRecord.ID(recordName: "\(MigrationPeerObject.className()).\(id)", zoneID: zoneID)
+        )
+        record["createdAt"] = now as CKRecordValue
+        record["modifiedAt"] = now as CKRecordValue
+        record["isDeleted"] = 0 as CKRecordValue
+        return record
+    }
+
+    @BigSyncBackgroundActor
+    func testInterruptedServerBootstrapResumesFromCommittedPageCursor() async throws {
+        let adapter = try makeAdapter(label: "resume-server-bootstrap")
+        let store = DictionaryKeyValueStore()
+        let database = FakeCloudKitDatabase()
+        database.completesEmptyZoneChangeOperation = true
+        let identifier = "resume-server-bootstrap-\(UUID().uuidString)"
+        let zoneID = adapter.recordZoneID
+        let accountScope = CloudKitSynchronizer.accountScopeIdentifier(for: database.accountIdentifier)
+
+        let page1Record = makeMigrationPeerRecord(id: "page-1-item", zoneID: zoneID)
+        let page2Record = makeMigrationPeerRecord(id: "page-2-item", zoneID: zoneID)
+        database.databaseChangePages = [
+            FakeDatabaseChangePage(changedZoneIDs: [zoneID], deletions: [], moreComing: false),
+            FakeDatabaseChangePage(changedZoneIDs: [zoneID], deletions: [], moreComing: false),
+            FakeDatabaseChangePage(changedZoneIDs: [], deletions: [], moreComing: false),
+        ]
+        database.zoneChangePages = [
+            FakeZoneChangePage(zoneID: zoneID, records: [page1Record], deletedRecordIDs: [], moreComing: true),
+            FakeZoneChangePage(zoneID: zoneID, records: [page2Record], deletedRecordIDs: [], moreComing: false),
+        ]
+        final class Counter: @unchecked Sendable { var value = 0 }
+        let gateCount = Counter()
+        database.reviewZoneGate = {
+            gateCount.value += 1
+            if gateCount.value == 2 {
+                throw CancellationError()
+            }
+        }
+
+        let first = makeResumeSynchronizer(
+            database: database, store: store, identifier: identifier, zoneID: zoneID
+        )
+        first.addModelAdapter(adapter)
+        do {
+            _ = try await first.synchronize()
+            XCTFail("Expected page 2 interruption")
+        } catch is CancellationError {}
+
+        let rawPage1Cursor = await adapter.serverChangeToken
+        let page1Cursor = try XCTUnwrap(rawPage1Cursor)
+        XCTAssertEqual(page1Cursor.serializedData, Data("zone-1".utf8))
+        let stateAfterFirst = try XCTUnwrap(store.propertyListEntries.first {
+            $0.key.contains("ChangeFeedMigration.v3")
+        }?.value)
+        XCTAssertEqual(stateAfterFirst["phase"] as? String, "serverBootstrap")
+
+        // Second attempt must resume from page 1's committed cursor instead of resetting to nil.
+        let second = makeResumeSynchronizer(
+            database: database, store: store, identifier: identifier, zoneID: zoneID
+        )
+        second.addModelAdapter(adapter)
+        let result = try await second.synchronize()
+        XCTAssertNotNil(result.receipt)
+
+        XCTAssertGreaterThanOrEqual(database.recordZoneChangeRequests.count, 3)
+        XCTAssertNil(database.recordZoneChangeRequests[0].0)
+        XCTAssertEqual(database.recordZoneChangeRequests[1].0, page1Cursor)
+        XCTAssertEqual(database.recordZoneChangeRequests[2].0, page1Cursor)
+
+        let target = try await Realm(
+            configuration: XCTUnwrap(adapter.targetRealmConfigurations.first),
+            actor: BigSyncBackgroundActor.shared
+        )
+        target.refresh()
+        XCTAssertNotNil(target.object(ofType: MigrationPeerObject.self, forPrimaryKey: "page-1-item"))
+        XCTAssertNotNil(target.object(ofType: MigrationPeerObject.self, forPrimaryKey: "page-2-item"))
+
+        let finalState = try XCTUnwrap(store.propertyListEntries.first {
+            $0.key.contains("ChangeFeedMigration.v3")
+        }?.value)
+        XCTAssertEqual(finalState["phase"] as? String, "completed")
+        _ = accountScope
+    }
+
+    @BigSyncBackgroundActor
+    func testInterruptedReconciledPhasePreservesCommittedTipCursor() async throws {
+        let adapter = try makeAdapter(label: "resume-reconciled-tip")
+        let store = DictionaryKeyValueStore()
+        let database = FakeCloudKitDatabase()
+        database.completesEmptyZoneChangeOperation = true
+        let identifier = "resume-reconciled-tip-\(UUID().uuidString)"
+        let zoneID = adapter.recordZoneID
+        let accountScope = CloudKitSynchronizer.accountScopeIdentifier(for: database.accountIdentifier)
+
+        let record = makeMigrationPeerRecord(id: "reconciled-item", zoneID: zoneID)
+        database.zoneChangePages = [
+            FakeZoneChangePage(zoneID: zoneID, records: [record], deletedRecordIDs: [], moreComing: false),
+        ]
+        // First run finishes page 1 (commits cursor + receipt), then fails before completion.
+        database.reviewDatabaseGate = {
+            if database.databaseChangeFetchCount == 1 {
+                throw CancellationError()
+            }
+        }
+        let first = makeResumeSynchronizer(
+            database: database, store: store, identifier: identifier, zoneID: zoneID
+        )
+        first.addModelAdapter(adapter)
+        do {
+            _ = try await first.synchronize()
+            XCTFail("Expected post-upload refetch cancellation")
+        } catch is CancellationError {}
+
+        let rawTipCursor = await adapter.serverChangeToken
+        let tipCursor = try XCTUnwrap(rawTipCursor)
+        let entry = try XCTUnwrap(store.propertyListEntries.first {
+            $0.key.contains("ChangeFeedMigration.v3")
+        })
+        XCTAssertEqual(entry.value["phase"] as? String, "reconciled")
+        try adapter.prepareForFencedMigrationAfterCancellation()
+        let canResume = try await adapter.changeFeedServerBootstrapCursorIsResumable(
+            accountScopeIdentifier: accountScope,
+            epoch: try XCTUnwrap((entry.value["epoch"] as? NSNumber)?.intValue),
+            mode: .initialImport,
+            requireCommittedCursor: true
+        )
+        XCTAssertTrue(canResume)
+
+        database.reviewDatabaseGate = nil
+        let second = makeResumeSynchronizer(
+            database: database, store: store, identifier: identifier, zoneID: zoneID
+        )
+        second.addModelAdapter(adapter)
+        let result = try await second.synchronize()
+        XCTAssertNotNil(result.receipt)
+
+        // Every zone fetch in the resumed run must start from the committed tip cursor.
+        let resumedRequests = database.recordZoneChangeRequests.dropFirst(1)
+        XCTAssertFalse(resumedRequests.isEmpty)
+        XCTAssertEqual(resumedRequests.first?.0, tipCursor)
+        let finalState = try XCTUnwrap(store.propertyListEntries.first {
+            $0.key.contains("ChangeFeedMigration.v3")
+        }?.value)
+        XCTAssertEqual(finalState["phase"] as? String, "completed")
+    }
+
+    @BigSyncBackgroundActor
+    func testStaleServerTokenWithoutMatchingReceiptRestartsFromNil() async throws {
+        let adapter = try makeAdapter(label: "stale-cursor-no-receipt")
+        let store = DictionaryKeyValueStore()
+        let database = FakeCloudKitDatabase()
+        database.completesEmptyZoneChangeOperation = true
+        let identifier = "stale-cursor-no-receipt-\(UUID().uuidString)"
+        let zoneID = adapter.recordZoneID
+        let accountScope = CloudKitSynchronizer.accountScopeIdentifier(for: database.accountIdentifier)
+
+        try await activateChangeFeedNamespace(adapter, account: accountScope)
+        let context = CloudKitSynchronizer.RunContext(
+            attemptID: UUID(), runID: UUID(),
+            accountIdentifier: database.accountIdentifier,
+            accountScopeIdentifier: accountScope
+        )
+        let first = makeResumeSynchronizer(
+            database: database, store: store, identifier: identifier, zoneID: zoneID
+        )
+        try first.requestChangeFeedRecovery(context: context)
+        let entry = try XCTUnwrap(store.propertyListEntries.first {
+            $0.key.contains("ChangeFeedMigration.v3")
+        })
+        let epoch = try XCTUnwrap((entry.value["epoch"] as? NSNumber)?.intValue)
+        try await adapter.prepareChangeFeedReset(
+            accountScopeIdentifier: accountScope, epoch: epoch, mode: .serverReconciliation
+        )
+        try await adapter.beginChangeFeedServerBootstrap(
+            accountScopeIdentifier: accountScope, epoch: epoch, mode: .serverReconciliation
+        )
+        // Persist a cursor with NO matching BigSyncInboundPageReceipt.
+        try await adapter.saveToken(RecordZoneChangeCursor(serializedData: Data("stale-cursor".utf8)))
+        var bootstrapEnvelope = entry.value
+        bootstrapEnvelope["phase"] = "serverBootstrap"
+        store.set(value: bootstrapEnvelope, forKey: entry.key)
+
+        let canResume = try await adapter.changeFeedServerBootstrapCursorIsResumable(
+            accountScopeIdentifier: accountScope,
+            epoch: epoch,
+            mode: .serverReconciliation,
+            requireCommittedCursor: false
+        )
+        XCTAssertFalse(canResume)
+
+        let second = makeResumeSynchronizer(
+            database: database, store: store, identifier: identifier, zoneID: zoneID
+        )
+        second.addModelAdapter(adapter)
+        let result = try await second.synchronize()
+        XCTAssertNotNil(result.receipt)
+        XCTAssertFalse(database.recordZoneChangeRequests.isEmpty)
+        XCTAssertNil(database.recordZoneChangeRequests.first?.0,
+                     "Stale cursor without a matching receipt must fall back to nil-token bootstrap")
+    }
+
+    @BigSyncBackgroundActor
+    func testUnresolvedRecordConflictsDoNotTriggerLocalWorkTailRetry() async throws {
+        let adapter = try makeAdapter(label: "unresolved-conflict-no-tail-retry")
+        let store = DictionaryKeyValueStore()
+        let database = FakeCloudKitDatabase()
+        database.completesEmptyZoneChangeOperation = true
+        let identifier = "unresolved-conflict-no-tail-retry-\(UUID().uuidString)"
+        let zoneID = adapter.recordZoneID
+        let synchronizer = makeResumeSynchronizer(
+            database: database, store: store, identifier: identifier, zoneID: zoneID
+        )
+        synchronizer.addModelAdapter(adapter)
+        database.reviewZoneGate = {
+            await Task { @BigSyncBackgroundActor in
+                synchronizer.synchronizationRequestedWhileRunning = true
+            }.value
+            throw BigSyncUnresolvedRecordConflicts(recordNames: ["ArticleReadingProgress.ADB3A164"])
+        }
+
+        do {
+            _ = try await synchronizer.synchronize()
+            XCTFail("Expected BigSyncUnresolvedRecordConflicts")
+        } catch let error as BigSyncUnresolvedRecordConflicts {
+            XCTAssertEqual(error.recordNames, ["ArticleReadingProgress.ADB3A164"])
+        }
+
+        let fetchesAfterFailure = database.databaseChangeFetchCount
+        // Allow any erroneously scheduled tail attempt to start.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(database.databaseChangeFetchCount, fetchesAfterFailure,
+                       "Unresolved record conflicts must not spin a local-work-tail retry")
+    }
+}

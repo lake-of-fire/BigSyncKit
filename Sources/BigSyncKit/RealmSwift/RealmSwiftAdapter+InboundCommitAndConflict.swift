@@ -21,6 +21,61 @@ import libzstd
 
 extension RealmSwiftAdapter {
     @BigSyncBackgroundActor
+    public func changeFeedServerBootstrapCursorIsResumable(
+        accountScopeIdentifier: String,
+        epoch: Int,
+        mode: ChangeFeedResetMode,
+        requireCommittedCursor: Bool
+    ) async throws -> Bool {
+        try await ensureSetup()
+        try Task.checkCancellation()
+        guard !cancelSync,
+              activeAccountScopeIdentifier == accountScopeIdentifier,
+              !activeContainerIdentifier.isEmpty else {
+            throw CancellationError()
+        }
+        guard let persistenceRealm = realmProvider?.persistenceRealm else {
+            throw RealmSwiftAdapterError.setupUnavailable
+        }
+        let snapshot = committedRealmReadSnapshot(in: persistenceRealm)
+        guard let state = snapshot.object(
+            ofType: RebuildProvenanceState.self,
+            forPrimaryKey: RebuildProvenanceState.primaryKeyValue
+        ),
+        state.accountScopeIdentifier == accountScopeIdentifier,
+        state.epoch == epoch,
+        changeFeedResetMode(for: state) == mode,
+        state.isActive,
+        state.serverBootstrapStarted,
+        !isCompletedChangeFeedReset(state) else {
+            return false
+        }
+        let liveCursor = snapshot.objects(ServerToken.self).first?.token
+        let head = snapshot.object(
+            ofType: BigSyncInboundPageReceipt.self,
+            forPrimaryKey: BigSyncInboundPageReceipt.canonicalID
+        )
+        let namespace = InboundPageNamespace(
+            accountScopeIdentifier: accountScopeIdentifier,
+            containerIdentifier: activeContainerIdentifier,
+            databaseScopeRawValue: activeDatabaseScopeRawValue,
+            zoneOwnerName: recordZoneID.ownerName,
+            zoneName: recordZoneID.zoneName,
+            replicaActivationIdentifier:
+                activeReplicaBindingGenerationIdentifier
+                    ?? Self.unboundReplicaActivationIdentifier,
+            changeFeedEpoch: epoch
+        )
+        if let liveCursor {
+            return head.map {
+                namespace.matches($0)
+                    && $0.nextCursorDigestHex == Self.inboundCursorDigestHex(liveCursor)
+            } ?? false
+        }
+        return !requireCommittedCursor && head == nil
+    }
+
+    @BigSyncBackgroundActor
     public func commitInboundPage(_ page: InboundPageCommit) async throws {
         try await ensureSetup()
         guard let persistenceRealm = realmProvider?.persistenceRealm else {

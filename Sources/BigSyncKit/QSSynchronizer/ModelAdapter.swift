@@ -70,6 +70,15 @@ public protocol ChangeFeedResetMigrating: AnyObject {
     ) async throws
     func beginChangeFeedServerBootstrap(accountScopeIdentifier: String, epoch: Int, mode: ChangeFeedResetMode) async throws
     func isChangeFeedServerBootstrapActive() async -> Bool
+    /// True when an interrupted server-bootstrap or reconciled migration can
+    /// resume from the adapter's durably committed zone cursor without
+    /// discarding already-imported pages.
+    func changeFeedServerBootstrapCursorIsResumable(
+        accountScopeIdentifier: String,
+        epoch: Int,
+        mode: ChangeFeedResetMode,
+        requireCommittedCursor: Bool
+    ) async throws -> Bool
     /// Proves that this exact reset reached its durable terminal state.
     /// Failure to open the persistence store must throw, not look complete.
     func changeFeedResetCompletionIsDurable(
@@ -83,6 +92,13 @@ public protocol ChangeFeedResetMigrating: AnyObject {
 
 public extension ChangeFeedResetMigrating {
     func hasChangeFeedEstablishedServerEvidence() async throws -> Bool { false }
+
+    func changeFeedServerBootstrapCursorIsResumable(
+        accountScopeIdentifier: String,
+        epoch: Int,
+        mode: ChangeFeedResetMode,
+        requireCommittedCursor: Bool
+    ) async throws -> Bool { false }
 
     func prepareChangeFeedReset(
         accountScopeIdentifier: String,

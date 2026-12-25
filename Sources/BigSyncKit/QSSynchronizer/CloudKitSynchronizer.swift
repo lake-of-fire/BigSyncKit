@@ -4220,6 +4220,32 @@ public class CloudKitSynchronizer: NSObject {
             }
             migration.phase = .requested
         }
+        if migration.phase == .serverBootstrap || migration.phase == .reconciled {
+            let canResume = try await migratingAdapter.changeFeedServerBootstrapCursorIsResumable(
+                accountScopeIdentifier: migration.accountScopeIdentifier,
+                epoch: migration.epoch,
+                mode: migration.mode,
+                requireCommittedCursor: migration.phase == .reconciled
+            )
+            try await revalidateRunContext(context)
+            if canResume {
+                let hasEstablishedServerEvidence = try await migratingAdapter
+                    .hasChangeFeedEstablishedServerEvidence()
+                try await revalidateRunContext(context)
+                if hasEstablishedServerEvidence {
+                    try markConfiguredZoneEstablished(
+                        modelAdapter.recordZoneID,
+                        accountScopeIdentifier: context.accountScopeIdentifier,
+                        validating: context
+                    )
+                    try checkRunContext(context)
+                }
+                try resetDatabaseToken()
+                resetActiveTokens()
+                activeChangeFeedMigration = migration
+                return
+            }
+        }
         migration.phase = .requested
         try persistChangeFeedMigrationState(migration)
         activeChangeFeedMigration = migration
