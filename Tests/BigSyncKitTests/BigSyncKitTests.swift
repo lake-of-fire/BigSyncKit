@@ -54,7 +54,7 @@ private final class RelationshipColumnObservation: NSObject {
     deinit { invalidate() }
 }
 
-private final class DictionaryKeyValueStore: NSObject, KeyValueStore {
+final class DictionaryKeyValueStore: NSObject, KeyValueStore {
     private var storage = [String: Any]()
     var synchronizesDurably = true
 
@@ -135,20 +135,20 @@ private final class ProcessKillCompletionDelegate:
     ) {}
 }
 
-private struct FakeZoneChangePage {
+struct FakeZoneChangePage {
     let zoneID: CKRecordZone.ID
     let records: [CKRecord]
     let deletedRecordIDs: [CKRecord.ID]
     let moreComing: Bool
 }
 
-private struct FakeDatabaseChangePage {
+struct FakeDatabaseChangePage {
     let changedZoneIDs: [CKRecordZone.ID]
     let deletions: [CloudKitZoneDeletion]
     let moreComing: Bool
 }
 
-private final class FakeCloudKitDatabase: NSObject, CloudKitDatabaseAdapter, @unchecked Sendable {
+final class FakeCloudKitDatabase: NSObject, CloudKitDatabaseAdapter, @unchecked Sendable {
     var databaseScope: CKDatabase.Scope { .private }
     var deleteZoneError: Error?
     var completesModifyOperations = true
