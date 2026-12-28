@@ -452,6 +452,72 @@ func encodedCloudKitMap(_ value: [String: Any]) throws -> Data {
     )
 }
 
+func bigSyncRealmCollectionElement(
+    _ entry: Any,
+    type: PropertyType
+) -> CKRecordValue? {
+    guard !(entry is NSNull) else { return nil }
+    switch type {
+    case .int:
+        guard let number = entry as? NSNumber else { return nil }
+        return NSNumber(value: number.int64Value)
+    case .bool:
+        guard let number = entry as? NSNumber else { return nil }
+        return number.boolValue as CKRecordValue
+    case .float:
+        guard let number = entry as? NSNumber else { return nil }
+        return number.floatValue as CKRecordValue
+    case .double:
+        guard let number = entry as? NSNumber else { return nil }
+        return number.doubleValue as CKRecordValue
+    case .string:
+        if let url = entry as? URL { return url.absoluteString as CKRecordValue }
+        if let string = entry as? String { return string as CKRecordValue }
+        return nil
+    case .data:
+        return entry as? Data as CKRecordValue?
+    case .date:
+        return entry as? Date as CKRecordValue?
+    case .UUID:
+        guard let uuid = entry as? UUID else { return nil }
+        return uuid.uuidString as CKRecordValue
+    default:
+        return nil
+    }
+}
+
+func bigSyncEncodedRealmSequence(_ value: Any?, type: PropertyType) -> [CKRecordValue]? {
+    guard let collection = (value as? RLMSwiftCollectionBase)?._rlmCollection else {
+        return nil
+    }
+    var values = [CKRecordValue]()
+    values.reserveCapacity(Int(collection.count))
+    for index in 0..<collection.count {
+        guard let converted = bigSyncRealmCollectionElement(collection[index], type: type) else {
+            return nil
+        }
+        values.append(converted)
+    }
+    return values
+}
+
+func bigSyncEncodedRealmMap(_ value: Any?, type: PropertyType) -> [String: Any]? {
+    guard let collection = value as? RLMSwiftCollectionBase,
+          let map = collection._rlmCollection as? RLMDictionary<AnyObject, AnyObject> else {
+        return nil
+    }
+    var result = [String: Any](minimumCapacity: Int(map.count))
+    for rawKey in map.allKeys {
+        guard let key = rawKey as? String,
+              let entry = map.object(forKey: rawKey),
+              let converted = bigSyncRealmCollectionElement(entry, type: type) else {
+            return nil
+        }
+        result[key] = converted
+    }
+    return result
+}
+
 func usesStringEncodedIntegerTransport(
     propertyName: String,
     object: Object

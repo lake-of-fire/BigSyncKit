@@ -1331,7 +1331,9 @@ extension RealmSwiftAdapter {
                let key = getObjectIdentifier(for: syncedEntity),
                targetSnapshot.object(ofType: type, forPrimaryKey: key) != nil {
                 let remaining = archiveLimit - bytes
-                guard remaining >= BigSyncRecordPayload.minimumEncodedBytes else {
+                if remaining < BigSyncRecordPayload.minimumEncodedBytes,
+                   rejections.spaceConstrainedTypes.contains(syncedEntity.entityType)
+                       || archiveLimit < BigSyncRecordPayload.minimumEncodedBytes {
                     rejected = true
                     return
                 }
@@ -1611,84 +1613,15 @@ extension RealmSwiftAdapter {
                     }
                 } else if property.isSet {
                     let value = object[property.name]
-                    switch property.type {
-                    case .int:
-                        guard let set = value as? MutableSet<Int> else { throw unsupportedProperty() }
-                        let array = Array(set)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .string:
-                        guard let set = value as? MutableSet<String> else { throw unsupportedProperty() }
-                        let array = Array(set)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .bool:
-                        guard let set = value as? MutableSet<Bool> else { throw unsupportedProperty() }
-                        let array = Array(set)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .float:
-                        guard let set = value as? MutableSet<Float> else { throw unsupportedProperty() }
-                        let array = Array(set)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .double:
-                        guard let set = value as? MutableSet<Double> else { throw unsupportedProperty() }
-                        let array = Array(set)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .data:
-                        guard let set = value as? MutableSet<Data> else { throw unsupportedProperty() }
-                        let array = Array(set)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .date:
-                        guard let set = value as? MutableSet<Date> else { throw unsupportedProperty() }
-                        let array = Array(set)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .UUID:
-                        guard let set = value as? MutableSet<UUID> else { throw unsupportedProperty() }
-                        let array = Array(set.map { $0.uuidString })
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    default:
+                    guard let array = bigSyncEncodedRealmSequence(value, type: property.type) else {
                         throw unsupportedProperty()
                     }
+                    record[property.name] = array.isEmpty ? nil : array as CKRecordValue
                 } else if property.isMap {
                     // CloudKit rejects nested arrays and has no native dictionary
                     // value. A binary property list preserves supported Realm
                     // scalar map values in one CloudKit Data field.
-                    let mapValue: [String: Any]?
-                    switch property.type {
-                    case .int:
-                        mapValue = (object[property.name] as? Map<String, Int>).map { realmMap in
-                            realmMap.reduce(into: [:]) { $0[$1.key] = $1.value }
-                        }
-                    case .string:
-                        mapValue = (object[property.name] as? Map<String, String>).map { realmMap in
-                            realmMap.reduce(into: [:]) { $0[$1.key] = $1.value }
-                        }
-                    case .bool:
-                        mapValue = (object[property.name] as? Map<String, Bool>).map { realmMap in
-                            realmMap.reduce(into: [:]) { $0[$1.key] = $1.value }
-                        }
-                    case .float:
-                        mapValue = (object[property.name] as? Map<String, Float>).map { realmMap in
-                            realmMap.reduce(into: [:]) { $0[$1.key] = $1.value }
-                        }
-                    case .double:
-                        mapValue = (object[property.name] as? Map<String, Double>).map { realmMap in
-                            realmMap.reduce(into: [:]) { $0[$1.key] = $1.value }
-                        }
-                    case .date:
-                        mapValue = (object[property.name] as? Map<String, Date>).map { realmMap in
-                            realmMap.reduce(into: [:]) { $0[$1.key] = $1.value }
-                        }
-                    case .data:
-                        mapValue = (object[property.name] as? Map<String, Data>).map { realmMap in
-                            realmMap.reduce(into: [:]) { $0[$1.key] = $1.value }
-                        }
-                    case .UUID:
-                        mapValue = (object[property.name] as? Map<String, UUID>).map { realmMap in
-                            realmMap.reduce(into: [:]) { $0[$1.key] = $1.value.uuidString }
-                        }
-                    default:
-                        mapValue = nil
-                    }
-                    if let mapValue {
+                    if let mapValue = bigSyncEncodedRealmMap(object[property.name], type: property.type) {
                         // Match Realm's other collection encodings: an empty
                         // collection is represented by an absent CloudKit
                         // field. Comparison and audit paths normalize a remote
@@ -1706,48 +1639,10 @@ extension RealmSwiftAdapter {
                 } else if property.isArray {
                     // Array handling forked from IceCream: https://github.com/caiyue1993/IceCream/blob/b29dfe81e41cc929c8191c3266189a7070cb5bc5/IceCream/Classes/CKRecordConvertible.swift
                     let value = object[property.name]
-                    switch property.type {
-                    case .int:
-                        guard let list = value as? List<Int> else { throw unsupportedProperty() }
-                        let array = Array(list)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .string:
-                        let array: [String]
-                        if let list = value as? List<String> {
-                            array = Array(list)
-                        } else if let list = value as? List<URL> {
-                            array = list.map(\.absoluteString)
-                        } else {
-                            throw unsupportedProperty()
-                        }
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .bool:
-                        guard let list = value as? List<Bool> else { throw unsupportedProperty() }
-                        let array = Array(list)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .float:
-                        guard let list = value as? List<Float> else { throw unsupportedProperty() }
-                        let array = Array(list)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .double:
-                        guard let list = value as? List<Double> else { throw unsupportedProperty() }
-                        let array = Array(list)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .data:
-                        guard let list = value as? List<Data> else { throw unsupportedProperty() }
-                        let array = Array(list)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .date:
-                        guard let list = value as? List<Date> else { throw unsupportedProperty() }
-                        let array = Array(list)
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    case .UUID:
-                        guard let list = value as? List<UUID> else { throw unsupportedProperty() }
-                        let array = Array(list.map { $0.uuidString })
-                        record[property.name] = array.isEmpty ? nil : array as CKRecordValue
-                    default:
+                    guard let array = bigSyncEncodedRealmSequence(value, type: property.type) else {
                         throw unsupportedProperty()
                     }
+                    record[property.name] = array.isEmpty ? nil : array as CKRecordValue
                 } else if (
                     property.type != PropertyType.linkingObjects &&
                     !(property.name == (objectClass.primaryKey() ?? objectClass.sharedSchema()?.primaryKeyProperty?.name)!)
@@ -1759,7 +1654,8 @@ extension RealmSwiftAdapter {
                         let fileURL = try self.persistentAssetManager.store(
                             data: data,
                             forRecordID: syncedEntity.identifier,
-                            propertyName: property.name
+                            propertyName: property.name,
+                            window: assetWindow
                         )
                         guard !cancelSync else { throw CancellationError() }
 

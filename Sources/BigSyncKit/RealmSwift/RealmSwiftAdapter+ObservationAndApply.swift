@@ -1863,14 +1863,17 @@ extension RealmSwiftAdapter {
             switch property.type {
             case .int:
                 let value = try requireArray(Int.self, expected: "an array of integers")
-                var set = Set<Int>()
-                try value.forEach {
-                    try Task.checkCancellation()
-                    set.insert($0)
-                }
-                recordValue = set
+                recordValue = value
             case .string:
                 let value = try requireArray(String.self, expected: "an array of strings")
+                if object[property.name] is MutableSet<URL> {
+                    for item in value {
+                        try Task.checkCancellation()
+                        guard URL(string: item) != nil else {
+                            throw malformed("an array of URL strings")
+                        }
+                    }
+                }
                 // Let Realm deduplicate the validated array by stored identity.
                 // Swift Set<String> would first collapse byte-distinct Unicode
                 // spellings. The common assignment below checks cancellation.
@@ -1881,17 +1884,21 @@ extension RealmSwiftAdapter {
                 }
                 recordValue = booleans
             case .float:
-                let value = try requireArray(Float.self, expected: "an array of floats")
+                guard let floats = BigSyncCloudKitNumericCodec.decodeFloatArray(value) else {
+                    throw malformed("an array of finite floats")
+                }
                 var set = Set<Float>()
-                try value.forEach {
+                try floats.forEach {
                     try Task.checkCancellation()
                     set.insert($0)
                 }
                 recordValue = set
             case .double:
-                let value = try requireArray(Double.self, expected: "an array of doubles")
+                guard let doubles = BigSyncCloudKitNumericCodec.decodeDoubleArray(value) else {
+                    throw malformed("an array of finite doubles")
+                }
                 var set = Set<Double>()
-                try value.forEach {
+                try doubles.forEach {
                     try Task.checkCancellation()
                     set.insert($0)
                 }
@@ -1938,12 +1945,7 @@ extension RealmSwiftAdapter {
             switch property.type {
             case .int:
                 let value = try requireArray(Int.self, expected: "an array of integers")
-                let list = List<Int>()
-                for item in value {
-                    try Task.checkCancellation()
-                    list.append(item)
-                }
-                recordValue = list
+                recordValue = value
             case .string:
                 let value = try requireArray(String.self, expected: "an array of strings")
                 if object[property.name] is List<URL> {
@@ -1970,17 +1972,21 @@ extension RealmSwiftAdapter {
                 }
                 recordValue = booleans
             case .float:
-                let value = try requireArray(Float.self, expected: "an array of floats")
+                guard let floats = BigSyncCloudKitNumericCodec.decodeFloatArray(value) else {
+                    throw malformed("an array of finite floats")
+                }
                 let list = List<Float>()
-                for item in value {
+                for item in floats {
                     try Task.checkCancellation()
                     list.append(item)
                 }
                 recordValue = list
             case .double:
-                let value = try requireArray(Double.self, expected: "an array of doubles")
+                guard let doubles = BigSyncCloudKitNumericCodec.decodeDoubleArray(value) else {
+                    throw malformed("an array of finite doubles")
+                }
                 let list = List<Double>()
-                for item in value {
+                for item in doubles {
                     try Task.checkCancellation()
                     list.append(item)
                 }
@@ -2047,7 +2053,21 @@ extension RealmSwiftAdapter {
                 case .int:
                     valuesAreValid = result.values.allSatisfy { $0 is Int }
                 case .string:
-                    valuesAreValid = result.values.allSatisfy { $0 is String }
+                    if object[property.name] is Map<String, URL> {
+                        var validated = [String: String]()
+                        for entry in result {
+                            try Task.checkCancellation()
+                            guard let string = entry.value as? String,
+                                  URL(string: string) != nil else {
+                                throw malformed("a map of URL strings")
+                            }
+                            validated[entry.key] = string
+                        }
+                        result = validated
+                        valuesAreValid = true
+                    } else {
+                        valuesAreValid = result.values.allSatisfy { $0 is String }
+                    }
                 case .bool:
                     guard let flags = BigSyncCloudKitBooleanCodec.decodeMap(result) else {
                         throw malformed("a map of booleans")
@@ -2055,9 +2075,17 @@ extension RealmSwiftAdapter {
                     result = flags
                     valuesAreValid = true
                 case .float:
-                    valuesAreValid = result.values.allSatisfy { $0 is Float }
+                    guard let floats = BigSyncCloudKitNumericCodec.decodeFloatMap(result) else {
+                        throw malformed("a map of finite floats")
+                    }
+                    result = floats
+                    valuesAreValid = true
                 case .double:
-                    valuesAreValid = result.values.allSatisfy { $0 is Double }
+                    guard let doubles = BigSyncCloudKitNumericCodec.decodeDoubleMap(result) else {
+                        throw malformed("a map of finite doubles")
+                    }
+                    result = doubles
+                    valuesAreValid = true
                 case .data:
                     valuesAreValid = result.values.allSatisfy { $0 is Data }
                 case .date:
@@ -2140,9 +2168,19 @@ extension RealmSwiftAdapter {
                     object.setValue(flag, forKey: key)
                     return
                 case .float:
-                    isExpectedScalar = value is Float
+                    guard let decoded = BigSyncCloudKitNumericCodec.decodeFloat(value) else {
+                        throw malformed("a finite float")
+                    }
+                    try Task.checkCancellation()
+                    object.setValue(decoded, forKey: key)
+                    return
                 case .double:
-                    isExpectedScalar = value is Double
+                    guard let decoded = BigSyncCloudKitNumericCodec.decodeDouble(value) else {
+                        throw malformed("a finite double")
+                    }
+                    try Task.checkCancellation()
+                    object.setValue(decoded, forKey: key)
+                    return
                 case .data:
                     isExpectedScalar = value is Data
                 case .date:
