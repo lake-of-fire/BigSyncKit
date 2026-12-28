@@ -20,7 +20,6 @@ let package = Package(
         .package(url: "https://github.com/aehlke/realm-swift.git", revision: "31e0a0a3064f10497a9a504bcb357873c4c66b4d"),
         .package(path: "../RealmSwiftGaps"),
         //        .package(url: "https://github.com/lake-of-fire/Device.git", branch: "main"),
-        .package(url: "https://github.com/apple/swift-algorithms.git", branch: "main"),
         .package(path: "../SwiftUtilities"),
         .package(url: "https://github.com/apple/swift-log.git", branch: "main"),
         .package(url: "https://github.com/facebook/zstd.git", from: "1.5.7"),
@@ -36,7 +35,6 @@ let package = Package(
                 .product(name: "RealmSwiftGaps", package: "RealmSwiftGaps"),
 //                .product(name: "Device Library", package: "Device"),
                 .product(name: "SwiftUtilities", package: "SwiftUtilities"),
-                .product(name: "Algorithms", package: "swift-algorithms"),
                 .product(name: "Logging", package: "swift-log"),
                 .product(name: "libzstd", package: "zstd"), // Only needed for iOS 15 Brotli (somehow missing in simulator at least)
             ],

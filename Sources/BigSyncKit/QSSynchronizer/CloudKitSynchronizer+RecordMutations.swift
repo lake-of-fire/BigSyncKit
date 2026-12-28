@@ -441,9 +441,13 @@ extension CloudKitSynchronizer {
         // Inspection must not resize or schedule work for a successor.
         try checkSynchronizationAttempt(attemptID)
         guard constraints.codes.contains(.limitExceeded),
-              attemptedCount > 1,
               constraints.containsOnlySizeLimitFailures,
               !constraints.blocksImmediateRetry else {
+            return false
+        }
+        guard attemptedCount > 1 else {
+            batchSize = 1
+            ceiling = min(ceiling ?? 1, 1)
             return false
         }
         let reduced = max(1, min(attemptedCount, requestedBatchSize) / 2)
