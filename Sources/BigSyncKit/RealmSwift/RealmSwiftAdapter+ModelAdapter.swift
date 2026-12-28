@@ -2478,7 +2478,15 @@ extension RealmSwiftAdapter {
                         guard let identity = evidence.submissionIdentity,
                               !excludingSubmissions.contains(identity) else { continue }
                     }
-                    deletions.append(.init(recordID: recordID, generation: candidate.generation, evidence: evidence))
+                    let identityRecordType = (type is BigSyncInboundSemanticIdentityValidating.Type)
+                        ? candidate.entityType
+                        : nil
+                    deletions.append(.init(
+                        recordID: recordID,
+                        generation: candidate.generation,
+                        evidence: evidence,
+                        identityRecordType: identityRecordType
+                    ))
                 } else {
                     try validatePreparationOwner()
                     // Keep existing owned recovery and exact journal forwarding.

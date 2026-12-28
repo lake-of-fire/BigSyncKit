@@ -427,14 +427,18 @@ extension CloudKitSynchronizer {
         let constraints = CloudKitRetryConstraints(error)
         // Inspection must not resize or schedule work for a successor.
         try checkSynchronizationAttempt(attemptID)
-        guard constraints.codes.contains(.limitExceeded) else { return false }
+        guard constraints.codes.contains(.limitExceeded),
+              attemptedCount > 1,
+              constraints.containsOnlySizeLimitFailures,
+              !constraints.blocksImmediateRetry else {
+            return false
+        }
         let reduced = max(1, min(attemptedCount, requestedBatchSize) / 2)
-        batchSize = min(batchSize, reduced)
+        let nextBatchSize = min(batchSize, reduced)
+        guard nextBatchSize < requestedBatchSize else { return false }
+        batchSize = nextBatchSize
         ceiling = min(ceiling ?? batchSize, batchSize)
-        return attemptedCount > 1
-            && batchSize < requestedBatchSize
-            && constraints.containsOnlySizeLimitFailures
-            && !constraints.blocksImmediateRetry
+        return true
     }
 
     @BigSyncBackgroundActor
@@ -995,6 +999,7 @@ extension CloudKitSynchronizer {
         let prepared: [PreparedRecordDeletion]
         var admittedRecords = [CKRecord.ID: CKRecord]()
         var quarantined = [String]()
+        var settledSubmissionIdentities = Set<String>()
 
         func reportQuarantines() throws {
             if !quarantined.isEmpty {
@@ -1074,15 +1079,21 @@ extension CloudKitSynchronizer {
                 admittedRecords[item.recordID] = live[index]
             }
         }
+        var settledSubmissionIdentities = Set<String>()
         if !missing.isEmpty {
             // A miss settles only the prepared generation. Sending an ID for
             // an empty slot could erase a peer created after the lookup.
             try await revalidateActiveRunContext(for: attemptID)
             try await adapter.didDelete(recordIDs: ids.filter(missing.contains), matchingPreparedDeletions: prepared)
             try checkSynchronizationAttempt(attemptID)
+            settledSubmissionIdentities = Set(prepared.compactMap {
+                missing.contains($0.recordID) ? $0.evidence?.submissionIdentity : nil
+            })
         }
         return .init(prepared: prepared.filter { !missing.contains($0.recordID) && !quarantined.contains($0.recordID) },
-                     admittedRecords: admittedRecords, quarantined: quarantined.map(\.recordName))
+                     admittedRecords: admittedRecords,
+                     quarantined: quarantined.map(\.recordName),
+                     settledSubmissionIdentities: settledSubmissionIdentities)
     }
 
     @BigSyncBackgroundActor
@@ -1135,6 +1146,9 @@ extension CloudKitSynchronizer {
             let prepared = checked.prepared
             guard !prepared.isEmpty else {
                 try checked.reportQuarantines()
+                if !blockedTypes.isEmpty, !checked.settledSubmissionIdentities.isEmpty {
+                    return checked.settledSubmissionIdentities
+                }
                 continue
             }
             let recordIDs = prepared.map(\.recordID)
@@ -1343,9 +1357,17 @@ extension CloudKitSynchronizer {
                 throw error
             }
             try checked.reportQuarantines()
-            if !blockedTypes.isEmpty, !acknowledged.isEmpty {
+            if !blockedTypes.isEmpty {
                 let ids = Set(acknowledged)
-                return Set(prepared.compactMap { ids.contains($0.recordID) ? $0.evidence?.submissionIdentity : nil })
+                var released = checked.settledSubmissionIdentities
+                for item in prepared where ids.contains(item.recordID) {
+                    if let identity = item.evidence?.submissionIdentity {
+                        released.insert(identity)
+                    }
+                }
+                if !released.isEmpty {
+                    return released
+                }
             }
             let handledFailures = conflictedRecordsByID.count
             if sizeLimitCeiling == nil, handledFailures == 0,

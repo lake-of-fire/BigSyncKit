@@ -273,6 +273,74 @@ public enum BigSyncCloudKitBooleanCodec {
     }
 }
 
+/// Decodes finite floating-point CloudKit values while rejecting Booleans,
+/// NaN, infinities, and Doubles that overflow Float.
+enum BigSyncCloudKitNumericCodec {
+    private static func nonBooleanNumber(_ value: Any?) -> NSNumber? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number
+    }
+
+    static func decodeFloat(_ value: Any?) -> Float? {
+        guard let number = nonBooleanNumber(value) else { return nil }
+        let doubleValue = number.doubleValue
+        guard doubleValue.isFinite else { return nil }
+        let floatValue = Float(doubleValue)
+        guard floatValue.isFinite else { return nil }
+        return floatValue
+    }
+
+    static func decodeDouble(_ value: Any?) -> Double? {
+        guard let number = nonBooleanNumber(value) else { return nil }
+        let doubleValue = number.doubleValue
+        guard doubleValue.isFinite else { return nil }
+        return doubleValue
+    }
+
+    static func decodeFloatArray(_ raw: Any?) -> [Float]? {
+        guard let elements = raw as? [Any] else { return nil }
+        var values = [Float]()
+        values.reserveCapacity(elements.count)
+        for element in elements {
+            guard let value = decodeFloat(element) else { return nil }
+            values.append(value)
+        }
+        return values
+    }
+
+    static func decodeDoubleArray(_ raw: Any?) -> [Double]? {
+        guard let elements = raw as? [Any] else { return nil }
+        var values = [Double]()
+        values.reserveCapacity(elements.count)
+        for element in elements {
+            guard let value = decodeDouble(element) else { return nil }
+            values.append(value)
+        }
+        return values
+    }
+
+    static func decodeFloatMap(_ raw: [String: Any]) -> [String: Float]? {
+        var values = [String: Float](minimumCapacity: raw.count)
+        for (key, element) in raw {
+            guard let value = decodeFloat(element) else { return nil }
+            values[key] = value
+        }
+        return values
+    }
+
+    static func decodeDoubleMap(_ raw: [String: Any]) -> [String: Double]? {
+        var values = [String: Double](minimumCapacity: raw.count)
+        for (key, element) in raw {
+            guard let value = decodeDouble(element) else { return nil }
+            values[key] = value
+        }
+        return values
+    }
+}
+
 /// Used for syncing with app servers, not just CloudKit.
 public protocol SyncableBase: ChangeMetadataRecordable, RealmSwift.Object, Identifiable, SoftDeletable, Codable {
     /// Used in BigSyncKit to avoid hard-deleting after soft deletion before it has been synced to other application servers.

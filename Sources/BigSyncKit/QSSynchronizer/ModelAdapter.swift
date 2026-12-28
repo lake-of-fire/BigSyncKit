@@ -757,11 +757,12 @@ public struct PreparedRecordDeletion: Sendable {
     }
 
     init(recordID: CKRecord.ID, generation: String,
-         evidence: BigSyncPreparedDeletionEvidence) {
+         evidence: BigSyncPreparedDeletionEvidence,
+         identityRecordType: String? = nil) {
         self.recordID = recordID
         self.generation = generation
         self.evidence = evidence
-        self.identityRecordType = nil
+        self.identityRecordType = identityRecordType
     }
 }
 

@@ -213,7 +213,17 @@ extension RealmSwiftAdapter {
                 for row in deferred {
                     // Even at capacity a later replacement may free space.
                     if row.previous == nil, let used = budget.used,
-                       budget.limit - used < BigSyncRecordPayload.minimumEncodedBytes { continue }
+                       budget.limit - used < BigSyncRecordPayload.minimumEncodedBytes {
+                        let entityType = row.item.record.recordType
+                        if budget.rejections?.spaceConstrainedTypes.contains(entityType) != true,
+                           let encoded = try? BigSyncRecordPayload.encode(
+                               row.item.record, supersededNoteDigest: row.deletion?.supersededNoteDigest
+                           ),
+                           encoded.count <= budget.limit {
+                            budget.rejections?.spaceConstrainedTypes.insert(entityType)
+                        }
+                        continue
+                    }
                     if let staged = try row.stage(in: realm, budget: &budget) { result.append(staged) }
                 }
                 try validateOwner()

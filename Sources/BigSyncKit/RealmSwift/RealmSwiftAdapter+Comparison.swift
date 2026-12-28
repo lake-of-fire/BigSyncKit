@@ -175,81 +175,124 @@ extension RealmSwiftAdapter {
                     }
                 }
 
+                func existingSequence<T>(_ value: Any?, _ convert: (Any) -> T?) -> [T]? {
+                    guard let collection = (value as? RLMSwiftCollectionBase)?._rlmCollection else { return nil }
+                    var result = [T]()
+                    result.reserveCapacity(Int(collection.count))
+                    for index in 0..<collection.count {
+                        guard let converted = convert(collection[index]) else { return nil }
+                        result.append(converted)
+                    }
+                    return result
+                }
+                func existingMapEntries<T>(_ value: Any?, _ convert: (Any) -> T?) -> [(key: String, value: T)]? {
+                    guard let collection = value as? RLMSwiftCollectionBase,
+                          let map = collection._rlmCollection as? RLMDictionary<AnyObject, AnyObject> else {
+                        return nil
+                    }
+                    var result = [(key: String, value: T)]()
+                    result.reserveCapacity(Int(map.count))
+                    for rawKey in map.allKeys {
+                        guard let key = rawKey as? String,
+                              let entry = map.object(forKey: rawKey),
+                              let converted = convert(entry) else {
+                            return nil
+                        }
+                        result.append((key: key, value: converted))
+                    }
+                    return result
+                }
+                let asInt64: (Any) -> Int64? = { ($0 as? NSNumber).map(\.int64Value) }
+                let asStringOrURL: (Any) -> String? = {
+                    if let url = $0 as? URL { return url.absoluteString }
+                    return $0 as? String
+                }
+                let asBool: (Any) -> Bool? = { ($0 as? NSNumber).map(\.boolValue) }
+                let asFloat: (Any) -> Float? = { ($0 as? NSNumber).map(\.floatValue) }
+                let asDouble: (Any) -> Double? = { ($0 as? NSNumber).map(\.doubleValue) }
+                let asData: (Any) -> Data? = { $0 as? Data }
+                let asDate: (Any) -> Date? = { $0 as? Date }
+                let asUUID: (Any) -> UUID? = { $0 as? UUID }
+
                 if property.isSet {
                     switch property.type {
                     case .int:
-                        guard let newValue = newValue as? [Int], let existingValue = existingValue as? RealmSwift.MutableSet<Int> else { return true }
-                        return Set(newValue) != Set(existingValue)
+                        guard let newValue = newValue as? [Int],
+                              let existing = existingSequence(existingValue, asInt64) else { return true }
+                        return Set(newValue.map(Int64.init)) != Set(existing)
                     case .string:
-                        guard let newValue = newValue as? [String], let existingValue = existingValue as? RealmSwift.MutableSet<String> else { return true }
-                        return !BigSyncStringIdentity.unorderedValuesEqual(newValue, existingValue)
+                        guard let newValue = newValue as? [String],
+                              let existing = existingSequence(existingValue, asStringOrURL) else { return true }
+                        return !BigSyncStringIdentity.unorderedValuesEqual(newValue, existing)
                     case .bool:
-                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeArray(newValue), let existingValue = existingValue as? RealmSwift.MutableSet<Bool> else { return true }
-                        return Set(newValue) != Set(existingValue)
+                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeArray(newValue),
+                              let existing = existingSequence(existingValue, asBool) else { return true }
+                        return Set(newValue) != Set(existing)
                     case .float:
-                        guard let newValue = newValue as? [Float], let existingValue = existingValue as? RealmSwift.MutableSet<Float> else { return true }
-                        return Set(newValue) != Set(existingValue)
+                        guard let newValue = BigSyncCloudKitNumericCodec.decodeFloatArray(newValue),
+                              let existing = existingSequence(existingValue, asFloat) else { return true }
+                        return Set(newValue) != Set(existing)
                     case .double:
-                        guard let newValue = newValue as? [Double], let existingValue = existingValue as? RealmSwift.MutableSet<Double> else { return true }
-                        return Set(newValue) != Set(existingValue)
+                        guard let newValue = BigSyncCloudKitNumericCodec.decodeDoubleArray(newValue),
+                              let existing = existingSequence(existingValue, asDouble) else { return true }
+                        return Set(newValue) != Set(existing)
                     case .data:
-                        guard let newValue = newValue as? [Data], let existingValue = existingValue as? RealmSwift.MutableSet<Data> else { return true }
-                        return Set(newValue) != Set(existingValue)
+                        guard let newValue = newValue as? [Data],
+                              let existing = existingSequence(existingValue, asData) else { return true }
+                        return Set(newValue) != Set(existing)
                     case .date:
-                        guard let newValue = newValue as? [Date], let existingValue = existingValue as? RealmSwift.MutableSet<Date> else { return true }
+                        guard let newValue = newValue as? [Date],
+                              let existing = existingSequence(existingValue, asDate) else { return true }
                         let sortedNew = Set(newValue).sorted()
-                        let sortedExisting = Array(existingValue).sorted()
+                        let sortedExisting = existing.sorted()
                         guard sortedNew.count == sortedExisting.count else { return true }
                         return zip(sortedNew, sortedExisting).contains { !BigSyncRecordFingerprint.datesEqual($0, $1) }
                     case .UUID:
-                        guard let newValue = newValue as? [String], let existingValue = existingValue as? RealmSwift.MutableSet<UUID> else { return true }
+                        guard let newValue = newValue as? [String],
+                              let existing = existingSequence(existingValue, asUUID) else { return true }
                         let decoded = newValue.compactMap(UUID.init(uuidString:))
                         guard decoded.count == newValue.count else { return true }
-                        return Set(decoded) != Set(existingValue)
+                        return Set(decoded) != Set(existing)
                     default:
                         break
                     }
                 } else if property.isArray {
                     switch property.type {
                     case .int:
-                        guard let newValue = newValue as? [Int], let existingValue = existingValue as? RealmSwift.List<Int> else { return true }
-                        return newValue != Array(existingValue)
+                        guard let newValue = newValue as? [Int],
+                              let existing = existingSequence(existingValue, asInt64) else { return true }
+                        return newValue.map(Int64.init) != existing
                     case .string:
-                        guard let newValue = newValue as? [String] else {
-                            return true
-                        }
-                        if let existingValue =
-                            existingValue as? RealmSwift.List<String> {
-                            return !BigSyncStringIdentity.orderedValuesEqual(newValue, existingValue)
-                        }
-                        if let existingValue =
-                            existingValue as? RealmSwift.List<URL> {
-                            return !BigSyncStringIdentity.orderedValuesEqual(
-                                newValue, existingValue.lazy.map(\.absoluteString)
-                            )
-                        }
-                        return true
+                        guard let newValue = newValue as? [String],
+                              let existing = existingSequence(existingValue, asStringOrURL) else { return true }
+                        return !BigSyncStringIdentity.orderedValuesEqual(newValue, existing)
                     case .bool:
-                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeArray(newValue), let existingValue = existingValue as? RealmSwift.List<Bool> else { return true }
-                        return newValue != Array(existingValue)
+                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeArray(newValue),
+                              let existing = existingSequence(existingValue, asBool) else { return true }
+                        return newValue != existing
                     case .float:
-                        guard let newValue = newValue as? [Float], let existingValue = existingValue as? RealmSwift.List<Float> else { return true }
-                        return newValue != Array(existingValue)
+                        guard let newValue = BigSyncCloudKitNumericCodec.decodeFloatArray(newValue),
+                              let existing = existingSequence(existingValue, asFloat) else { return true }
+                        return newValue != existing
                     case .double:
-                        guard let newValue = newValue as? [Double], let existingValue = existingValue as? RealmSwift.List<Double> else { return true }
-                        return newValue != Array(existingValue)
+                        guard let newValue = BigSyncCloudKitNumericCodec.decodeDoubleArray(newValue),
+                              let existing = existingSequence(existingValue, asDouble) else { return true }
+                        return newValue != existing
                     case .data:
-                        guard let newValue = newValue as? [Data], let existingValue = existingValue as? RealmSwift.List<Data> else { return true }
-                        return newValue != Array(existingValue)
+                        guard let newValue = newValue as? [Data],
+                              let existing = existingSequence(existingValue, asData) else { return true }
+                        return newValue != existing
                     case .date:
-                        guard let newValue = newValue as? [Date], let existingValue = existingValue as? RealmSwift.List<Date> else { return true }
-                        guard newValue.count == existingValue.count else { return true }
-                        return zip(newValue, existingValue).contains { !BigSyncRecordFingerprint.datesEqual($0, $1) }
+                        guard let newValue = newValue as? [Date],
+                              let existing = existingSequence(existingValue, asDate) else { return true }
+                        guard newValue.count == existing.count else { return true }
+                        return zip(newValue, existing).contains { !BigSyncRecordFingerprint.datesEqual($0, $1) }
                     case .UUID:
-                        guard let newValue = newValue as? [String], let existingValue = existingValue as? RealmSwift.List<UUID> else { return true }
+                        guard let newValue = newValue as? [String],
+                              let existing = existingSequence(existingValue, asUUID) else { return true }
                         let decoded = newValue.compactMap(UUID.init(uuidString:))
                         guard decoded.count == newValue.count else { return true }
-                        return decoded != Array(existingValue)
+                        return decoded != existing
                     default:
                         break
                     }
@@ -260,55 +303,53 @@ extension RealmSwiftAdapter {
                     }
                     switch property.type {
                     case .int:
-                        guard let newValue = result as? [String: Int], let existingValue = existingValue as? RealmSwift.Map<String, Int> else { return true }
+                        guard let newValue = result as? [String: Int],
+                              let existing = existingMapEntries(existingValue, asInt64) else { return true }
                         return !BigSyncStringIdentity.mappedScalarValuesEqual(
-                            newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
+                            newValue.mapValues(Int64.init), existing
                         )
                     case .string:
-                        guard let newValue = result as? [String: String], let existingValue = existingValue as? RealmSwift.Map<String, String> else { return true }
-                        return !BigSyncStringIdentity.mappedValuesEqual(
-                            newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
-                        )
+                        guard let newValue = result as? [String: String],
+                              let existing = existingMapEntries(existingValue, asStringOrURL) else { return true }
+                        return !BigSyncStringIdentity.mappedValuesEqual(newValue, existing)
                     case .bool:
-                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeMap(result), let existingValue = existingValue as? RealmSwift.Map<String, Bool> else { return true }
-                        return !BigSyncStringIdentity.mappedScalarValuesEqual(
-                            newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
-                        )
+                        guard let newValue = BigSyncCloudKitBooleanCodec.decodeMap(result),
+                              let existing = existingMapEntries(existingValue, asBool) else { return true }
+                        return !BigSyncStringIdentity.mappedScalarValuesEqual(newValue, existing)
                     case .float:
-                        guard let newValue = result as? [String: Float], let existingValue = existingValue as? RealmSwift.Map<String, Float> else { return true }
-                        return !BigSyncStringIdentity.mappedScalarValuesEqual(
-                            newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
-                        )
+                        guard let newValue = BigSyncCloudKitNumericCodec.decodeFloatMap(result),
+                              let existing = existingMapEntries(existingValue, asFloat) else { return true }
+                        return !BigSyncStringIdentity.mappedScalarValuesEqual(newValue, existing)
                     case .double:
-                        guard let newValue = result as? [String: Double], let existingValue = existingValue as? RealmSwift.Map<String, Double> else { return true }
-                        return !BigSyncStringIdentity.mappedScalarValuesEqual(
-                            newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
-                        )
+                        guard let newValue = BigSyncCloudKitNumericCodec.decodeDoubleMap(result),
+                              let existing = existingMapEntries(existingValue, asDouble) else { return true }
+                        return !BigSyncStringIdentity.mappedScalarValuesEqual(newValue, existing)
                     case .date:
-                        guard let newValue = result as? [String: Date], let existingValue = existingValue as? RealmSwift.Map<String, Date> else { return true }
-                        guard newValue.count == existingValue.count else { return true }
+                        guard let newValue = result as? [String: Date],
+                              let existing = existingMapEntries(existingValue, asDate) else { return true }
+                        guard newValue.count == existing.count else { return true }
+                        let existingByKey = Dictionary(existing, uniquingKeysWith: { first, _ in first })
+                        guard existingByKey.count == existing.count else { return true }
                         for (key, value) in newValue {
-                            guard let existingDate = existingValue[key],
+                            guard let existingDate = existingByKey[key],
                                   BigSyncRecordFingerprint.datesEqual(value, existingDate) else {
                                 return true
                             }
                         }
                         return false
                     case .UUID:
-                        guard let newValue = result as? [String: String], let existingValue = existingValue as? RealmSwift.Map<String, UUID> else { return true }
+                        guard let newValue = result as? [String: String],
+                              let existing = existingMapEntries(existingValue, asUUID) else { return true }
                         var decoded = [String: UUID]()
                         for (key, value) in newValue {
                             guard let uuid = UUID(uuidString: value) else { return true }
                             decoded[key] = uuid
                         }
-                        return !BigSyncStringIdentity.mappedScalarValuesEqual(
-                            decoded, existingValue.lazy.map { (key: $0.key, value: $0.value) }
-                        )
+                        return !BigSyncStringIdentity.mappedScalarValuesEqual(decoded, existing)
                     case .data:
-                        guard let newValue = result as? [String: Data], let existingValue = existingValue as? RealmSwift.Map<String, Data> else { return true }
-                        return !BigSyncStringIdentity.mappedScalarValuesEqual(
-                            newValue, existingValue.lazy.map { (key: $0.key, value: $0.value) }
-                        )
+                        guard let newValue = result as? [String: Data],
+                              let existing = existingMapEntries(existingValue, asData) else { return true }
+                        return !BigSyncStringIdentity.mappedScalarValuesEqual(newValue, existing)
                     default:
                         break
                     }
@@ -336,10 +377,12 @@ extension RealmSwiftAdapter {
                         guard let newValue = BigSyncCloudKitBooleanCodec.decode(newValue), let existingValue = existingValue as? Bool else { return true }
                         return newValue != existingValue
                     case .float:
-                        guard let newValue = newValue as? Float, let existingValue = existingValue as? Float else { return true }
+                        guard let newValue = BigSyncCloudKitNumericCodec.decodeFloat(newValue),
+                              let existingValue = existingValue as? Float else { return true }
                         return newValue != existingValue
                     case .double:
-                        guard let newValue = newValue as? Double, let existingValue = existingValue as? Double else { return true }
+                        guard let newValue = BigSyncCloudKitNumericCodec.decodeDouble(newValue),
+                              let existingValue = existingValue as? Double else { return true }
                         return newValue != existingValue
                     case .data:
                         guard let newValue = newValue as? Data, let existingValue = existingValue as? Data else { return true }

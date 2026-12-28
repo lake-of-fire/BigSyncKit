@@ -270,40 +270,14 @@ extension BigSyncRecordPayload {
             }
             let value = object[key]
             if property.isMap {
-                let map: [String: Any]
-                func dictionary<T: RealmCollectionValue>(_ value: Any?, _: T.Type) throws -> [String: Any] {
-                    guard let typed = value as? Map<String, T> else {
-                        throw BigSyncRecordRebaseError.unsupportedField(key)
-                    }
-                    return typed.reduce(into: [:]) { result, entry in
-                        if let uuid = entry.value as? UUID { result[entry.key] = uuid.uuidString }
-                        else { result[entry.key] = entry.value }
-                    }
-                }
-                switch property.type {
-                case .int: map = try dictionary(value, Int.self)
-                case .bool: map = try dictionary(value, Bool.self)
-                case .float: map = try dictionary(value, Float.self)
-                case .double: map = try dictionary(value, Double.self)
-                case .string: map = try dictionary(value, String.self)
-                case .data: map = try dictionary(value, Data.self)
-                case .date: map = try dictionary(value, Date.self)
-                case .UUID: map = try dictionary(value, UUID.self)
-                default: throw BigSyncRecordRebaseError.unsupportedField(key)
+                guard let map = bigSyncEncodedRealmMap(value, type: property.type) else {
+                    throw BigSyncRecordRebaseError.unsupportedField(key)
                 }
                 record[key] = map.isEmpty ? nil : try PropertyListSerialization.data(
                     fromPropertyList: map, format: .binary, options: 0) as CKRecordValue
             } else if property.isArray || property.isSet {
-                guard let collection = value as? RLMSwiftCollectionBase else {
+                guard let values = bigSyncEncodedRealmSequence(value, type: property.type) else {
                     throw BigSyncRecordRebaseError.unsupportedField(key)
-                }
-                var values = [CKRecordValue]()
-                for index in 0..<collection._rlmCollection.count {
-                    let entry = collection._rlmCollection[index]
-                    if let uuid = entry as? UUID { values.append(uuid.uuidString as CKRecordValue) }
-                    else if let url = entry as? URL { values.append(url.absoluteString as CKRecordValue) }
-                    else if let converted = entry as? CKRecordValue { values.append(converted) }
-                    else { throw BigSyncRecordRebaseError.unsupportedField(key) }
                 }
                 record[key] = values.isEmpty ? nil : values as CKRecordValue
             } else if value == nil || value is NSNull {
