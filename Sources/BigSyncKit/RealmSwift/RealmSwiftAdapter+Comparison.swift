@@ -328,10 +328,17 @@ extension RealmSwiftAdapter {
                         guard let newValue = result as? [String: Date],
                               let existing = existingMapEntries(existingValue, asDate) else { return true }
                         guard newValue.count == existing.count else { return true }
-                        let existingByKey = Dictionary(existing, uniquingKeysWith: { first, _ in first })
+                        let existingByKey = Dictionary(
+                            existing.map { (Data($0.key.utf8), $0.value) },
+                            uniquingKeysWith: { first, _ in first }
+                        )
                         guard existingByKey.count == existing.count else { return true }
+                        var seenNewKeys = Set<Data>()
+                        seenNewKeys.reserveCapacity(newValue.count)
                         for (key, value) in newValue {
-                            guard let existingDate = existingByKey[key],
+                            let keyBytes = Data(key.utf8)
+                            guard seenNewKeys.insert(keyBytes).inserted,
+                                  let existingDate = existingByKey[keyBytes],
                                   BigSyncRecordFingerprint.datesEqual(value, existingDate) else {
                                 return true
                             }
